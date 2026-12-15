@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🎮 先去值一次班
+    url: https://unreadcode.github.io/3am-in-prod/
+    about: 在浏览器里直接玩，不用安装
+  - name: 📖 关卡编写指南
+    url: https://github.com/unreadcode/3am-in-prod/blob/main/docs/scenario-guide.md
+    about: 关卡 YAML 的写法、表达式、模板和结局判定

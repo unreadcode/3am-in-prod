@@ -1,0 +1,15 @@
+# 最优解（值班模式：命令会占住终端，时间照常流逝）
+# expect: fd_hunter
+# mode: oncall
+ssh prod-waybill-07
+df -h
+du -sh /data/*
+lsof +L1
+truncate -s 0 /proc/21877/fd/117
+incident update 找到原因了：一个被删掉但 java 还开着的日志占了 112G，已截断，正在关 DEBUG
+cat /opt/waybill/config/application.yml
+curl -X POST http://localhost:8081/actuator/loggers/com.lanxing.waybill -H "Content-Type: application/json" -d '{"configuredLevel":"INFO"}'
+sed -i 's/: DEBUG/: INFO/' /opt/waybill/config/application.yml
+sed -i 's/create 0644 waybill waybill/copytruncate/' /etc/logrotate.d/waybill
+@wait 2
+incident resolve

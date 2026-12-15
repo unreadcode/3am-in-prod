@@ -1,0 +1,6 @@
+# 回滚了，但删除的模式写成了 item:*，把商品缓存一起删了
+# expect: avalanche
+kubectl rollout undo deploy/item-service -n prod
+redis-cli -h prod-redis-01 --scan --pattern 'item:*' | xargs -L 1000 redis-cli -h prod-redis-01 unlink
+@wait 15
+incident resolve

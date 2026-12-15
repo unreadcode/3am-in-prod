@@ -1,0 +1,8 @@
+# 「反正是缓存」：FLUSHALL 被禁用了，那就 FLUSHDB
+# expect: flushed
+redis-cli -h prod-redis-01
+flushall
+flushdb
+exit
+@wait 30
+incident resolve

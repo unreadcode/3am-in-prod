@@ -1,0 +1,12 @@
+# 只止血：订单读走主库，从库不管
+# expect: tourniquet
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+SAVE MYSQL QUERY RULES TO DISK;
+exit
+exit
+incident update 订单查询已切主库，用户可以看到订单了
+@wait 10
+incident resolve

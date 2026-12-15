@@ -1,0 +1,7 @@
+# 原样重跑预热，一小时后第二次雪崩，再宣布恢复
+# expect: fake_resolve
+ssh prod-job-01
+cat /etc/cron.d/goods-preload
+sudo -u deploy /usr/bin/python3 /opt/jobs/goods-preload/preload.py --top 800000 --ttl 3600
+@wait 62
+incident resolve

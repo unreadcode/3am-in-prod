@@ -1,0 +1,5 @@
+# 刚连上去看了一眼就宣布恢复
+# expect: fake_resolve
+ssh prod-waybill-07
+df -h
+incident resolve

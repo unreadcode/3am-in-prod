@@ -1,0 +1,40 @@
+# 最优解（值班模式：命令会占住终端，时间照常流逝）
+# expect: buffer_hunter
+# mode: oncall
+kubectl get nodes
+kubectl describe node k8s-node-02
+kubectl get pods -A
+ssh k8s-node-02
+df -h
+du -sh /var/lib/*
+ls -l /var/lib/fluent-bit/buffer/tail.0
+exit
+kubectl rollout history ds/fluent-bit -n logging
+kubectl rollout history ds/fluent-bit -n logging --revision=7
+kubectl logs ds/fluent-bit -n logging --tail=20
+kubectl rollout undo ds/fluent-bit -n logging
+page logging
+incident update 根因：00:40 发布的 fluent-bit 开了无上限的文件缓冲，ES 满了以后日志全堆在节点根盘上。已回滚，正在逐台清理，ES 已叫日志平台处理
+@wait 2
+ssh k8s-node-02
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-01
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-03
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-04
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-06
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+@wait 15
+kubectl get nodes
+kubectl get pods -n prod
+incident resolve

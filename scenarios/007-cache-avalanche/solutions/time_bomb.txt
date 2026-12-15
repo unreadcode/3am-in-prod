@@ -1,0 +1,11 @@
+# 原样重跑预热脚本：命中率马上回来了，一小时后再一起过期
+# expect: time_bomb
+ssh prod-job-01
+cat /etc/cron.d/goods-preload
+sudo -u deploy /usr/bin/python3 /opt/jobs/goods-preload/preload.py --top 800000 --ttl 3600
+@wait 6
+exit
+redis-cli -c -h goods-redis-01
+ttl goods:detail:v2:6602113
+exit
+incident resolve

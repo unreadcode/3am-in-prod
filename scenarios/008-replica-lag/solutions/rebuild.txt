@@ -1,0 +1,12 @@
+# 用 CLONE 重建从库
+# expect: rebuild
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+exit
+exit
+mysql -h prod-mysql-02
+CLONE INSTANCE FROM 'root'@'prod-mysql-01':3306 IDENTIFIED BY 'xxxx';
+@wait 5
+incident resolve

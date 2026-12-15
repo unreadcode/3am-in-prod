@@ -1,0 +1,9 @@
+# 一直重启 / 乱翻，不回群，老板耐心耗尽
+# expect: taken_over
+kubectl get pods -n prod
+kubectl top pods -n prod
+kubectl get hpa -n prod
+kubectl scale deploy/promo-service -n prod --replicas=10
+kubectl get events -n prod
+kubectl describe deploy promo-service -n prod
+@wait 30

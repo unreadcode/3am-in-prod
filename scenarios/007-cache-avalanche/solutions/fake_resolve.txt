@@ -1,0 +1,4 @@
+# 什么都没修就宣布恢复
+# expect: fake_resolve
+kubectl get pods -n prod
+incident resolve

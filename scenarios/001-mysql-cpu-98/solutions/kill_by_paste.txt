@@ -1,0 +1,45 @@
+# 用 SQL 生成 KILL 语句再粘贴执行（前端粘贴多行会逐行执行）
+# expect: root_cause_hunter
+ssh report-worker-01
+ps aux
+kill 28714
+exit
+mysql -h prod-mysql-01 -uroot -p
+SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE user = 'report';
+KILL 9104;
+KILL 9105;
+KILL 9106;
+KILL 9107;
+KILL 9108;
+KILL 9109;
+KILL 9110;
+KILL 9111;
+KILL 9112;
+KILL 9113;
+KILL 9114;
+KILL 9115;
+KILL 9116;
+KILL 9117;
+KILL 9118;
+KILL 9119;
+KILL 9120;
+KILL 9121;
+KILL 9122;
+KILL 9123;
+KILL 9124;
+KILL 9125;
+KILL 9126;
+KILL 9127;
+KILL 9128;
+KILL 9129;
+KILL 9130;
+KILL 9131;
+KILL 9132;
+KILL 9133;
+KILL 9134;
+KILL 9135;
+SHOW PROCESSLIST;
+EXPLAIN SELECT * FROM orders WHERE created_at >= '2026-03-16';
+ALTER TABLE orders ADD INDEX idx_created_at (created_at);
+exit
+incident resolve

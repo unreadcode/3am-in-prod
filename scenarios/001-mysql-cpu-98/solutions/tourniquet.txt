@@ -1,0 +1,10 @@
+# 止血 + 停掉明天的任务，但没补索引
+# expect: tourniquet
+ssh report-worker-01
+crontab -l
+pkill -f daily_report
+crontab -e
+exit
+pt-kill --match-user report --kill --victims all
+@wait 3
+incident resolve

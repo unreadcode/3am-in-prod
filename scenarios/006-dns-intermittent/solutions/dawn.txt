@@ -1,0 +1,24 @@
+# 一直在群里汇报，但一直没修好
+# expect: dawn
+incident update 正在排查 DNS 解析失败
+@wait 20
+incident update 还在排查，怀疑 CoreDNS 容量不够
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位，有进展会同步
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20

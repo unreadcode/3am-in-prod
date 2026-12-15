@@ -1,0 +1,16 @@
+[package]
+name = "engine-cli"
+description = "凌晨三点：在终端里玩和调试关卡"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "3am"
+path = "src/main.rs"
+
+[dependencies]
+engine-core = { workspace = true, features = ["yaml", "schema"] }
+serde_json.workspace = true

@@ -1,0 +1,5 @@
+# 打开降级，监控一片绿，宣布恢复
+# expect: snapshot
+cfgctl set goods-api goods.detail.degrade.enabled=true
+@wait 4
+incident resolve

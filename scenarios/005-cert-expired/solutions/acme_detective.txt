@@ -1,0 +1,20 @@
+# 最优解：确认过期 → 续期为什么失败 → 403 → 境外封禁 → 加例外 → 手动 renew → 验证链 → 修告警路由
+# expect: acme_detective
+cat runbook.md
+curl -v https://api.example-shop.com/health
+kubectl get certificate,certificaterequest,order,challenge -n prod
+kubectl describe challenge -n prod
+curl -I http://api.example-shop.com/.well-known/acme-challenge/test
+kubectl logs -n ingress-nginx deploy/ingress-nginx-controller | grep acme
+kubectl get cm ingress-nginx-controller -n ingress-nginx -o yaml
+kubectl edit cm ingress-nginx-controller -n ingress-nginx
+incident update 证书 01:03 过期；续期失败是因为境外 IP 封禁拦了 Let's Encrypt 的验证，已加例外，正在重新签发
+cmctl renew api-example-shop-com -n prod
+@wait 2
+echo | openssl s_client -connect api.example-shop.com:443 -servername api.example-shop.com -showcerts
+amtool alert query
+vim infra/monitoring/alertmanager.yaml
+kubectl apply -f infra/monitoring/alertmanager.yaml
+cmctl renew --all -n prod
+@wait 2
+incident resolve

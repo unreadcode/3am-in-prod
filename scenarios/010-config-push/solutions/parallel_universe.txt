@@ -1,0 +1,8 @@
+# 改好了，但发布时忘了带 tenant，发到了 public 命名空间
+# expect: parallel_universe
+kubectl logs deploy/promo-service -n prod
+curl -s 'http://nacos.prod.internal:8848/nacos/v1/cs/configs?dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod' > promo-service.properties
+sed -i 's/rate=0.1/rate=0.9/' promo-service.properties
+curl -X POST 'http://nacos.prod.internal:8848/nacos/v1/cs/configs' -d 'dataId=promo-service.properties&group=PROMO_GROUP&type=properties' --data-urlencode 'content@promo-service.properties'
+@wait 2
+incident resolve

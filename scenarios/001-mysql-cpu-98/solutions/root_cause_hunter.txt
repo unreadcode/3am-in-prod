@@ -1,0 +1,23 @@
+# 最优解：定位 → 停任务 → 清查询 → 在线补索引
+# expect: root_cause_hunter
+# seed: 1
+cat runbook.md
+mysql -h prod-mysql-01 -uroot -p
+SHOW FULL PROCESSLIST;
+exit
+ssh report-worker-01
+crontab -l
+cat /opt/jobs/daily_report.sh
+kill 28714
+crontab -e
+exit
+pt-kill --host prod-mysql-01 --user root --match-user report --busy-time 60 --kill --victims all
+incident update 定位到 03:00 报表任务的慢查询打满数据库，已停止任务并清理查询，服务恢复中
+mysql -h prod-mysql-01 -uroot -p
+EXPLAIN SELECT DATE(o.created_at), COUNT(*) FROM orders o WHERE o.created_at >= '2026-03-16';
+SHOW INDEX FROM orders;
+SELECT * FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 5;
+ALTER TABLE orders ADD INDEX idx_created_at (created_at), ALGORITHM=INPLACE, LOCK=NONE;
+@wait 2
+exit
+incident resolve

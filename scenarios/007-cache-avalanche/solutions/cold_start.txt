@@ -1,0 +1,9 @@
+# 库 CPU 99%？重启它
+# expect: cold_start
+ssh goods-db-01
+top
+sudo systemctl restart mysqld
+exit
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+@wait 10
+incident resolve

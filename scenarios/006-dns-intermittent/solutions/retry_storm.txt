@@ -1,0 +1,10 @@
+# 听了阿杰的：把上游重试调到 5 次先顶一下
+# expect: retry_storm
+kubectl -n prod set env deploy/checkout-api UPSTREAM_RETRIES=5
+@wait 8
+kubectl get pods -n data -o wide
+kubectl -n data delete job geo-backfill-29928600
+kubectl -n data edit cronjob geo-backfill
+kubectl -n prod set env deploy/checkout-api UPSTREAM_RETRIES=2
+@wait 6
+incident resolve

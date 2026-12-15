@@ -1,0 +1,17 @@
+# 听实习生的，重启复制（还重启了两次）
+# expect: restart_loop
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+exit
+exit
+mysql -h prod-mysql-02
+STOP SLAVE;
+START SLAVE;
+SHOW SLAVE STATUS\G
+STOP REPLICA;
+START REPLICA;
+exit
+@wait 3
+incident resolve

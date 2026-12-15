@@ -1,0 +1,2385 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 01:40 Kafka 消费积压 300 万
+#
+# 隐藏根因：双十一晚上 00:52，支付组发了 payment-service v4.2.0，上线「信用分期」。
+# 分期订单的 ORDER_PAID 事件里，payAmount 从数字（259.00）变成了对象 {"total":3999.00,"installments":12,...}。
+# 下游 order-sync（消费组 order-sync，6 个 Pod，12 个分区，key=orderId）用 Jackson 反序列化成 BigDecimal，直接抛
+# MismatchedInputException。order-sync 的重试逻辑是「订单一条都不能丢」：原地重试 10 次（2s 起翻倍，封顶 60s），
+# 重试完也不提交 offset，seek 回去下一轮继续重试——9 次等待加起来 302 秒，刚好比 max.poll.interval.ms（300 秒）多 2 秒
+# （上周 v1.9.3 才把重试次数从 5 改成 10）。
+# 于是：拿到毒消息的消费者 5 分钟没 poll → 被踢出组 → rebalance → 7 号分区分给别人 → 别人也卡死 → 再被踢……
+# eager rebalance 要等所有成员重新 join，卡在重试里的那个成员能把整个组拖在 PreparingRebalance 里好几分钟。
+# 整个消费组几乎不前进，积压到 300 万，用户付了钱订单还是「待付款」，仓库拿不到拣货单。
+# 而且积压里还埋着两条更早的毒消息（3 号、10 号分区），只要消费一往前走就会踩到；
+# payment-service 不回滚的话，每隔一阵还会产生新的毒消息。
+#
+# 正确姿势：kafka-consumer-groups --describe 看到 7 号分区 CURRENT-OFFSET 不动、CONSUMER-ID 一直在换、组在 rebalance →
+#           kubectl logs 看到 offset 18961207 反序列化失败、poll timeout、LeaveGroup →
+#           kafka-console-consumer 把这条消息拿出来看，payAmount 是个对象，header 里是 payment-service/4.2.0 →
+#           回滚 payment-service（止住新的毒消息）→
+#           处理毒消息：① kubectl set env 打开 ORDER_SYNC_DLQ_ENABLED（一劳永逸，之后的毒消息自动进 DLQ）；
+#                       或 ② 停掉消费者，--reset-offsets --to-offset 18961208 --topic order-events:7 --execute（要一条条跳）→
+#           扩到 12 个消费者（等于分区数）加速消化积压 → 积压清零后 incident resolve。
+# 主要的坑：扩到 50 个消费者（分区只有 12 个，多出来的全是闲人，每加入一个都要 rebalance，风暴更大）、
+#           反复重启消费者（每次重启又是一轮 rebalance + 重复消费，毒消息还在）、
+#           --reset-offsets --to-latest（监控瞬间清零，300 万条消息、几十万单付款直接丢了）、
+#           --to-earliest（把 7 天的消息全部重放一遍）、
+#           加分区（key 的哈希变了，同一个订单的事件跑到不同分区，顺序全乱；新分区还会因为 auto.offset.reset=latest 丢消息）、
+#           删消费组（auto.offset.reset=latest，重建后从最新开始，积压全丢）、
+#           调大 max.poll.interval.ms 或调小重试次数（风暴是停了，但毒消息所在的分区永远卡住）。
+
+schema_version: 1
+id: kafka-consumer-lag
+title: "01:40 Kafka 消费积压 300 万"
+summary: 双十一的尾巴，订单事件的消费组积压了 300 万条。用户付了钱，订单还显示待付款；仓库夜班坐着等拣货单。
+authors: [unreadcode]
+difficulty: 3
+domain: queue
+tags: [Kafka, 消费组, Rebalance, 毒消息, DLQ]
+
+teaser:
+  date: 11月12日 星期四
+  notifications:
+    - { app: 告警中心, time: "01:12", title: "[P1] order-sync", text: 消费组积压 52 万条，持续 10 分钟 }
+    - { app: 告警中心, time: "01:31", title: "[P0] order-sync", text: 消费组积压 241 万条，订单状态同步延迟 33 分钟 }
+    - { app: 【P0】双十一订单履约群, time: "01:36", title: Lily, text: "@值班 好多用户说付了钱订单还是待付款，已经有人付两遍了" }
+    - { app: 电话, time: "01:39", title: 王总, text: 未接来电（2） }
+
+clock:
+  start: "01:40"
+  already_elapsed: 28      # 01:12 第一次告警
+  max_minutes: 240
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P0] order-sync      消费组积压 {{commas(round(lag))}} 条
+  [P1] order-sync      订单状态同步延迟 {{round(delay_min)}} 分钟
+
+  手机在枕头底下震了第四次。01:40。
+  双十一刚过去一个多小时，零点那一波尾单还在往里涌。今晚你值班。
+  你摸黑打开电脑，连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】双十一订单履约群"
+  me: 值班工程师（你）
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: Lily, title: 客服主管 }
+    pm:     { name: Kevin, title: 产品经理 }
+    intern: { name: 小李, title: 实习生 }
+    wms:    { name: 老刘, title: 仓储夜班主管 }
+    paydev: { name: 小吴, title: 支付组后端 }
+    owner:  { name: 老周, title: 订单中台负责人 }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  replicas:       { init: 6, min: 0, max: 100, doc: order-sync 的副本数（每个 Pod 一个消费者；集群最多再塞得下 30 个） }
+  host:           { init: 0, doc: 最近一次 ssh 到的 Kafka 机器（1/2/3） }
+  poll_ms:        { init: 300000, doc: max.poll.interval.ms }
+  retry_n:        { init: 10, doc: ORDER_SYNC_RETRY_MAX_ATTEMPTS }
+  partitions:     { init: 12, doc: order-events 的分区数 }
+  lag_free:       { init: 2749703, min: 0, doc: 没被毒消息卡住的分区上的积压 }
+  prod_pp:        { init: 0, doc: 开局以来每个分区新写入的消息数 }
+  pp_alter:       { init: 0, doc: 加分区那一刻的 prod_pp }
+  consumed_total: { init: 0, doc: 开局以来一共消费了多少条 }
+  cons_rate:      { init: 21000, doc: 上一分钟消费了多少条 }
+  share:          { init: 0, doc: 临时变量 }
+  # 毒消息：0 = 7 号分区（开局已卡住） 1 = 3 号分区 2 = 10 号分区（埋在积压里）
+  #         3 = 5 号分区 4 = 11 号分区（payment-service 还没回滚的话，之后才产生）
+  # 状态：0 还没消费到 1 卡在这里 2 已处理（跳过或进了 DLQ） 3 被 to-latest 之类连同积压一起跳过了
+  st0:            { init: 1 }
+  st1:            { init: 0 }
+  st2:            { init: 0 }
+  st3:            { init: 0 }
+  st4:            { init: 0 }
+  po0:            { init: 18961207, doc: 毒消息所在的 offset }
+  po1:            { init: 0 }
+  po2:            { init: 0 }
+  po3:            { init: 0 }
+  po4:            { init: 0 }
+  pos1:           { init: 650000, doc: 消费到第几条时会踩到这条毒消息 }
+  pos2:           { init: 1500000 }
+  pos3:           { init: 0 }
+  pos4:           { init: 0 }
+  rb_left:        { init: 0, min: 0, doc: 接下来几分钟整个组都在 rebalance（重启、扩容造成的） }
+  rebalances:     { init: 23, doc: 00:58 以来 rebalance 的次数 }
+  dupes:          { init: 41200, doc: rebalance 导致的重复消费 }
+  lost:           { init: 0, doc: 被跳过、再也不会被消费的消息 }
+  misorder:       { init: 0, doc: 乱序导致状态错乱的订单 }
+  dlq_count:      { init: 0, doc: 进了 order-events.DLQ 的消息 }
+  skipped:        { init: 0, doc: 用 reset-offsets 精确跳过的毒消息 }
+  double_paid:    { init: 1830, doc: 看到「待付款」又付了一遍的用户 }
+  peak_lag:       { init: 3050000 }
+  peak_replicas:  { init: 6 }
+  healthy_minutes: { init: 0 }
+  boss_patience:  { init: 100, min: 0, max: 100 }
+  cs_anger:       { init: 50, min: 0, max: 100 }
+  boss_calls:     { init: 0 }
+  loss:           { init: 86000, doc: 你醒来之前已经损失的 }
+
+flags:
+  buggy: true           # payment-service 还是 v4.2.0
+  dlq_on: false         # order-sync 打开了 DLQ
+  no_kick: false        # 调大了 max.poll.interval.ms 或调小了重试次数：不会再被踢出组，但会永远卡在毒消息上
+  group_deleted: false  # 消费组被删了，下次启动按 auto.offset.reset=latest 从最新开始
+  altered: false        # 给 order-events 加了分区
+  prod3: false
+  prod4: false
+  d0: false             # 这条毒消息进了 DLQ
+  d1: false
+  d2: false
+  d3: false
+  d4: false
+
+derived:
+  in_rate: "80000 * clamp(1 - (hour - 1.67) * 0.25, 0.3, 1) + max(0, hour - 6.3) * 50000"
+  members: "min(replicas, 30)"
+  c: "min(members, partitions)"
+  stuck: "(st0 == 1 ? 1 : 0) + (st1 == 1 ? 1 : 0) + (st2 == 1 ? 1 : 0) + (st3 == 1 ? 1 : 0) + (st4 == 1 ? 1 : 0)"
+  n_free: "max(1, partitions - stuck)"
+  leo7: "19261504 + floor(prod_pp)"
+  leo3: "19072444 + floor(prod_pp)"
+  leo10: "19056544 + floor(prod_pp)"
+  leo5: "19028272 + floor(prod_pp)"
+  leo11: "19173160 + floor(prod_pp)"
+  lag_stuck: "(st0 == 1 ? leo7 - po0 : 0) + (st1 == 1 ? leo3 - po1 : 0) + (st2 == 1 ? leo10 - po2 : 0) + (st3 == 1 ? leo5 - po3 : 0) + (st4 == 1 ? leo11 - po4 : 0)"
+  lag: "lag_free + lag_stuck"
+  storm: "stuck > 0 && !no_kick && members > 0"
+  pause: "storm ? clamp(0.8 + 0.07 * (stuck - 1) + max(0, members - partitions) * 0.004, 0, 0.97) : 0"
+  cap: "rb_left > 0 ? 0 : max(0, c - stuck) * 25000 * (1 - pause)"
+  rb_inc: "storm ? 0.3 + 0.25 * stuck + max(0, members - partitions) * 0.02 : 0"
+  rebalancing: "members > 0 && (rb_left > 0 || (storm && (minute * 7) % 10 < pause * 6))"
+  group_state: "members == 0 ? 'Empty' : rebalancing ? 'PreparingRebalance' : 'Stable'"
+  active: "members > 0 && !rebalancing"
+  gen: "1850 + floor(rebalances)"
+  uid: "floor(rebalances)"
+  q: "floor(partitions / max(c, 1))"
+  r: "partitions % max(c, 1)"
+  delay_min: "lag / in_rate"
+  unpaid: "round(lag * 0.12)"
+  is_fixed: "stuck == 0 && delay_min < 3 && members > 0"
+  head_p: "st0 == 1 ? 7 : st1 == 1 ? 3 : st2 == 1 ? 10 : st3 == 1 ? 5 : st4 == 1 ? 11 : -1"
+  head_o: "st0 == 1 ? po0 : st1 == 1 ? po1 : st2 == 1 ? po2 : st3 == 1 ? po3 : st4 == 1 ? po4 : 0"
+  head_key: "head_p == 7 ? 'O20261112005318842' : head_p == 3 ? 'O20261112010407735' : head_p == 10 ? 'O20261112011929016' : head_p == 5 ? 'O20261112015811583' : 'O20261112022207219'"
+  sync_rev: "count('set_env_sync') + count('rollout_restart') + count('undo_sync')"
+  sync_rs: "sync_rev % 4 == 0 ? '6d8f7c9b54' : sync_rev % 4 == 1 ? '7b5c4d9f86' : sync_rev % 4 == 2 ? '58c9f7d6b4' : '9d6b8c5f47'"
+  sync_age: "did('rollout_sync') ? str(since('rollout_sync')) + 'm' : '3d4h'"
+  pay_age: "buggy ? str(48 + minute) + 'm' : str(since('rollback_pay')) + 'm'"
+  sync_cpu: "members == 0 ? 0 : storm ? 18 : round(120 + cap / max(c, 1) / 40)"
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  - id: rebalance-clock
+    when: rb_left > 0
+    do: [{ add: { rb_left: -1 } }]
+
+  # 生产：双十一的尾单越来越少，早上 6 点多又开始上量
+  - id: produce
+    do:
+      - add:
+          prod_pp: in_rate / partitions
+          lag_free: in_rate * n_free / partitions
+
+  # payment-service 不回滚，分期订单就会继续产生毒消息（追加在积压的末尾）
+  - id: poison-born
+    when: buggy
+    do:
+      - when: minute >= 20 && !prod3
+        set: { prod3: true, pos3: "consumed_total + lag" }
+      - when: minute >= 45 && !prod4
+        set: { prod4: true, pos4: "consumed_total + lag" }
+
+  - id: consume
+    do:
+      - set: { cons_rate: "min(lag_free, cap)" }
+      - add: { lag_free: -cons_rate, consumed_total: cons_rate }
+
+  # 消费往前走，就会踩到埋在积压里的毒消息
+  - id: poison-hit
+    when: members > 0
+    do:
+      - when: st1 == 0 && consumed_total >= pos1
+        do:
+          - when: dlq_on
+            set: { st1: 2, d1: true }
+            add: { dlq_count: 1 }
+            alert: { level: p2, text: "[order-sync] 1 条消息转入 order-events.DLQ：order-events-3，payAmount 反序列化失败" }
+          - when: "!dlq_on"
+            tag: poison_hit
+            set: { st1: 1, share: "lag_free / n_free" }
+          - when: st1 == 1 && po1 == 0
+            set: { po1: "round(19072444 + prod_pp - share)" }
+            add: { lag_free: -share }
+            alert: { level: p1, text: "[order-sync] order-events-3 消费停滞：committed offset 3 分钟没有变化" }
+      - when: st2 == 0 && consumed_total >= pos2
+        do:
+          - when: dlq_on
+            set: { st2: 2, d2: true }
+            add: { dlq_count: 1 }
+            alert: { level: p2, text: "[order-sync] 1 条消息转入 order-events.DLQ：order-events-10，payAmount 反序列化失败" }
+          - when: "!dlq_on"
+            tag: poison_hit
+            set: { st2: 1, share: "lag_free / n_free" }
+          - when: st2 == 1 && po2 == 0
+            set: { po2: "round(19056544 + prod_pp - share)" }
+            add: { lag_free: -share }
+            alert: { level: p1, text: "[order-sync] order-events-10 消费停滞：committed offset 3 分钟没有变化" }
+      - when: prod3 && st3 == 0 && consumed_total >= pos3
+        do:
+          - when: dlq_on
+            set: { st3: 2, d3: true }
+            add: { dlq_count: 1 }
+            alert: { level: p2, text: "[order-sync] 1 条消息转入 order-events.DLQ：order-events-5，payAmount 反序列化失败" }
+          - when: "!dlq_on"
+            tag: poison_hit
+            set: { st3: 1, share: "lag_free / n_free" }
+          - when: st3 == 1 && po3 == 0
+            set: { po3: "round(19028272 + prod_pp - share)" }
+            add: { lag_free: -share }
+            alert: { level: p1, text: "[order-sync] order-events-5 消费停滞：committed offset 3 分钟没有变化" }
+      - when: prod4 && st4 == 0 && consumed_total >= pos4
+        do:
+          - when: dlq_on
+            set: { st4: 2, d4: true }
+            add: { dlq_count: 1 }
+            alert: { level: p2, text: "[order-sync] 1 条消息转入 order-events.DLQ：order-events-11，payAmount 反序列化失败" }
+          - when: "!dlq_on"
+            tag: poison_hit
+            set: { st4: 1, share: "lag_free / n_free" }
+          - when: st4 == 1 && po4 == 0
+            set: { po4: "round(19173160 + prod_pp - share)" }
+            add: { lag_free: -share }
+            alert: { level: p1, text: "[order-sync] order-events-11 消费停滞：committed offset 3 分钟没有变化" }
+
+  # 加了分区以后：同一个订单的事件落到了不同分区，有一段时间会持续乱序
+  - id: misorder
+    when: altered
+    do:
+      - add:
+          misorder: "in_rate * 0.012 * max(0, 1 - since('alter') / 40)"
+          loss: "in_rate * 0.012 * max(0, 1 - since('alter') / 40) * 18"
+
+  - id: bleeding
+    do:
+      - add:
+          rebalances: rb_inc
+          dupes: rb_inc * c * 250
+          double_paid: unpaid * 0.0004
+          loss: unpaid * 0.011 + unpaid * 0.0004 * 6
+          boss_patience: "-min(delay_min, 60) / 150"
+          cs_anger: "delay_min > 5 ? 0.9 : -1.2"
+      # 老板最受不了的不是故障，是没有消息
+      - when: minute > 20 && since('status_update') > 25 && delay_min > 5
+        add: { boss_patience: -0.8 }
+      - set:
+          healthy_minutes: "stuck == 0 && delay_min < 3 && members > 0 ? healthy_minutes + 1 : 0"
+          peak_lag: max(peak_lag, lag)
+          peak_replicas: max(peak_replicas, replicas)
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p0, text: "[order-sync] 消费组积压 {{commas(round(lag))}} 条，已持续 28 分钟" }
+  - at: 0
+    alert: { level: p1, text: "[order-sync] 订单状态同步延迟 {{round(delay_min)}} 分钟" }
+  - at: 0
+    chat: { from: cs, text: "@值班 好多用户说付了钱订单还是「待付款」，有人已经付了两遍了，进线排队 300 多" }
+  - at: 2
+    chat: { from: wms, text: "仓库这边从 1 点左右就没收到新的拣货单了，夜班 40 个人坐着干等。双十一的单子明天要出库的啊" }
+  - at: 4
+    chat: { from: boss, text: "@值班 什么情况？积压是什么意思，消息丢了没有？" }
+  - at: 6
+    when: delay_min > 10 && !did('scale')
+    chat: { from: intern, text: "积压了就扩容呗，把消费者扩到 50 个，几分钟就消化完了 💪" }
+  - at: 9
+    when: delay_min > 10
+    chat: { from: pm, text: "双十一的尾单还在进来……这个和零点那波流量有关系吗？要不要先限流？" }
+  - at: 12
+    when: delay_min > 10
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 15
+    when: delay_min > 10 && !did('to_latest')
+    chat: { from: intern, text: "要不直接把 offset reset 到 latest？新订单先跑起来，积压的那些明天再慢慢补 🤔" }
+  - at: 18
+    when: delay_min > 10
+    chat: { from: cs, text: "进线 600+ 了，微博上有人截图说「双十一付款被吞了」，还有人发了律师函模板" }
+  - at: 21
+    when: delay_min > 10 && !altered
+    chat: { from: intern, text: "我搜了一下，消费慢就加分区，分区多了并行度就上去了。12 个太少了吧，加到 48？" }
+  - at: 23
+    when: delay_min > 10
+    chat: { from: boss, text: "给我一个 ETA。现在、立刻。" }
+    do: [{ add: { boss_patience: -5 } }]
+  - at: 27
+    when: delay_min > 10
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - id: owner-hint
+    when: "!dlq_on && (minute >= 30 || (minute >= 10 && found('poison')))"
+    chat:
+      from: owner
+      text: "刚看到群……order-sync 是我们组的。上周 v1.9.3 为了大促把失败重试从 5 次改成了 10 次，下游抖的时候怕丢单。DLQ 那个开关（ORDER_SYNC_DLQ_ENABLED）测试环境开过没问题，生产还没敢开。你看着办，要开的话我没意见"
+  - id: paydev-early
+    when: minute >= 38 && !found('payload') && !found('release')
+    chat: { from: paydev, text: "被群消息震醒……我 00:52 发了 payment-service v4.2.0，上了信用分期，应该和 order-sync 没关系吧？" }
+  - id: paydev-confess
+    when: found('payload') || (did('rollback_pay') && since('rollback_pay') >= 3)
+    chat:
+      from: paydev
+      text: "看到你们贴的消息了……分期订单的 payAmount 我改成了对象 {total, installments, perPeriod}，想着下游都是 Map 接的。没想到 order-sync 是强类型 BigDecimal 😭 是我的锅"
+  - at: 46
+    when: delay_min > 10
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && delay_min > 5
+    chat: { from: boss, text: "快半个小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我现在就把阿强叫起来。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "我已经把 CEO 拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: double-paid
+    when: double_paid > 6000
+    chat: { from: cs, text: "重复付款的用户已经 {{commas(round(double_paid))}} 个了，财务说退款手续费要我们部门出……" }
+    do: [{ add: { boss_patience: -4 } }]
+
+  # ---- 扩容
+  - id: scale-storm-alert
+    when: did('scale_storm') && storm
+    alert: { level: p1, text: "[order-sync] 消费组 {{members}} 个成员，10 分钟内 rebalance {{round(rb_inc * 10)}} 次" }
+  - id: scale-storm-intern
+    when: did('scale_storm') && since('scale_storm') == 3 && storm
+    chat: { from: intern, text: "咦……扩了以后消费速度怎么更低了 🙈" }
+  - id: pending-pods
+    when: replicas > 30
+    alert: { level: p2, text: "[k8s] {{replicas - 30}} 个 order-sync Pod Pending：0/18 nodes are available: 18 Insufficient cpu" }
+  - id: idle-hint
+    when: members > partitions && !storm && since('scale') >= 3
+    chat: { from: owner, text: "describe 里有 {{members - partitions}} 个消费者一个分区都没分到……分区只有 {{partitions}} 个，消费者多了也没用" }
+
+  # ---- 重启
+  - id: restart-cs
+    when: since('restart_consumer') == 2 && count('restart_consumer') == 2
+    chat: { from: cs, text: "刚才好像动了一下，又不动了……" }
+  - id: restart-boss
+    when: count('restart_consumer') >= 3 && since('restart_consumer') == 1
+    chat: { from: boss, text: "你已经重启 {{count('restart_consumer')}} 次了。重启要是有用，现在早好了。" }
+    do: [{ add: { boss_patience: -8 } }]
+
+  # ---- reset 到 latest / 删组：先是「好了」，然后才发现丢了
+  - id: latest-boss
+    when: since('to_latest') == 1
+    chat: { from: boss, text: "积压清零了？可以啊！" }
+    do: [{ add: { boss_patience: 10 } }]
+  - id: latest-wms
+    when: since('to_latest') == 6
+    chat: { from: wms, text: "新单子的拣货单下来了。但是 1 点到 {{hhmm(100 + minute - since('to_latest'))}} 之间付款的单子，一张都没有？？那可是几十万单" }
+    do: [{ add: { boss_patience: -15, cs_anger: 15 } }]
+  - id: latest-boss-2
+    when: since('to_latest') == 8
+    chat: { from: boss, text: "你跳过了多少条消息？那些订单现在算什么状态？？" }
+    do: [{ add: { boss_patience: -10 } }]
+
+  # ---- to-earliest
+  - id: earliest-cs
+    when: since('to_earliest') == 3
+    chat: { from: cs, text: "？？？用户收到短信「您的订单已发货」，可那是上周的订单！还有人说积分到账了两次！" }
+    do: [{ add: { boss_patience: -15, cs_anger: 20 } }]
+  - id: earliest-alert
+    when: since('to_earliest') == 1
+    alert: { level: p0, text: "[order-sync] 消费组积压 {{commas(round(lag))}} 条" }
+
+  # ---- 加分区
+  - id: alter-cs
+    when: altered && since('alter') == 4
+    chat: { from: cs, text: "有用户说付完款，订单先变成「已付款」，刷新一下又变回「待付款」了？？" }
+    do: [{ add: { boss_patience: -10, cs_anger: 10 } }]
+  - id: alter-owner
+    when: altered && since('alter') == 6
+    chat: { from: owner, text: "谁给 order-events 加分区了？key 是 orderId，分区数一变哈希就全变了，同一个订单的 CREATED 和 PAID 会跑到两个分区上……而且我们 auto.offset.reset 是 latest" }
+  - id: alter-alert
+    when: altered && misorder > 1000
+    alert: { level: p1, text: "[order-sync] 订单状态回退告警：{{commas(round(misorder))}} 单从「已付款」回到「待付款」" }
+
+  # ---- 回滚支付
+  - id: rollback-pm
+    when: did('rollback_pay') && since('rollback_pay') == 2
+    chat: { from: pm, text: "分期入口怎么没了？活动页上「12 期免息」还挂着呢……算了，先保交易，分期明天再上" }
+
+  # ---- DLQ
+  - id: dlq-owner
+    when: dlq_on && since('dlq_on') == 3
+    chat: { from: owner, text: "DLQ 开了是吧，我盯一下 order-events.DLQ。里面的消息明天我们手工补单" }
+
+  # ---- 恢复
+  - id: drain-cs
+    when: stuck == 0 && members > 0 && delay_min < 15 && minute > 5 && !did('to_latest')
+    chat: { from: cs, text: "用户说订单状态变成已付款了！进线在往下掉 🙏" }
+  - id: drain-wms
+    when: stuck == 0 && members > 0 && delay_min < 8 && minute > 5 && !did('to_latest')
+    chat: { from: wms, text: "拣货单哗哗地下来了，夜班开工了 👍" }
+  - id: recovered-alert
+    when: healthy_minutes == 2
+    once: false
+    cooldown: 20
+    alert: { level: resolved, text: "[order-sync] 消费组积压 {{commas(round(lag))}} 条，同步延迟 {{fixed(delay_min * 60, 0)}} 秒，告警已恢复" }
+  - id: recovered-hint
+    when: healthy_minutes >= 3 && !did('declare')
+    chat: { from: boss, text: "监控看着好了？好了就在群里发个通报（incident resolve），然后写复盘。" }
+  - id: morning
+    when: hour >= 6.5 && delay_min > 10
+    alert: { level: p1, text: "[order-sync] 早高峰下单量上涨，同步延迟 {{round(delay_min)}} 分钟" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: lag, label: order-sync 消费积压, value: lag / 10000, unit: 万条, warn: 10, crit: 50, decimals: 1 }
+  - { id: rate, label: 消费速率, value: cons_rate / 60, unit: 条/s, decimals: 0 }
+  - { id: inrate, label: 生产速率, value: in_rate / 60, unit: 条/s, decimals: 0 }
+  - { id: rebalance, label: Rebalance 次数（每 10 分钟）, value: "rb_inc * 10 + (rb_left > 0 ? 6 : 0)", unit: 次, warn: 1, crit: 4, decimals: 0 }
+  - { id: delay, label: 订单状态同步延迟, value: delay_min, unit: 分钟, warn: 3, crit: 10, decimals: 1 }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 客服群怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  k1:
+    prompt: "oncall@prod-kafka-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-kafka-01 closed."
+  k2:
+    prompt: "oncall@prod-kafka-02:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-kafka-02 closed."
+  k3:
+    prompt: "oncall@prod-kafka-03:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-kafka-03 closed."
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: |
+      你在群里发了一条消息：【已恢复】订单状态同步已恢复，积压已消化，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和客服
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 8
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧修。" }
+            add: { boss_patience: -3 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 8, cs_anger: -6 }
+      - when: found('poison') || found('payload')
+        chat: { from: boss, text: "好，有方向就行。消息别丢，抓紧。" }
+
+  - name: incident
+    context: "*"
+    usage: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: "你打开了飞行模式，把手机扣在床头，翻身睡了过去。世界清静了。"
+    do:
+      - skip: 163
+      - after: 163
+        do: [{ finish: airplane }]
+
+  - name: date
+    context: "*"
+    output: "Thu Nov 12 {{clock}}:{{zpad(minute * 7 % 60, 2)}} CST 2026"
+
+  - name: kcat **
+    aliases: ["kafkacat **", "kcat"]
+    context: "*"
+    output: |
+      -bash: kcat: command not found
+      （这台机器上没装 kcat，只有 /opt/kafka/bin 下面那一套 .sh。）
+
+  # ======================================================== Kafka 命令行（跳板机和 Kafka 机器上都有）
+  # ---------------------------------------------- kafka-consumer-groups：重置单个分区到指定 offset
+  - name: "*kafka-consumer-groups* ** --to-offset {off} ** --topic order-events:{p} **"
+    aliases:
+      - "*kafka-consumer-groups* ** --topic order-events:{p} ** --to-offset {off} **"
+      - "*kafka-consumer-groups* ** --to-offset={off} ** --topic order-events:{p} **"
+      - "*kafka-consumer-groups* ** --topic order-events:{p} ** --to-offset={off} **"
+      - "*kafka-consumer-groups* ** --to-offset {off} ** --topic=order-events:{p} **"
+      - "*kafka-consumer-groups* ** --topic=order-events:{p} ** --to-offset {off} **"
+      - "*kafka-consumer-groups* ** --to-offset={off} ** --topic=order-events:{p} **"
+      - "*kafka-consumer-groups* ** --topic=order-events:{p} ** --to-offset={off} **"
+    context: "*"
+    args: { off: { type: int }, p: { type: int } }
+    variants:
+      - &no_bootstrap
+        when: "!contains(input, '--bootstrap-server')"
+        output: |
+          Missing required argument "[bootstrap-server]"
+          Option                                  Description
+          ------                                  -----------
+          --bootstrap-server <String: server to   REQUIRED: The server(s) to connect to.
+            connect to>
+      - &no_group
+        when: "!contains(input, '--group') && !contains(input, '--all-groups')"
+        output: "Error: Option [reset-offsets] takes one of these options: [all-groups], [group]"
+      - &not_reset
+        when: "!contains(input, '--reset-offsets')"
+        output: "Error: Option [to-offset] can't be used without [reset-offsets]"
+      - &other_group
+        when: "!contains(input, 'order-sync')"
+        output: "（这个消费组没有积压，好好的。你把命令删掉了。）"
+      - &no_partition
+        when: p >= partitions
+        output: "Error: Executing consumer group command failed due to org.apache.kafka.common.errors.UnknownTopicOrPartitionException: This server does not host this topic-partition."
+      - &dry_run
+        when: "!contains(input, '--execute')"
+        tag: dry_run
+        output: |
+          {{#if !contains(input, '--dry-run')}}
+          WARN: No action will be performed as the --execute option is missing. In a future major release, the default behavior of this command will be to prompt the user before executing the reset rather than doing a dry run. You should add the --dry-run option explicitly if you are scripting this command and want to keep the current default behavior without prompting.
+          {{/if}}
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(off), 15)}}
+      - &group_active
+        when: members > 0
+        output: "Error: Assignments can only be reset if the group 'order-sync' is inactive, but the current state is {{group_state}}."
+      # 精确跳过毒消息
+      - when: "((p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1)) && off == (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) + 1"
+        tag: skip_poison
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(off), 15)}}
+        do:
+          - add:
+              skipped: 1
+              lag_free: "19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - off"
+          - set:
+              st0: "p == 7 ? 2 : st0"
+              st1: "p == 3 ? 2 : st1"
+              st2: "p == 10 ? 2 : st2"
+              st3: "p == 5 ? 2 : st3"
+              st4: "p == 11 ? 2 : st4"
+      # 跳过了毒消息，但多跳了一截
+      - when: "((p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1)) && off > (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) + 1"
+        tag: skip_poison
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(min(off, 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp))), 15)}}
+        do:
+          - set: { share: "min(off, 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp))" }
+          - add:
+              skipped: 1
+              lost: "share - (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) - 1"
+              loss: "(share - (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) - 1) * 3"
+              lag_free: "19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - share"
+          - set:
+              st0: "p == 7 ? 2 : st0"
+              st1: "p == 3 ? 2 : st1"
+              st2: "p == 10 ? 2 : st2"
+              st3: "p == 5 ? 2 : st3"
+              st4: "p == 11 ? 2 : st4"
+      # 卡住的分区，但没有越过毒消息
+      - when: "(p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1)"
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(off), 15)}}
+        do:
+          - add: { dupes: "max(0, (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) - off)" }
+      # 没卡住的分区：往前跳就是丢消息，往回拨就是重复消费
+      - when: "off > 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free)"
+        tag: skip_normal
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(min(off, 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp))), 15)}}
+          （{{p}} 号分区上并没有卡住的消息。你刚才跳过的是一段正常的订单事件。）
+        do:
+          - set: { share: "min(round(lag_free / n_free), min(off, 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp)) - (19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free)))" }
+          - add: { lost: share, loss: share * 3, lag_free: -share }
+    output: |
+
+      GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+      order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(off), 15)}}
+    do:
+      - add:
+          dupes: "max(0, 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free) - off)"
+          lag_free: "max(0, 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free) - off)"
+
+  # ---------------------------------------------- 单个分区 --shift-by
+  - name: "*kafka-consumer-groups* ** --shift-by {k} ** --topic order-events:{p} **"
+    aliases:
+      - "*kafka-consumer-groups* ** --topic order-events:{p} ** --shift-by {k} **"
+      - "*kafka-consumer-groups* ** --shift-by={k} ** --topic order-events:{p} **"
+      - "*kafka-consumer-groups* ** --topic order-events:{p} ** --shift-by={k} **"
+      - "*kafka-consumer-groups* ** --shift-by {k} ** --topic=order-events:{p} **"
+      - "*kafka-consumer-groups* ** --topic=order-events:{p} ** --shift-by {k} **"
+    context: "*"
+    args: { k: { type: int }, p: { type: int } }
+    variants:
+      - *no_bootstrap
+      - *no_group
+      - when: "!contains(input, '--reset-offsets')"
+        output: "Error: Option [shift-by] can't be used without [reset-offsets]"
+      - *other_group
+      - *no_partition
+      - when: "!contains(input, '--execute')"
+        tag: dry_run
+        output: |
+          {{#if !contains(input, '--dry-run')}}
+          WARN: No action will be performed as the --execute option is missing. In a future major release, the default behavior of this command will be to prompt the user before executing the reset rather than doing a dry run. You should add the --dry-run option explicitly if you are scripting this command and want to keep the current default behavior without prompting.
+          {{/if}}
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(((p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1) ? (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) : 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free)) + k), 15)}}
+      - *group_active
+      - when: "((p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1)) && k >= 1"
+        tag: skip_poison
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str((p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) + k), 15)}}
+        do:
+          - add:
+              skipped: 1
+              lost: k - 1
+              loss: (k - 1) * 3
+              lag_free: "max(0, 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) - k)"
+          - set:
+              st0: "p == 7 ? 2 : st0"
+              st1: "p == 3 ? 2 : st1"
+              st2: "p == 10 ? 2 : st2"
+              st3: "p == 5 ? 2 : st3"
+              st4: "p == 11 ? 2 : st4"
+      - when: "(p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1)"
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str((p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) + k), 15)}}
+        do: [{ add: { dupes: "max(0, -k)" } }]
+      - when: k > 0
+        tag: skip_normal
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free) + k), 15)}}
+          （{{p}} 号分区上并没有卡住的消息。你跳过了 {{k}} 条正常的订单事件。）
+        do: [{ add: { lost: "min(k, lag_free / n_free)", loss: "min(k, lag_free / n_free) * 3", lag_free: "-min(k, lag_free / n_free)" } }]
+    output: |
+
+      GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+      order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free) + k), 15)}}
+    do: [{ add: { dupes: "-k", lag_free: "-k" } }]
+
+  # ---------------------------------------------- 单个分区 --to-latest / --to-earliest / ...
+  - name: "*kafka-consumer-groups* ** --topic order-events:{p} **"
+    aliases: ["*kafka-consumer-groups* ** --topic=order-events:{p} **"]
+    context: "*"
+    args: { p: { type: int } }
+    variants:
+      - *no_bootstrap
+      - *no_group
+      - when: "!contains(input, '--reset-offsets')"
+        output: "（--describe 不用指定分区：kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync）"
+      - *other_group
+      - *no_partition
+      - when: "contains(input, '--to-datetime') || contains(input, '--by-duration')"
+        output: "（你盯着 --to-datetime 想了半天：{{p}} 号分区该回到几点几分？哪一条之前处理过、哪一条没有？算不清楚，你把命令删掉了。）"
+      - when: "!contains(input, '--to-latest') && !contains(input, '--to-earliest') && !contains(input, '--to-current')"
+        output: "Error: Option [reset-offsets] takes exactly one of these options: [to-datetime], [by-duration], [to-earliest], [to-latest], [shift-by], [from-file], [to-current], [to-offset]"
+      - when: "!contains(input, '--execute')"
+        tag: dry_run
+        output: |
+          {{#if !contains(input, '--dry-run')}}
+          WARN: No action will be performed as the --execute option is missing. In a future major release, the default behavior of this command will be to prompt the user before executing the reset rather than doing a dry run. You should add the --dry-run option explicitly if you are scripting this command and want to keep the current default behavior without prompting.
+          {{/if}}
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(contains(input, '--to-latest') ? 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) : contains(input, '--to-earliest') ? 12893110 + p * 977 : ((p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1) ? (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) : 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free))), 15)}}
+      - *group_active
+      - when: contains(input, '--to-latest')
+        tag: to_latest
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp)), 15)}}
+        do:
+          - set:
+              share: "(p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1) ? 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) : round(lag_free / n_free)"
+          - add:
+              lost: share
+              loss: share * 3
+              lag_free: "(p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1) ? 0 : -share"
+          - set:
+              st0: "p == 7 && st0 <= 1 ? 3 : st0"
+              st1: "p == 3 && st1 <= 1 ? 3 : st1"
+              st2: "p == 10 && st2 <= 1 ? 3 : st2"
+              st3: "p == 5 && st3 <= 1 ? 3 : st3"
+              st4: "p == 11 && st4 <= 1 ? 3 : st4"
+      - when: contains(input, '--to-earliest')
+        tag: to_earliest
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str(12893110 + p * 977), 15)}}
+        do:
+          - add: { lag_free: 6200000, dupes: 6200000 }
+    output: |
+
+      GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+      order-sync                     order-events                   {{padr(str(p), 10)}} {{padr(str((p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1) ? (p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4) : 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) - round(lag_free / n_free)), 15)}}
+
+  # ---------------------------------------------- 整个 topic 的 --shift-by
+  - name: "*kafka-consumer-groups* ** --reset-offsets ** --shift-by {k} **"
+    aliases:
+      - "*kafka-consumer-groups* ** --shift-by {k} ** --reset-offsets **"
+      - "*kafka-consumer-groups* ** --reset-offsets ** --shift-by={k} **"
+      - "*kafka-consumer-groups* ** --shift-by={k} ** --reset-offsets **"
+    context: "*"
+    args: { k: { type: int } }
+    variants:
+      - *no_bootstrap
+      - *no_group
+      - *other_group
+      - &no_scope
+        when: "!contains(input, '--topic') && !contains(input, '--all-topics')"
+        output: "Error: One of the reset scopes should be defined: --all-topics, --topic."
+      - when: "!contains(input, '--execute')"
+        tag: dry_run
+        output: |
+          {{#if !contains(input, '--dry-run')}}
+          WARN: No action will be performed as the --execute option is missing. In a future major release, the default behavior of this command will be to prompt the user before executing the reset rather than doing a dry run. You should add the --dry-run option explicitly if you are scripting this command and want to keep the current default behavior without prompting.
+          {{/if}}
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          {{#each i in range(partitions)}}
+          order-sync                     order-events                   {{padr(str(i), 10)}} {{padr(str(((i == 7 && st0 == 1) || (i == 3 && st1 == 1) || (i == 10 && st2 == 1) || (i == 5 && st3 == 1) || (i == 11 && st4 == 1) ? (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) : (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) - (i >= 12 ? min(floor(prod_pp - pp_alter), round(in_rate / partitions * 0.3)) : round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100)))) + k), 15)}}
+          {{/each}}
+      - *group_active
+      - when: k >= 1
+        tag: skip_poison
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          {{#each i in range(partitions)}}
+          order-sync                     order-events                   {{padr(str(i), 10)}} {{padr(str(((i == 7 && st0 == 1) || (i == 3 && st1 == 1) || (i == 10 && st2 == 1) || (i == 5 && st3 == 1) || (i == 11 && st4 == 1) ? (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) : (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) - (i >= 12 ? min(floor(prod_pp - pp_alter), round(in_rate / partitions * 0.3)) : round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100)))) + k), 15)}}
+          {{/each}}
+          {{#if stuck < partitions}}
+          （卡住的分区跳过了毒消息；另外 {{partitions - stuck}} 个分区上本来没卡，各自也被跳过了 {{k}} 条正常消息。）
+          {{/if}}
+        do:
+          - add:
+              skipped: stuck
+              lost: "(partitions - stuck) * k + stuck * (k - 1)"
+              loss: "((partitions - stuck) * k + stuck * (k - 1)) * 3"
+              lag_free: "lag_stuck - stuck * k - (partitions - stuck) * k"
+          - set:
+              st0: "st0 == 1 ? 2 : st0"
+              st1: "st1 == 1 ? 2 : st1"
+              st2: "st2 == 1 ? 2 : st2"
+              st3: "st3 == 1 ? 2 : st3"
+              st4: "st4 == 1 ? 2 : st4"
+    output: |
+
+      GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+      {{#each i in range(partitions)}}
+      order-sync                     order-events                   {{padr(str(i), 10)}} {{padr(str(((i == 7 && st0 == 1) || (i == 3 && st1 == 1) || (i == 10 && st2 == 1) || (i == 5 && st3 == 1) || (i == 11 && st4 == 1) ? (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) : (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) - (i >= 12 ? min(floor(prod_pp - pp_alter), round(in_rate / partitions * 0.3)) : round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100)))) + k), 15)}}
+      {{/each}}
+    do: [{ add: { dupes: "-k * partitions", lag_free: "-k * partitions" } }]
+
+  # ---------------------------------------------- 整个 topic 的其他 reset
+  - name: "kafka-consumer-groups.sh ** --reset-offsets **"
+    aliases: ["*kafka-consumer-groups* ** --reset-offsets **"]
+    context: "*"
+    help: 重置消费组的 offset（要先停掉消费者）
+    variants:
+      - *no_bootstrap
+      - *no_group
+      - *other_group
+      - *no_scope
+      - when: "contains(input, '--to-datetime') || contains(input, '--by-duration')"
+        output: "（你盯着 --to-datetime 想了半天：{{partitions}} 个分区各自卡在不同的时间点，回到哪一刻才既不丢也不重？算不清楚，你把命令删掉了。）"
+      - when: "!contains(input, '--to-latest') && !contains(input, '--to-earliest') && !contains(input, '--to-current') && !contains(input, '--to-offset')"
+        output: "Error: Option [reset-offsets] takes exactly one of these options: [to-datetime], [by-duration], [to-earliest], [to-latest], [shift-by], [from-file], [to-current], [to-offset]"
+      - when: "!contains(input, '--execute')"
+        tag: dry_run
+        output: |
+          {{#if !contains(input, '--dry-run')}}
+          WARN: No action will be performed as the --execute option is missing. In a future major release, the default behavior of this command will be to prompt the user before executing the reset rather than doing a dry run. You should add the --dry-run option explicitly if you are scripting this command and want to keep the current default behavior without prompting.
+          {{/if}}
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          {{#each i in range(partitions)}}
+          order-sync                     order-events                   {{padr(str(i), 10)}} {{padr(str(contains(input, '--to-latest') ? (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) : contains(input, '--to-earliest') ? (i < 12 ? 12893110 + i * 977 : 0) : contains(input, '--to-offset') ? '（--to-offset 的值）' : ((i == 7 && st0 == 1) || (i == 3 && st1 == 1) || (i == 10 && st2 == 1) || (i == 5 && st3 == 1) || (i == 11 && st4 == 1) ? (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) : (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) - (i >= 12 ? min(floor(prod_pp - pp_alter), round(in_rate / partitions * 0.3)) : round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100))))), 15)}}
+          {{/each}}
+          {{#if contains(input, '--to-offset')}}
+          （所有分区都会被设成同一个 offset。可 {{partitions}} 个分区的 offset 各不相同……）
+          {{/if}}
+      - *group_active
+      - when: contains(input, '--to-latest') || contains(input, '--to-offset')
+        tag: to_latest
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          {{#each i in range(partitions)}}
+          order-sync                     order-events                   {{padr(str(i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)), 15)}}
+          {{/each}}
+          {{#if contains(input, '--to-offset')}}
+          （你填的 offset 比好几个分区的 LOG-END-OFFSET 还大，Kafka 把它们都设到了末尾。）
+          {{/if}}
+        do:
+          - add: { lost: lag, loss: lag * 3, consumed_total: lag_free }
+          - set:
+              lag_free: 0
+              st0: "st0 <= 1 ? 3 : st0"
+              st1: "st1 <= 1 ? 3 : st1"
+              st2: "st2 <= 1 ? 3 : st2"
+              st3: "prod3 && st3 <= 1 ? 3 : st3"
+              st4: "prod4 && st4 <= 1 ? 3 : st4"
+      - when: contains(input, '--to-earliest')
+        tag: to_earliest
+        output: |
+
+          GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+          {{#each i in range(partitions)}}
+          order-sync                     order-events                   {{padr(str(i < 12 ? 12893110 + i * 977 : 0), 15)}}
+          {{/each}}
+        do:
+          - add: { lag_free: 74400000, dupes: 74400000 }
+    output: |
+
+      GROUP                          TOPIC                          PARTITION  NEW-OFFSET     
+      {{#each i in range(partitions)}}
+      order-sync                     order-events                   {{padr(str(i), 10)}} {{padr(str(((i == 7 && st0 == 1) || (i == 3 && st1 == 1) || (i == 10 && st2 == 1) || (i == 5 && st3 == 1) || (i == 11 && st4 == 1) ? (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) : (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) - (i >= 12 ? min(floor(prod_pp - pp_alter), round(in_rate / partitions * 0.3)) : round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100))))), 15)}}
+      {{/each}}
+      （--to-current：什么都没变。）
+
+  # ---------------------------------------------- 删除消费组
+  - name: "*kafka-consumer-groups* ** --delete **"
+    context: "*"
+    variants:
+      - *no_bootstrap
+      - when: "contains(input, '--delete-offsets')"
+        output: "（--delete-offsets 删掉的是已提交的 offset，效果和删组一样：下次按 auto.offset.reset 走。你停住了。）"
+      - when: "!contains(input, '--group') && !contains(input, '--all-groups')"
+        output: "Error: Option [delete] takes one of these options: [all-groups], [group]"
+      - when: "!contains(input, 'order-sync') || contains(input, '--all-groups')"
+        output: "（删别的消费组？它们又没出问题。你冷静了一下。）"
+      - when: group_deleted
+        output: |
+          Error: Deletion of some consumer groups failed:
+          * Group 'order-sync' could not be deleted due to: java.util.concurrent.ExecutionException: org.apache.kafka.common.errors.GroupIdNotFoundException: The group id does not exist.
+      - when: members > 0
+        output: |
+          Error: Deletion of some consumer groups failed:
+          * Group 'order-sync' could not be deleted due to: java.util.concurrent.ExecutionException: org.apache.kafka.common.errors.GroupNotEmptyException: The group is not empty.
+    tag: delete_group
+    output: |
+      Deletion of requested consumer groups ('order-sync') was successful.
+    do: [{ set: { group_deleted: true } }]
+
+  # ---------------------------------------------- 查看
+  - name: "kafka-consumer-groups.sh ** --list **"
+    aliases: ["*kafka-consumer-groups* ** --list **"]
+    context: "*"
+    help: 列出消费组
+    variants:
+      - *no_bootstrap
+    output: |
+      bi-collector
+      coupon-settle
+      {{#if !group_deleted}}
+      order-sync
+      {{/if}}
+      risk-audit
+      search-indexer
+
+  - name: "*kafka-consumer-groups* ** --describe ** --state **"
+    aliases: ["*kafka-consumer-groups* ** --state ** --describe **"]
+    context: "*"
+    variants:
+      - *no_bootstrap
+      - when: group_deleted
+        output: "Error: Consumer group 'order-sync' does not exist."
+      - when: "contains(input, 'bi-collector')"
+        output: |
+
+          GROUP        COORDINATOR (ID)       ASSIGNMENT-STRATEGY  STATE                #MEMBERS
+          bi-collector prod-kafka-03:9092 (3) range                Stable               3
+    do:
+      - when: storm
+        clue: rebalance
+    output: |
+
+      GROUP      COORDINATOR (ID)       ASSIGNMENT-STRATEGY  STATE                #MEMBERS
+      order-sync prod-kafka-02:9092 (2) {{members == 0 ? padr('', 20) : padr('range', 20)}} {{padr(group_state, 20)}} {{members}}
+      {{#if rebalancing && storm}}
+      （「generation」已经到 {{gen}} 了。正常的消费组一天也不会 rebalance 几次。）
+      {{/if}}
+
+  - name: "*kafka-consumer-groups* ** --describe ** --members **"
+    aliases: ["*kafka-consumer-groups* ** --members ** --describe **"]
+    context: "*"
+    variants:
+      - *no_bootstrap
+      - when: group_deleted
+        output: "Error: Consumer group 'order-sync' does not exist."
+      - when: members == 0
+        output: "\nConsumer group 'order-sync' has no active members."
+      - when: rebalancing
+        output: "\nWarning: Consumer group 'order-sync' is rebalancing."
+        do:
+          - when: storm
+            clue: rebalance
+    output: |
+
+      GROUP      CONSUMER-ID                                                HOST          CLIENT-ID             #PARTITIONS     
+      {{#each j in range(members)}}
+      order-sync consumer-order-sync-1-{{((uid * 5 + j * 7) % 12) == 0 ? '3e0b7a51-6c2d-4f8e-9b14-7d2a6c0e91f3' : ((uid * 5 + j * 7) % 12) == 1 ? '9a1f4c06-2b7e-4d31-8c5a-e60f3b9d2a47' : ((uid * 5 + j * 7) % 12) == 2 ? '71c2e8d4-0f9a-4b6c-a3e1-5d8b27c4f0e9' : ((uid * 5 + j * 7) % 12) == 3 ? 'c4d90b3f-58e1-4a27-b6f0-29e7a1c5d384' : ((uid * 5 + j * 7) % 12) == 4 ? '0b6a3f2e-91c4-4d7a-8e5f-2a1c9d7b3e60' : ((uid * 5 + j * 7) % 12) == 5 ? 'e58f1d7c-3a64-4b90-9d2e-c7b04f6a1825' : ((uid * 5 + j * 7) % 12) == 6 ? '2d7c9e41-b05f-4c83-a1d6-8e3f52b0c97a' : ((uid * 5 + j * 7) % 12) == 7 ? 'f13a6b08-d72c-4e5f-b94a-06c1e8d3a275' : ((uid * 5 + j * 7) % 12) == 8 ? '86e4c2a9-1f3b-4d07-9e6c-b5a2d0f74c18' : ((uid * 5 + j * 7) % 12) == 9 ? '5c0f8d3e-7a29-4b61-8f4d-d91e6b3c0a52' : ((uid * 5 + j * 7) % 12) == 10 ? 'a7d31e5b-4c80-4f2a-b7e9-3f6c08d1e4b9' : 'd29b6f04-e83a-4c15-a0d7-71f5c2e9b836'}} {{padr('/10.244.' + str(j % 3 + 1) + '.' + str((j * 37 + 11) % 240 + 10), 13)}} consumer-order-sync-1 {{j < c ? (j < r ? q + 1 : q) : 0}}
+      {{/each}}
+      {{#if members > partitions}}
+      （{{members - partitions}} 个消费者的 #PARTITIONS 是 0：分区只有 {{partitions}} 个，一个分区同一时刻只能给组里的一个消费者。）
+      {{/if}}
+    do:
+      - when: storm
+        clue: rebalance
+
+  - name: "kafka-consumer-groups.sh ** --describe **"
+    aliases: ["*kafka-consumer-groups* ** --describe **"]
+    context: "*"
+    help: 查看消费组的 offset 和积压
+    variants:
+      - *no_bootstrap
+      - when: "!contains(input, '--group') && !contains(input, '--all-groups')"
+        output: "Error: Option [describe] takes one of these options: [all-groups], [group]"
+      - when: "contains(input, 'bi-collector')"
+        clue: kafka_ok
+        output: |
+
+          GROUP        TOPIC        PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID                                                HOST          CLIENT-ID
+          {{#each i in range(partitions)}}
+          {{#each leo in range(i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter), (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) + 1)}}
+          bi-collector order-events {{padr(str(i), 10)}} {{padr(str(leo - (17 + (i * 13 + minute * 7) % 90)), 15)}} {{padr(str(leo), 15)}} {{padr(str(17 + (i * 13 + minute * 7) % 90), 15)}} consumer-bi-collector-1-{{i % 3 == 0 ? '1d4f8a2c-6b3e-4c9d-a7f1-2e8b5c0d9a63' : i % 3 == 1 ? '8b2e6f1a-3c7d-4a5e-9f0b-6d1c4e8a2f57' : '4a9c3e7b-0d5f-4b2a-8c6e-f3a1d7b9e024'}} {{padr('/10.244.' + str(i % 3 + 4) + '.' + str(40 + i % 3 * 17), 13)}} consumer-bi-collector-1
+          {{/each}}
+          {{/each}}
+          （同一个 topic，bi-collector 的积压只有几十条。Kafka 本身没问题，慢的是 order-sync。）
+      - when: "!contains(input, 'order-sync') && !contains(input, '--all-groups')"
+        output: "（那个消费组没有告警，积压是 0。）"
+      - when: group_deleted
+        output: "Error: Consumer group 'order-sync' does not exist."
+    tag: describe
+    clue: lag
+    output: |
+      {{#if members == 0}}
+
+      Consumer group 'order-sync' has no active members.
+      {{/if}}
+      {{#if rebalancing}}
+
+      Warning: Consumer group 'order-sync' is rebalancing.
+      {{/if}}
+
+      GROUP      TOPIC        PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             {{active ? padr('CONSUMER-ID', 58) : 'CONSUMER-ID'}} {{active ? padr('HOST', 13) : 'HOST'}} CLIENT-ID
+      {{#each i in range(partitions)}}
+      {{#each leo in range(i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter), (i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) + 1)}}
+      {{#each lg in range((i == 7 && st0 == 1) || (i == 3 && st1 == 1) || (i == 10 && st2 == 1) || (i == 5 && st3 == 1) || (i == 11 && st4 == 1) ? leo - (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) : (i == 7 && st0 == 2) || (i == 3 && st1 == 2 && po1 > 0) || (i == 10 && st2 == 2 && po2 > 0) || (i == 5 && st3 == 2 && po3 > 0) || (i == 11 && st4 == 2 && po4 > 0) ? min(round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100)), leo - (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) - 1) : i >= 12 ? min(leo, round(in_rate / partitions * 0.3)) : round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100)), ((i == 7 && st0 == 1) || (i == 3 && st1 == 1) || (i == 10 && st2 == 1) || (i == 5 && st3 == 1) || (i == 11 && st4 == 1) ? leo - (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) : (i == 7 && st0 == 2) || (i == 3 && st1 == 2 && po1 > 0) || (i == 10 && st2 == 2 && po2 > 0) || (i == 5 && st3 == 2 && po3 > 0) || (i == 11 && st4 == 2 && po4 > 0) ? min(round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100)), leo - (i == 7 ? po0 : i == 3 ? po1 : i == 10 ? po2 : i == 5 ? po3 : po4) - 1) : i >= 12 ? min(leo, round(in_rate / partitions * 0.3)) : round(lag_free / n_free * (1 + ((i * 7) % 12 - 5.5) / 100))) + 1)}}
+      {{#each j in range(i < r * (q + 1) ? floor(i / (q + 1)) : r + floor((i - r * (q + 1)) / max(q, 1)), (i < r * (q + 1) ? floor(i / (q + 1)) : r + floor((i - r * (q + 1)) / max(q, 1))) + 1)}}
+      order-sync order-events {{padr(str(i), 10)}} {{padr(str(leo - lg), 15)}} {{padr(str(leo), 15)}} {{padr(str(lg), 15)}} {{active ? 'consumer-order-sync-1-' + (((uid * 5 + j * 7) % 12) == 0 ? '3e0b7a51-6c2d-4f8e-9b14-7d2a6c0e91f3' : ((uid * 5 + j * 7) % 12) == 1 ? '9a1f4c06-2b7e-4d31-8c5a-e60f3b9d2a47' : ((uid * 5 + j * 7) % 12) == 2 ? '71c2e8d4-0f9a-4b6c-a3e1-5d8b27c4f0e9' : ((uid * 5 + j * 7) % 12) == 3 ? 'c4d90b3f-58e1-4a27-b6f0-29e7a1c5d384' : ((uid * 5 + j * 7) % 12) == 4 ? '0b6a3f2e-91c4-4d7a-8e5f-2a1c9d7b3e60' : ((uid * 5 + j * 7) % 12) == 5 ? 'e58f1d7c-3a64-4b90-9d2e-c7b04f6a1825' : ((uid * 5 + j * 7) % 12) == 6 ? '2d7c9e41-b05f-4c83-a1d6-8e3f52b0c97a' : ((uid * 5 + j * 7) % 12) == 7 ? 'f13a6b08-d72c-4e5f-b94a-06c1e8d3a275' : ((uid * 5 + j * 7) % 12) == 8 ? '86e4c2a9-1f3b-4d07-9e6c-b5a2d0f74c18' : ((uid * 5 + j * 7) % 12) == 9 ? '5c0f8d3e-7a29-4b61-8f4d-d91e6b3c0a52' : ((uid * 5 + j * 7) % 12) == 10 ? 'a7d31e5b-4c80-4f2a-b7e9-3f6c08d1e4b9' : 'd29b6f04-e83a-4c15-a0d7-71f5c2e9b836') : '-          '}} {{active ? padr('/10.244.' + str(j % 3 + 1) + '.' + str((j * 37 + 11) % 240 + 10), 13) : '-   '}} {{active ? 'consumer-order-sync-1' : '-'}}
+      {{/each}}
+      {{/each}}
+      {{/each}}
+      {{/each}}
+      {{#if did('describe') && stuck > 0}}
+      （和上一次比：{{head_p}} 号分区的 CURRENT-OFFSET 还是 {{head_o}}，一条都没动。{{storm ? '其他分区也只往前挪了一点点。' : ''}}）
+      {{/if}}
+      {{#if did('describe') && storm && active}}
+      （CONSUMER-ID 又全换了一批。）
+      {{/if}}
+      {{#if contains(input, '--all-groups')}}
+      （bi-collector、coupon-settle 等其他消费组的积压都是几十条，这里省略了。）
+      {{/if}}
+    do:
+      - when: count('describe') >= 2 && stuck > 0
+        clue: frozen
+
+  - name: "*kafka-consumer-groups*"
+    aliases: ["*kafka-consumer-groups* **"]
+    context: "*"
+    output: |
+      Missing required argument "[bootstrap-server]"
+      （常用：kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync）
+
+  # ---------------------------------------------- kafka-console-consumer：把某一条消息拿出来看
+  - name: "kafka-console-consumer.sh ** --partition {p} ** --offset {o} **"
+    aliases:
+      - "*kafka-console-consumer* ** --partition {p} ** --offset {o} **"
+      - "*kafka-console-consumer* ** --offset {o} ** --partition {p} **"
+      - "*kafka-console-consumer* ** --partition={p} ** --offset={o} **"
+      - "*kafka-console-consumer* ** --offset={o} ** --partition={p} **"
+      - "*kafka-console-consumer* ** --partition {p} ** --offset={o} **"
+      - "*kafka-console-consumer* ** --partition={p} ** --offset {o} **"
+    context: "*"
+    help: 从指定分区、指定 offset 读消息
+    args: { p: { type: int }, o: { type: int } }
+    variants:
+      - *no_bootstrap
+      - when: "!contains(input, '--topic')"
+        output: "Exactly one of whitelist/topic is required."
+      - when: "contains(input, 'DLQ')"
+        output: |
+          {{#if dlq_count == 0}}
+          （order-events.DLQ 里没有消息，光标一直在闪。你按了 Ctrl+C。）
+          Processed a total of 0 messages
+          {{else}}
+          （DLQ 一共才 {{dlq_count}} 条，用 --from-beginning 看全部更方便。）
+          {{/if}}
+      - when: "!contains(input, 'order-events')"
+        output: "（这个 topic 和今晚的事没关系。）"
+      - when: p >= partitions
+        output: "[2026-11-12 {{clock}}:{{zpad(minute * 13 % 60, 2)}},118] ERROR Error processing message, terminating consumer process:  (kafka.tools.ConsoleConsumer$)\norg.apache.kafka.common.errors.TimeoutException: Timeout of 60000ms expired before the position for partition order-events-{{p}} could be determined\nProcessed a total of 0 messages"
+      - when: "(p == 7 && o == po0) || (p == 3 && po1 > 0 && o == po1) || (p == 10 && po2 > 0 && o == po2) || (p == 5 && po3 > 0 && o == po3) || (p == 11 && po4 > 0 && o == po4)"
+        clue: payload
+        tag: peek_poison
+        output: |
+          {{#if contains(input, 'print.timestamp=true')}}CreateTime:{{p == 7 ? '1794416321207' : p == 3 ? '1794416832884' : p == 10 ? '1794417690019' : p == 5 ? '1794420011402' : '1794421507716'}}	{{/if}}{{#if contains(input, 'print.partition=true')}}Partition:{{p}}	{{/if}}{{#if contains(input, 'print.offset=true')}}Offset:{{o}}	{{/if}}{{#if contains(input, 'print.headers=true')}}producer:payment-service/4.2.0,traceId:{{p == 7 ? '7c1e2a9f0b3d4e58' : p == 3 ? 'a04f9d2c71e8b365' : p == 10 ? '3be81f5a9c2d0e47' : p == 5 ? 'f26c0b8e4a1d7395' : '91d4e7a2c05b3f68'}},__TypeId__:com.shop.pay.event.OrderPaidEventV2	{{/if}}{{#if contains(input, 'print.key=true')}}{{p == 7 ? 'O20261112005318842' : p == 3 ? 'O20261112010407735' : p == 10 ? 'O20261112011929016' : p == 5 ? 'O20261112015811583' : 'O20261112022207219'}}	{{/if}}{"eventId":"{{p == 7 ? '5f1c9a2e-7b3d-4e8a-9c21-0d6e4b8f3a17' : p == 3 ? 'a83d0e51-2c9f-47b6-8e14-6f0b3d2a9c75' : p == 10 ? 'c7e24b90-1d5a-4f83-b6c2-9a0e7f1d3b48' : p == 5 ? '19b6f3d2-8e0a-4c57-a1f9-d4c2e7b05a36' : '6e0d9a4c-b3f1-42e8-9d75-0c8a1f6e2b93'}}","eventType":"ORDER_PAID","orderId":"{{p == 7 ? 'O20261112005318842' : p == 3 ? 'O20261112010407735' : p == 10 ? 'O20261112011929016' : p == 5 ? 'O20261112015811583' : 'O20261112022207219'}}","userId":{{p == 7 ? '81723309' : p == 3 ? '22918004' : p == 10 ? '40177362' : p == 5 ? '66120893' : '91827364'}},"payChannel":"CREDIT_INSTALLMENT","payAmount":{"total":{{p == 7 ? '3999.00' : p == 3 ? '6499.00' : p == 10 ? '2899.00' : p == 5 ? '1599.00' : '8999.00'}},"installments":{{p == 7 ? '12' : p == 3 ? '24' : p == 10 ? '6' : p == 5 ? '3' : '12'}},"perPeriod":{{p == 7 ? '333.25' : p == 3 ? '270.79' : p == 10 ? '483.17' : p == 5 ? '533.00' : '749.92'}}},"paidAt":"2026-11-12T{{p == 7 ? '00:58:41.207' : p == 3 ? '01:07:12.884' : p == 10 ? '01:21:30.019' : p == 5 ? '02:00:11.402' : '02:25:07.716'}}+08:00","schemaVersion":2}
+          {{#if contains(input, '--max-messages')}}
+          Processed a total of 1 messages
+          {{else}}
+          {"eventId":"0d3b7e91-4a6c-4f28-b5e0-8c1d9f2a6e47","eventType":"ORDER_PAID","orderId":"O2026111200{{p * 7 + 41}}1207{{p % 10}}","userId":{{30000000 + p * 1733117}},"payChannel":"ALIPAY","payAmount":259.00,"paidAt":"2026-11-12T00:58:41.311+08:00","schemaVersion":2}
+          {"eventId":"e9a2c4f1-6b08-4d3e-9c75-1f0b8d2e6a34","eventType":"ORDER_CREATED","orderId":"O2026111200{{p * 3 + 55}}4418{{p % 7}}","userId":{{50000000 + p * 911023}},"itemCount":2,"totalAmount":158.00,"createdAt":"2026-11-12T00:58:41.402+08:00","schemaVersion":3}
+          ^C（后面的消息哗哗地往下刷，你按了 Ctrl+C。）
+          Processed a total of 1873 messages
+          {{/if}}
+          （payAmount 是一个对象？正常的 ORDER_PAID 里，payAmount 是一个数字。{{contains(input, 'print.headers=true') ? '而且 __TypeId__ 是 OrderPaidEventV2。' : ''}}）
+      - when: "o >= (p < 12 ? 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter))"
+        output: |
+          （这个 offset 后面还没有消息，光标一直在闪。你按了 Ctrl+C。）
+          Processed a total of 0 messages
+      - when: "o < (p < 12 ? 12893110 + p * 977 : 0)"
+        output: |
+          [2026-11-12 {{clock}}:{{zpad(minute * 13 % 60, 2)}},402] WARN [Consumer clientId=console-consumer, groupId=console-consumer-{{rand_int(10000, 99999)}}] Resetting offset for partition order-events-{{p}} to position FetchPosition{offset={{p < 12 ? 12893110 + p * 977 : 0}}, offsetEpoch=Optional.empty, currentLeader=LeaderAndEpoch{leader=Optional[prod-kafka-0{{p % 3 + 1}}:9092 (id: {{p % 3 + 1}} rack: null)], epoch=41}}. (org.apache.kafka.clients.consumer.internals.SubscriptionState)
+          （这个 offset 已经超过 7 天的保留期被删掉了，Kafka 把你挪到了最早的一条。）
+          Processed a total of 0 messages
+    output: |
+      {{#each m in range(contains(input, '--max-messages') ? 1 : 3)}}
+      {{#if contains(input, 'print.partition=true')}}Partition:{{p}}	{{/if}}{{#if contains(input, 'print.offset=true')}}Offset:{{o + m}}	{{/if}}{{#if contains(input, 'print.headers=true')}}{{(o + m) % 3 == 0 ? 'producer:payment-service/4.2.0,__TypeId__:com.shop.pay.event.OrderPaidEvent' : (o + m) % 3 == 1 ? 'producer:order-api/3.17.2,__TypeId__:com.shop.order.event.OrderCreatedEvent' : 'producer:coupon-service/1.22.0,__TypeId__:com.shop.coupon.event.CouponUsedEvent'}}	{{/if}}{{#if contains(input, 'print.key=true')}}O20261112{{(o + m) % 900000 + 100000}}{{(o + m) % 900 + 100}}	{{/if}}{{(o + m) % 3 == 0 ? '{"eventId":"' + str(rand_int(10000000, 99999999)) + '-9c4e-4b1a-8f2d-' + str(rand_int(100000000000, 999999999999)) + '","eventType":"ORDER_PAID","orderId":"O20261112' + str((o + m) % 900000 + 100000) + str((o + m) % 900 + 100) + '","userId":' + str(rand_int(10000000, 99999999)) + ',"payChannel":"' + ((o + m) % 2 == 0 ? 'ALIPAY' : 'WECHAT') + '","payAmount":' + str(rand_int(29, 899)) + '.00,"paidAt":"2026-11-12T' + hhmm(100 + minute - round(((p < 12 ? 19000000 + ((p * 5) % 12) * 23117 + p * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)) - o) / (in_rate / partitions))) + ':' + zpad((o + m) * 7 % 60, 2) + '.' + str((o + m) % 900 + 100) + '+08:00","schemaVersion":2}' : (o + m) % 3 == 1 ? '{"eventId":"' + str(rand_int(10000000, 99999999)) + '-3a7f-4d20-b1e6-' + str(rand_int(100000000000, 999999999999)) + '","eventType":"ORDER_CREATED","orderId":"O20261112' + str((o + m) % 900000 + 100000) + str((o + m) % 900 + 100) + '","userId":' + str(rand_int(10000000, 99999999)) + ',"itemCount":' + str((o + m) % 4 + 1) + ',"totalAmount":' + str(rand_int(29, 1299)) + '.00,"schemaVersion":3}' : '{"eventId":"' + str(rand_int(10000000, 99999999)) + '-58b2-4e9c-a7d3-' + str(rand_int(100000000000, 999999999999)) + '","eventType":"COUPON_USED","orderId":"O20261112' + str((o + m) % 900000 + 100000) + str((o + m) % 900 + 100) + '","couponId":"C1111-' + str(rand_int(100000, 999999)) + '","discount":50.00,"schemaVersion":1}'}}
+      {{/each}}
+      {{#if contains(input, '--max-messages')}}
+      Processed a total of 1 messages
+      {{else}}
+      ^C（后面的消息哗哗地往下刷，你按了 Ctrl+C。）
+      Processed a total of {{rand_int(1500, 4000)}} messages
+      {{/if}}
+      {{#if (p == 7 && st0 == 1) || (p == 3 && st1 == 1) || (p == 10 && st2 == 1) || (p == 5 && st3 == 1) || (p == 11 && st4 == 1)}}
+      （看起来都是正常的订单事件。{{p}} 号分区卡在 {{p == 7 ? po0 : p == 3 ? po1 : p == 10 ? po2 : p == 5 ? po3 : po4}}，你看的是 {{o}}。）
+      {{/if}}
+
+  - name: "kafka-console-consumer.sh **"
+    aliases: ["*kafka-console-consumer* **"]
+    context: "*"
+    help: 消费 topic 里的消息（看看里面到底是什么）
+    variants:
+      - *no_bootstrap
+      - when: "!contains(input, '--topic')"
+        output: "Exactly one of whitelist/topic is required."
+      - when: "contains(input, '--offset') && !contains(input, '--partition')"
+        output: "The partition is required when offset is specified."
+      - when: "contains(input, 'DLQ') && dlq_count == 0"
+        output: |
+          （order-events.DLQ 里没有消息，光标一直在闪。你按了 Ctrl+C。）
+          Processed a total of 0 messages
+      - when: "contains(input, 'DLQ') && !contains(input, '--from-beginning')"
+        output: |
+          （没有 --from-beginning，console consumer 默认从最新开始读，等不到新消息。你按了 Ctrl+C。）
+          Processed a total of 0 messages
+      - when: "contains(input, 'DLQ')"
+        clue: payload
+        output: |
+          {{#if d0}}
+          {{#if contains(input, 'print.headers=true')}}kafka_dlt-exception-fqcn:com.fasterxml.jackson.databind.exc.MismatchedInputException,kafka_dlt-original-topic:order-events,kafka_dlt-original-offset:{{po0}}	{{/if}}{"eventId":"5f1c9a2e-7b3d-4e8a-9c21-0d6e4b8f3a17","eventType":"ORDER_PAID","orderId":"O20261112005318842","userId":81723309,"payChannel":"CREDIT_INSTALLMENT","payAmount":{"total":3999.00,"installments":12,"perPeriod":333.25},"paidAt":"2026-11-12T00:58:41.207+08:00","schemaVersion":2}
+          {{/if}}
+          {{#if d1}}
+          {{#if contains(input, 'print.headers=true')}}kafka_dlt-exception-fqcn:com.fasterxml.jackson.databind.exc.MismatchedInputException,kafka_dlt-original-topic:order-events,kafka_dlt-original-offset:{{po1}}	{{/if}}{"eventId":"a83d0e51-2c9f-47b6-8e14-6f0b3d2a9c75","eventType":"ORDER_PAID","orderId":"O20261112010407735","userId":22918004,"payChannel":"CREDIT_INSTALLMENT","payAmount":{"total":6499.00,"installments":24,"perPeriod":270.79},"paidAt":"2026-11-12T01:07:12.884+08:00","schemaVersion":2}
+          {{/if}}
+          {{#if d2}}
+          {{#if contains(input, 'print.headers=true')}}kafka_dlt-exception-fqcn:com.fasterxml.jackson.databind.exc.MismatchedInputException,kafka_dlt-original-topic:order-events,kafka_dlt-original-offset:{{po2}}	{{/if}}{"eventId":"c7e24b90-1d5a-4f83-b6c2-9a0e7f1d3b48","eventType":"ORDER_PAID","orderId":"O20261112011929016","userId":40177362,"payChannel":"CREDIT_INSTALLMENT","payAmount":{"total":2899.00,"installments":6,"perPeriod":483.17},"paidAt":"2026-11-12T01:21:30.019+08:00","schemaVersion":2}
+          {{/if}}
+          {{#if d3}}
+          {{#if contains(input, 'print.headers=true')}}kafka_dlt-exception-fqcn:com.fasterxml.jackson.databind.exc.MismatchedInputException,kafka_dlt-original-topic:order-events,kafka_dlt-original-offset:{{po3}}	{{/if}}{"eventId":"19b6f3d2-8e0a-4c57-a1f9-d4c2e7b05a36","eventType":"ORDER_PAID","orderId":"O20261112015811583","userId":66120893,"payChannel":"CREDIT_INSTALLMENT","payAmount":{"total":1599.00,"installments":3,"perPeriod":533.00},"paidAt":"2026-11-12T02:00:11.402+08:00","schemaVersion":2}
+          {{/if}}
+          {{#if d4}}
+          {{#if contains(input, 'print.headers=true')}}kafka_dlt-exception-fqcn:com.fasterxml.jackson.databind.exc.MismatchedInputException,kafka_dlt-original-topic:order-events,kafka_dlt-original-offset:{{po4}}	{{/if}}{"eventId":"6e0d9a4c-b3f1-42e8-9d75-0c8a1f6e2b93","eventType":"ORDER_PAID","orderId":"O20261112022207219","userId":91827364,"payChannel":"CREDIT_INSTALLMENT","payAmount":{"total":8999.00,"installments":12,"perPeriod":749.92},"paidAt":"2026-11-12T02:25:07.716+08:00","schemaVersion":2}
+          {{/if}}
+          ^C（等了几秒没有新消息，你按了 Ctrl+C。）
+          Processed a total of {{dlq_count}} messages
+          （DLQ 里全是 CREDIT_INSTALLMENT 的 ORDER_PAID：分期付款的订单。）
+      - when: "!contains(input, 'order-events')"
+        output: "（这个 topic 和今晚的事没关系。）"
+    output: |
+      {{#each m in range(5)}}
+      {{m % 3 == 0 ? '{"eventId":"' + str(rand_int(10000000, 99999999)) + '-9c4e-4b1a-8f2d-' + str(rand_int(100000000000, 999999999999)) + '","eventType":"ORDER_PAID","orderId":"O20261112' + str(rand_int(100000, 999999)) + str(rand_int(100, 999)) + '","userId":' + str(rand_int(10000000, 99999999)) + ',"payChannel":"ALIPAY","payAmount":' + str(rand_int(29, 899)) + '.00,"paidAt":"2026-11-12T' + clock + ':' + zpad(rand_int(0, 59), 2) + '.' + str(rand_int(100, 999)) + '+08:00","schemaVersion":2}' : m % 3 == 1 ? '{"eventId":"' + str(rand_int(10000000, 99999999)) + '-3a7f-4d20-b1e6-' + str(rand_int(100000000000, 999999999999)) + '","eventType":"ORDER_CREATED","orderId":"O20261112' + str(rand_int(100000, 999999)) + str(rand_int(100, 999)) + '","userId":' + str(rand_int(10000000, 99999999)) + ',"itemCount":' + str(rand_int(1, 5)) + ',"totalAmount":' + str(rand_int(29, 1299)) + '.00,"schemaVersion":3}' : '{"eventId":"' + str(rand_int(10000000, 99999999)) + '-58b2-4e9c-a7d3-' + str(rand_int(100000000000, 999999999999)) + '","eventType":"COUPON_USED","orderId":"O20261112' + str(rand_int(100000, 999999)) + str(rand_int(100, 999)) + '","couponId":"C1111-' + str(rand_int(100000, 999999)) + '","discount":50.00,"schemaVersion":1}'}}
+      {{/each}}
+      ^C（每秒一千多条，屏幕刷成了瀑布。你按了 Ctrl+C。）
+      Processed a total of {{rand_int(20000, 60000)}} messages
+      {{#if contains(input, '--from-beginning')}}
+      （--from-beginning 是从 7 天前开始读的。想看某一条，要指定 --partition 和 --offset。）
+      {{else}}
+      （这是 topic 末尾刚写进来的消息。想看某一条，要指定 --partition 和 --offset。）
+      {{/if}}
+
+  # ---------------------------------------------- kafka-topics
+  - name: "*kafka-topics* ** --alter ** --partitions {n} **"
+    aliases:
+      - "*kafka-topics* ** --partitions {n} ** --alter **"
+      - "*kafka-topics* ** --alter ** --partitions={n} **"
+      - "*kafka-topics* ** --partitions={n} ** --alter **"
+    context: "*"
+    args: { n: { type: int } }
+    variants:
+      - *no_bootstrap
+      - when: "!contains(input, 'order-events') || contains(input, 'DLQ')"
+        output: "（那个 topic 又不积压。你把命令删掉了。）"
+      - when: n < partitions
+        output: |
+          Error while executing topic command : Topic currently has {{partitions}} partitions, which is higher than the requested {{n}}.
+          [2026-11-12 {{clock}}:{{zpad(minute * 13 % 60, 2)}},771] ERROR org.apache.kafka.common.errors.InvalidPartitionsException: Topic currently has {{partitions}} partitions, which is higher than the requested {{n}}.
+           (kafka.admin.TopicCommand$)
+      - when: n == partitions
+        output: |
+          Error while executing topic command : Topic already has {{partitions}} partitions.
+          [2026-11-12 {{clock}}:{{zpad(minute * 13 % 60, 2)}},771] ERROR org.apache.kafka.common.errors.InvalidPartitionsException: Topic already has {{partitions}} partitions.
+           (kafka.admin.TopicCommand$)
+      - when: n > 200
+        output: |
+          Error while executing topic command : The partition count {{n}} exceeds the maximum allowed for this cluster (quota: 200 per topic).
+    tag: alter
+    output: |
+      （命令没有任何输出。在 Kafka 的世界里，这代表成功了。分区回不去了：Kafka 只能加分区，不能减。）
+    do:
+      - add:
+          lost: "in_rate * (n - partitions) / n * 0.5"
+          loss: "in_rate * (n - partitions) / n * 0.5 * 3"
+          rb_left: 1
+          rebalances: 2
+      - set: { altered: true, partitions: n, pp_alter: prod_pp }
+
+  - name: "*kafka-topics* ** --delete **"
+    context: "*"
+    output: "Error while executing topic command : Topic deletion is disabled.\n[2026-11-12 {{clock}}:{{zpad(minute * 13 % 60, 2)}},094] ERROR org.apache.kafka.common.errors.TopicDeletionDisabledException: Topic deletion is disabled.\n (kafka.admin.TopicCommand$)"
+
+  - name: "*kafka-topics* ** --create **"
+    context: "*"
+    output: "（建一个新 topic 也帮不了 order-sync。）"
+
+  - name: "*kafka-topics* ** --list **"
+    context: "*"
+    variants:
+      - *no_bootstrap
+    output: |
+      __consumer_offsets
+      inventory-events
+      order-events
+      order-events.DLQ
+      payment-events
+      user-events
+
+  - name: "kafka-topics.sh ** --describe **"
+    aliases: ["*kafka-topics* ** --describe **"]
+    context: "*"
+    help: 看 topic 的分区和副本
+    variants:
+      - *no_bootstrap
+      - when: "contains(input, 'DLQ')"
+        output: |
+          Topic: order-events.DLQ	TopicId: 8rKpW2xQSn6m0cYdF3tLhA	PartitionCount: 3	ReplicationFactor: 3	Configs: min.insync.replicas=2,cleanup.policy=delete,retention.ms=2592000000
+          	Topic: order-events.DLQ	Partition: 0	Leader: 1	Replicas: 1,2,3	Isr: 1,2,3
+          	Topic: order-events.DLQ	Partition: 1	Leader: 2	Replicas: 2,3,1	Isr: 2,3,1
+          	Topic: order-events.DLQ	Partition: 2	Leader: 3	Replicas: 3,1,2	Isr: 3,1,2
+          （DLQ topic 是两周前建好的，一直空着。）
+      - when: "!contains(input, 'order-events')"
+        output: "（你只关心 order-events。加上 --topic order-events。）"
+    clue: kafka_ok
+    output: |
+      Topic: order-events	TopicId: q3vX9kQeR2m8w1Zt7bYc0A	PartitionCount: {{partitions}}	ReplicationFactor: 3	Configs: min.insync.replicas=2,cleanup.policy=delete,segment.bytes=1073741824,retention.ms=604800000
+      {{#each i in range(partitions)}}
+      	Topic: order-events	Partition: {{i}}	Leader: {{i % 3 + 1}}	Replicas: {{i % 3 + 1}},{{(i + 1) % 3 + 1}},{{(i + 2) % 3 + 1}}	Isr: {{i % 3 + 1}},{{(i + 1) % 3 + 1}},{{(i + 2) % 3 + 1}}
+      {{/each}}
+      （所有分区的 ISR 都是满的，Leader 分布均匀。Kafka 集群本身很健康。）
+
+  - name: "*kafka-topics*"
+    aliases: ["*kafka-topics* **"]
+    context: "*"
+    output: "Missing required argument \"[bootstrap-server]\"\n（常用：kafka-topics.sh --bootstrap-server prod-kafka-01:9092 --describe --topic order-events）"
+
+  - name: "*kafka-get-offsets* **"
+    aliases: ["*kafka-run-class* ** GetOffsetShell **"]
+    context: "*"
+    variants:
+      - when: "contains(input, 'DLQ')"
+        output: |
+          order-events.DLQ:0:{{(d0 ? 1 : 0) + (d3 ? 1 : 0)}}
+          order-events.DLQ:1:{{(d1 ? 1 : 0) + (d4 ? 1 : 0)}}
+          order-events.DLQ:2:{{d2 ? 1 : 0}}
+    output: |
+      {{#each i in range(partitions)}}
+      order-events:{{i}}:{{i < 12 ? 19000000 + ((i * 5) % 12) * 23117 + i * 1031 + floor(prod_pp) : floor(prod_pp - pp_alter)}}
+      {{/each}}
+
+  - name: "*kafka-configs* **"
+    context: "*"
+    output: |
+      Dynamic configs for topic order-events are:
+        min.insync.replicas=2 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:min.insync.replicas=2, STATIC_BROKER_CONFIG:min.insync.replicas=2, DEFAULT_CONFIG:min.insync.replicas=1}
+        retention.ms=604800000 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:retention.ms=604800000}
+        segment.bytes=1073741824 sensitive=false synonyms={DYNAMIC_TOPIC_CONFIG:segment.bytes=1073741824, DEFAULT_CONFIG:log.segment.bytes=1073741824}
+
+  # ======================================================== 跳板机
+  - name: ls
+    aliases: [ls -l, ls -la, ls -al, ls ~]
+    output: "runbook.md  scripts/  .bash_history"
+
+  - name: ls scripts
+    aliases: [ls scripts/, ls ~/scripts, ls -l scripts]
+    output: "lag.sh  pods.sh"
+
+  - name: cat scripts/lag.sh
+    aliases: [cat ~/scripts/lag.sh, less scripts/lag.sh, vim scripts/lag.sh]
+    output: |
+      #!/bin/bash
+      # 看 order-sync 的积压，老周写的
+      kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+
+  - name: bash scripts/lag.sh
+    aliases: ["sh scripts/lag.sh", "./scripts/lag.sh", "scripts/lag.sh", "~/scripts/lag.sh", "bash ~/scripts/lag.sh"]
+    output: "（脚本里就一行 kafka-consumer-groups.sh --describe，你直接敲那条命令吧。）"
+
+  - name: cat runbook.md
+    aliases: ["cat ~/runbook.md", "less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*"]
+    help: 值班手册
+    output: |
+      # 交易中台值班手册 · 订单链路（最后更新：2026-10，双十一前）
+
+      ## 链路
+      用户付款 → payment-service 发 ORDER_PAID 到 Kafka（topic: order-events，12 分区，key = orderId）
+              → order-sync（消费组 order-sync，6 个 Pod）更新订单状态，再推给 WMS 生成拣货单、发积分、发短信
+              → bi-collector（另一个消费组）同一个 topic，给数仓用
+      order-api、coupon-service 也会往 order-events 里写 ORDER_CREATED、COUPON_USED 等事件。
+
+      ## 机器
+      - prod-kafka-01/02/03   Kafka 3.6 集群，每台 16C / 64G / 4T
+      - K8s（namespace=prod）：order-api、payment-service、order-sync、wms-push
+      - Kafka 命令行在 /opt/kafka/bin，跳板机和 Kafka 机器上都已经加进 PATH
+
+      ## 常用操作
+      - 看积压：kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+      - 看服务：kubectl get pods -n prod / kubectl logs <pod> -n prod
+      - 改配置：kubectl set env deploy/<服务> KEY=VALUE -n prod（会滚动重启）
+      - 发布记录：kubectl rollout history deploy/<服务> -n prod
+
+      ## 注意
+      - order-events 按 orderId 分区，同一订单的事件必须按顺序处理。加分区要走架构评审。
+      - 重置 offset 之前先 --dry-run 确认 NEW-OFFSET，而且必须先把消费者停掉（消费组是 Empty 才能重置）。
+
+      ## 事故沟通
+      - 每 10~15 分钟在群里同步一次进展：incident update <消息>
+      - 恢复后宣布：incident resolve
+
+  - name: cat .bash_history
+    aliases: [cat ~/.bash_history]
+    output: |
+      kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+      kubectl -n prod get pods | grep order-sync
+      kafka-console-consumer.sh --bootstrap-server prod-kafka-01:9092 --topic order-events --partition 0 --offset 15210334 --max-messages 1
+      kubectl -n prod scale deploy/order-sync --replicas=6
+      kubectl -n prod rollout history deploy/order-sync
+
+  - name: cat /etc/hosts
+    output: |
+      127.0.0.1    localhost
+      10.0.5.21    prod-kafka-01
+      10.0.5.22    prod-kafka-02
+      10.0.5.23    prod-kafka-03
+
+  - name: ssh prod-kafka-01
+    aliases: ["ssh * prod-kafka-01", "ssh *@prod-kafka-01", "ssh 10.0.5.21"]
+    help: 登录 Kafka 机器（01/02/03）
+    enter: k1
+    output: "Last login: Tue Nov 10 15:02:41 2026 from jump-01"
+    do: [{ set: { host: 1 } }]
+
+  - name: ssh prod-kafka-02
+    aliases: ["ssh * prod-kafka-02", "ssh *@prod-kafka-02", "ssh 10.0.5.22"]
+    enter: k2
+    output: "Last login: Wed Oct 28 10:47:19 2026 from jump-01"
+    do: [{ set: { host: 2 } }]
+
+  - name: ssh prod-kafka-03
+    aliases: ["ssh * prod-kafka-03", "ssh *@prod-kafka-03", "ssh 10.0.5.23"]
+    enter: k3
+    output: "Last login: Tue Nov 10 15:03:02 2026 from jump-01"
+    do: [{ set: { host: 3 } }]
+
+  - name: ssh {host}
+    aliases: ["ssh * {host}"]
+    args: { host: {} }
+    output: "ssh: Could not resolve hostname {{host}}: Name or service not known"
+
+  # 跳板机自己的系统命令（Kafka 机器上的版本在后面）
+  - name: top
+    aliases: ["htop", "top **"]
+    output: |
+      top - {{clock}}:12 up 88 days,  2:41,  3 users,  load average: 0.08, 0.05, 0.01
+      Tasks: 112 total,   1 running, 111 sleeping
+      %Cpu(s):  0.7 us,  0.3 sy,  0.0 ni, 99.0 id,  0.0 wa
+      （这是跳板机，很闲。）
+  - name: free
+    aliases: ["free **"]
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:          7.6Gi       1.1Gi       4.9Gi        12Mi       1.6Gi       6.3Gi
+      Swap:            0B          0B          0B
+  - name: df
+    aliases: ["df **"]
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/vda1        40G   13G   27G  33% /
+  - name: uptime
+    output: " {{clock}}:20 up 88 days,  2:41,  3 users,  load average: 0.08, 0.05, 0.01"
+  - name: systemctl status kafka
+    aliases: ["systemctl status kafka*", "service kafka status", "systemctl restart kafka*", "systemctl stop kafka*"]
+    output: "Unit kafka.service could not be found.\n（这是跳板机。Kafka 在 prod-kafka-01/02/03 上。）"
+  - name: tail ** /opt/kafka/logs/server.log
+    aliases: ["cat /opt/kafka/logs/server.log", "less /opt/kafka/logs/server.log", "grep ** /opt/kafka/logs/server.log", "tail /opt/kafka/logs/server.log", "tail ** server.log", "grep ** server.log"]
+    output: "tail: cannot open '/opt/kafka/logs/server.log' for reading: No such file or directory\n（跳板机上只有 Kafka 的命令行工具，日志在 Kafka 机器上。）"
+
+  # ---------------------------------------------- K8s
+  - name: kubectl get pods -n prod
+    aliases: ["kubectl ** get po* **", "kubectl ** get po*"]
+    help: 查看 Pod
+    output: |
+      NAME                                   READY   STATUS    RESTARTS   AGE
+      order-api-7d9f8b6c4d-x7v1n             1/1     Running   0          13d
+      order-api-7d9f8b6c4d-p3k8m             1/1     Running   0          13d
+      {{#each i in range(min(replicas, 40))}}
+      {{padr('order-sync-' + sync_rs + '-' + (i % 10 == 0 ? 'k2l' : i % 10 == 1 ? 'x7v' : i % 10 == 2 ? 'm3n' : i % 10 == 3 ? 'q8w' : i % 10 == 4 ? 'r5t' : i % 10 == 5 ? 'h3j' : i % 10 == 6 ? 'b9c' : i % 10 == 7 ? 'f4g' : i % 10 == 8 ? 'w2e' : 't6y') + ((i * 3 + floor(i / 10)) % 5 == 0 ? '4p' : (i * 3 + floor(i / 10)) % 5 == 1 ? '1n' : (i * 3 + floor(i / 10)) % 5 == 2 ? '7q' : (i * 3 + floor(i / 10)) % 5 == 3 ? '2z' : '8y'), 38)}} {{i < 30 ? (rb_left > 0 && i % 2 == 0 ? '0/1     Running   0          ' : '1/1     Running   0          ') + sync_age : '0/1     Pending   0          ' + str(since('scale')) + 'm'}}
+      {{/each}}
+      {{#if replicas > 40}}
+      ...（还有 {{replicas - 40}} 个 order-sync Pod，都是 Pending）
+      {{/if}}
+      {{padr('payment-service-' + (buggy ? '5b7c9d8f6' : '6f4d8c7b9') + '-q2w8e', 38)}} 1/1     Running   0          {{pay_age}}
+      {{padr('payment-service-' + (buggy ? '5b7c9d8f6' : '6f4d8c7b9') + '-z9x4c', 38)}} 1/1     Running   0          {{pay_age}}
+      {{padr('payment-service-' + (buggy ? '5b7c9d8f6' : '6f4d8c7b9') + '-v6n2m', 38)}} 1/1     Running   0          {{pay_age}}
+      wms-push-5c8d7f9b6-t4r7e               1/1     Running   0          41d
+      {{#if replicas > 30}}
+      （{{replicas - 30}} 个 order-sync Pod 一直 Pending：集群的 CPU 已经分完了。）
+      {{/if}}
+
+  - name: kubectl ** get deploy* **
+    aliases: ["kubectl ** get deploy*"]
+    output: |
+      NAME              READY   UP-TO-DATE   AVAILABLE   AGE
+      order-api         2/2     2            2           388d
+      order-sync        {{padr(str(members) + '/' + str(replicas), 7)}} {{padr(str(replicas), 12)}} {{padr(str(members), 11)}} 296d
+      payment-service   3/3     3            3           512d
+      wms-push          1/1     1            1           240d
+
+  - name: kubectl ** get hpa **
+    aliases: ["kubectl ** get hpa"]
+    output: "No resources found in prod namespace."
+
+  - name: kubectl ** get events **
+    aliases: ["kubectl ** get events", "kubectl ** get ev **"]
+    output: |
+      LAST SEEN   TYPE      REASON              OBJECT                                MESSAGE
+      {{#if did('rollout_sync')}}
+      {{since('rollout_sync')}}m          Normal    ScalingReplicaSet   deployment/order-sync                 Scaled up replica set order-sync-{{sync_rs}} to {{replicas}}
+      {{/if}}
+      {{#if replicas > 30}}
+      {{since('scale')}}m          Warning   FailedScheduling    pod/order-sync-{{sync_rs}}-k2l2z       0/18 nodes are available: 18 Insufficient cpu. preemption: 0/18 nodes are available: 18 No preemption victims found for incoming pod.
+      {{/if}}
+      {{48 + minute}}m         Normal    ScalingReplicaSet   deployment/payment-service            Scaled up replica set payment-service-5b7c9d8f6 to 3
+      {{#if !buggy}}
+      {{since('rollback_pay')}}m          Normal    ScalingReplicaSet   deployment/payment-service            Scaled up replica set payment-service-6f4d8c7b9 to 3
+      {{/if}}
+      （没有 OOMKilled，没有 CrashLoopBackOff。Pod 都活着。）
+
+  - name: kubectl ** top po* **
+    aliases: ["kubectl ** top po*"]
+    output: |
+      NAME                                   CPU(cores)   MEMORY(bytes)
+      order-api-7d9f8b6c4d-x7v1n             412m         1311Mi
+      {{#each i in range(min(members, 12))}}
+      {{padr('order-sync-' + sync_rs + '-' + (i % 10 == 0 ? 'k2l' : i % 10 == 1 ? 'x7v' : i % 10 == 2 ? 'm3n' : i % 10 == 3 ? 'q8w' : i % 10 == 4 ? 'r5t' : i % 10 == 5 ? 'h3j' : i % 10 == 6 ? 'b9c' : i % 10 == 7 ? 'f4g' : i % 10 == 8 ? 'w2e' : 't6y') + ((i * 3 + floor(i / 10)) % 5 == 0 ? '4p' : (i * 3 + floor(i / 10)) % 5 == 1 ? '1n' : (i * 3 + floor(i / 10)) % 5 == 2 ? '7q' : (i * 3 + floor(i / 10)) % 5 == 3 ? '2z' : '8y'), 38)}} {{padr(str(sync_cpu + (i * 7) % 11) + 'm', 12)}} {{900 + (i * 37) % 200}}Mi
+      {{/each}}
+      {{padr('payment-service-' + (buggy ? '5b7c9d8f6' : '6f4d8c7b9') + '-q2w8e', 38)}} 388m         1702Mi
+      {{#if storm}}
+      （order-sync 的 CPU 只有十几 millicore：消费者其实很闲，大部分时间在等——等重试的 sleep，等 rebalance。）
+      {{/if}}
+
+  - name: kubectl ** exec **
+    output: |
+      error: Internal error occurred: error executing command in container: failed to exec in container: failed to start exec "3f0a9c": OCI runtime exec failed: exec failed: unable to start container process: exec: "bash": executable file not found in $PATH: unknown
+      （镜像是 distroless 的，里面连 sh 都没有。）
+
+  # ---- 消费者日志
+  - name: kubectl logs deploy/order-sync -n prod
+    aliases: ["kubectl ** logs ** *order-sync* **", "kubectl ** logs ** *order-sync*", "stern ** order-sync **"]
+    help: 看 order-sync（消费者）的日志
+    variants:
+      - when: members == 0
+        output: "error: timed out waiting for the condition"
+      - when: storm
+        clue: poison
+        output: |
+          2026-11-12 {{hhmm(100 + minute - 6)}}:02.118  INFO 1 --- [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] Successfully joined group with generation Generation{generationId={{gen - 3}}, memberId='consumer-order-sync-1-0b6a3f2e-91c4-4d7a-8e5f-2a1c9d7b3e60', protocol='range'}
+          2026-11-12 {{hhmm(100 + minute - 6)}}:02.131  INFO 1 --- [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] Adding newly assigned partitions: order-events-{{head_p}}, order-events-{{head_p % 2 == 0 ? head_p + 1 : head_p - 1}}
+          2026-11-12 {{hhmm(100 + minute - 6)}}:02.140  INFO 1 --- [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] Setting offset for partition order-events-{{head_p}} to the committed offset FetchPosition{offset={{head_o}}, offsetEpoch=Optional[41], currentLeader=LeaderAndEpoch{leader=Optional[prod-kafka-0{{head_p % 3 + 1}}:9092 (id: {{head_p % 3 + 1}} rack: null)], epoch=41}}
+          2026-11-12 {{hhmm(100 + minute - 6)}}:02.388  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 1/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 2000ms
+          com.fasterxml.jackson.databind.exc.MismatchedInputException: Cannot deserialize value of type `java.math.BigDecimal` from Object value (token `JsonToken.START_OBJECT`)
+           at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 1, column: 187] (through reference chain: com.shop.order.sync.event.OrderPaidEvent["payAmount"])
+          	at com.fasterxml.jackson.databind.exc.MismatchedInputException.from(MismatchedInputException.java:59)
+          	at com.fasterxml.jackson.databind.DeserializationContext.reportInputMismatch(DeserializationContext.java:1767)
+          	at com.fasterxml.jackson.databind.deser.std.NumberDeserializers$BigDecimalDeserializer.deserialize(NumberDeserializers.java:1022)
+          	at com.fasterxml.jackson.databind.ObjectMapper.readValue(ObjectMapper.java:3829)
+          	at com.shop.order.sync.OrderEventListener.lambda$handle$0(OrderEventListener.java:88)
+          	at org.springframework.retry.support.RetryTemplate.doExecute(RetryTemplate.java:357)
+          	... 23 common frames omitted
+          2026-11-12 {{hhmm(100 + minute - 6)}}:04.391  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 2/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 4000ms
+          2026-11-12 {{hhmm(100 + minute - 6)}}:08.394  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 3/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 8000ms
+          2026-11-12 {{hhmm(100 + minute - 6)}}:16.397  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 4/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 16000ms
+          2026-11-12 {{hhmm(100 + minute - 6)}}:32.401  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 5/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 32000ms
+          2026-11-12 {{hhmm(100 + minute - 5)}}:04.405  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 6/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 60000ms
+          2026-11-12 {{hhmm(100 + minute - 4)}}:04.409  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 7/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 60000ms
+          2026-11-12 {{hhmm(100 + minute - 3)}}:04.412  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 8/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 60000ms
+          2026-11-12 {{hhmm(100 + minute - 2)}}:04.416  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 9/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 60000ms
+          2026-11-12 {{hhmm(100 + minute - 1)}}:02.140  WARN 1 --- [ad | order-sync] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] consumer poll timeout has expired. This means the time between subsequent calls to poll() was longer than the configured max.poll.interval.ms, which typically implies that the poll loop is spending too much time processing messages. You can address this either by increasing max.poll.interval.ms or by reducing the maximum size of batches returned in poll() with max.poll.records.
+          2026-11-12 {{hhmm(100 + minute - 1)}}:02.141  INFO 1 --- [ad | order-sync] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] Member consumer-order-sync-1-0b6a3f2e-91c4-4d7a-8e5f-2a1c9d7b3e60 sending LeaveGroup request to coordinator prod-kafka-02:9092 (id: 2147483645 rack: null) due to consumer poll timeout has expired.
+          2026-11-12 {{hhmm(100 + minute - 1)}}:04.420  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 10/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retries exhausted, seek back to {{head_o}} and retry on next poll (never skip)
+          2026-11-12 {{hhmm(100 + minute - 1)}}:04.433 ERROR 1 --- [ntainer#0-0-C-1] o.s.k.l.KafkaMessageListenerContainer    : Consumer exception
+          org.apache.kafka.clients.consumer.CommitFailedException: Offset commit cannot be completed since the consumer is not part of an active group for auto partition assignment; it is likely that the consumer was kicked out of the group.
+          2026-11-12 {{hhmm(100 + minute - 1)}}:04.502  INFO 1 --- [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] Lost previously assigned partitions order-events-{{head_p}}, order-events-{{head_p % 2 == 0 ? head_p + 1 : head_p - 1}}
+          2026-11-12 {{hhmm(100 + minute - 1)}}:04.503  INFO 1 --- [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] (Re-)joining group
+          2026-11-12 {{clock}}:{{zpad(minute * 11 % 50 + 5, 2)}}.877  INFO 1 --- [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] Successfully joined group with generation Generation{generationId={{gen}}, memberId='consumer-order-sync-1-{{uid % 2 == 0 ? 'f13a6b08-d72c-4e5f-b94a-06c1e8d3a275' : '86e4c2a9-1f3b-4d07-9e6c-b5a2d0f74c18'}}', protocol='range'}
+          2026-11-12 {{clock}}:{{zpad(minute * 11 % 50 + 5, 2)}}.881  INFO 1 --- [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-sync-1, groupId=order-sync] Adding newly assigned partitions: order-events-{{(head_p + 4) % 12}}, order-events-{{(head_p + 5) % 12}}
+          （{{head_p}} 号分区给了别的 Pod。在那个 Pod 的日志里，同样的故事正在从 attempt 1/{{retry_n}} 重新开始。）
+      - when: stuck > 0
+        clue: poison
+        output: |
+          2026-11-12 {{hhmm(100 + minute - 1)}}:58.302  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt {{retry_n}}/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retries exhausted, seek back to {{head_o}} and retry on next poll (never skip)
+          com.fasterxml.jackson.databind.exc.MismatchedInputException: Cannot deserialize value of type `java.math.BigDecimal` from Object value (token `JsonToken.START_OBJECT`)
+           at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 1, column: 187] (through reference chain: com.shop.order.sync.event.OrderPaidEvent["payAmount"])
+          2026-11-12 {{clock}}:00.311  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 1/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 2000ms
+          2026-11-12 {{clock}}:02.314  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : handle failed, attempt 2/{{retry_n}}, topic=order-events partition={{head_p}} offset={{head_o}} key={{head_key}}, retry in 4000ms
+          （没有 LeaveGroup 了，组也不 rebalance 了。这个 Pod 就这么原地转圈，{{head_p}} 号分区和它分到的另一个分区永远不会往前走。）
+      - when: altered && since('alter') < 40
+        output: |
+          2026-11-12 {{clock}}:11.208  INFO 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : batch done, partitions=[order-events-{{partitions - 2}}, order-events-{{partitions - 1}}], records=500, cost=1712ms
+          2026-11-12 {{clock}}:11.931  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderStateMachine         : order O20261112{{rand_int(100000, 999999)}}{{rand_int(100, 999)}} not found for ORDER_PAID (partition={{partitions - 1}}), create placeholder with status=PAID
+          2026-11-12 {{clock}}:12.044  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderStateMachine         : order O20261112{{rand_int(100000, 999999)}}{{rand_int(100, 999)}} ORDER_CREATED arrived after PAID (partition={{rand_int(0, 11)}}), status PAID -> WAIT_PAY
+          （同一个订单的 CREATED 和 PAID 跑到了两个分区上，谁先到全看运气。）
+    output: |
+      2026-11-12 {{clock}}:04.118  INFO 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : batch done, partitions=[order-events-0, order-events-1], records=500, cost={{1400 + minute % 7 * 61}}ms
+      {{#if dlq_count > 0 && dlq_on}}
+      2026-11-12 {{clock}}:05.302  WARN 1 --- [ntainer#0-0-C-1] c.s.order.sync.DlqRecoverer              : record order-events-{{d4 ? 11 : d3 ? 5 : d2 ? 10 : d1 ? 3 : 7}}@{{d4 ? po4 : d3 ? po3 : d2 ? po2 : d1 ? po1 : po0}} sent to order-events.DLQ after 3 attempts: MismatchedInputException: Cannot deserialize value of type `java.math.BigDecimal` from Object value
+      {{/if}}
+      2026-11-12 {{clock}}:05.871  INFO 1 --- [ntainer#0-0-C-1] c.s.order.sync.OrderEventListener        : batch done, partitions=[order-events-0, order-events-1], records={{delay_min > 1 ? 500 : rand_int(80, 300)}}, cost={{1300 + minute % 5 * 77}}ms
+      2026-11-12 {{clock}}:06.002  INFO 1 --- [ntainer#0-0-C-1] c.s.order.sync.WmsNotifier               : pushed {{delay_min > 1 ? 412 : rand_int(60, 240)}} shipment requests to wms-push
+      {{#if delay_min > 3}}
+      （一批 500 条，跑得飞快。积压在往下掉。）
+      {{/if}}
+
+  # ---- 生产者日志
+  - name: kubectl logs deploy/payment-service -n prod
+    aliases: ["kubectl ** logs ** *payment-service* **", "kubectl ** logs ** *payment-service*"]
+    help: 看 payment-service（生产者）的日志
+    output: |
+      2026-11-12 {{clock}}:21.044  INFO 1 --- [nio-8080-exec-17] c.s.pay.callback.AlipayCallbackHandler  : pay callback ok, orderId=O20261112{{rand_int(100000, 999999)}}{{rand_int(100, 999)}}, amount={{rand_int(29, 899)}}.00
+      2026-11-12 {{clock}}:21.051  INFO 1 --- [ad | producer-1] c.s.pay.event.OrderEventPublisher       : publish ORDER_PAID to order-events, channel=ALIPAY, ok
+      {{#if buggy}}
+      2026-11-12 {{clock}}:21.302  INFO 1 --- [nio-8080-exec-42] c.s.pay.installment.InstallmentService  : installment plan created, orderId=O20261112{{rand_int(100000, 999999)}}{{rand_int(100, 999)}}, total=4599.00, periods=12
+      2026-11-12 {{clock}}:21.309  INFO 1 --- [ad | producer-1] c.s.pay.event.OrderEventPublisher       : publish ORDER_PAID to order-events, channel=CREDIT_INSTALLMENT, schema=OrderPaidEventV2, ok
+      （生产者这边一切正常，没有报错。分期订单发的是 OrderPaidEventV2。）
+      {{else}}
+      2026-11-12 {{clock}}:21.302  WARN 1 --- [nio-8080-exec-42] c.s.pay.checkout.PayChannelRouter       : channel CREDIT_INSTALLMENT not available in this version, fallback to channel list without installment
+      {{/if}}
+
+  - name: kubectl ** logs ** *wms-push* **
+    aliases: ["kubectl ** logs ** *wms-push*"]
+    output: |
+      2026-11-12 {{clock}}:00.001  INFO 1 --- [   scheduling-1] c.s.wms.ShipmentDispatcher              : dispatched {{fixed(delay_min > 5 ? cons_rate / 60 * 0.02 : cons_rate / 60 * 0.1, 0)}} pick tasks in last 60s
+      （仓储那边只是在等 order-sync 推单子过来。它自己没问题。）
+
+  - name: kubectl ** logs ** *order-api* **
+    aliases: ["kubectl ** logs ** *order-api*"]
+    output: |
+      2026-11-12 {{clock}}:31.118  INFO 1 --- [nio-8080-exec-88] c.s.order.OrderController               : GET /api/orders/O20261112{{rand_int(100000, 999999)}}{{rand_int(100, 999)}} 200 7ms status={{delay_min > 5 ? 'WAIT_PAY' : 'PAID'}}
+      2026-11-12 {{clock}}:31.402  INFO 1 --- [nio-8080-exec-12] c.s.order.OrderController               : POST /api/orders/O20261112{{rand_int(100000, 999999)}}{{rand_int(100, 999)}}/pay 200 31ms
+      {{#if delay_min > 5}}
+      2026-11-12 {{clock}}:31.517  WARN 1 --- [nio-8080-exec-12] c.s.order.PayGuard                      : order already has a successful payment record in payment-service but status is WAIT_PAY, user is paying again
+      （订单库里的状态全靠 order-sync 消费 ORDER_PAID 来更新。它不动，订单就一直是待付款。）
+      {{/if}}
+
+  - name: kubectl ** logs **
+    aliases: ["kubectl ** logs"]
+    output: "error: expected 'logs [-f] [-p] (POD | TYPE/NAME) [-c CONTAINER]'.\n（服务有：order-api、payment-service、order-sync、wms-push。）"
+
+  # ---- 发布记录
+  - name: kubectl rollout history deploy/payment-service -n prod
+    aliases: ["kubectl ** rollout history ** *payment-service* **", "kubectl ** rollout history ** *payment-service*"]
+    help: 看发布记录（order-sync、payment-service……）
+    clue: release
+    output: |
+      deployment.apps/payment-service
+      REVISION  CHANGE-CAUSE
+      57        v4.1.7 双十一大促限流参数调整 (#3310)
+      58        v4.1.8 支付回调幂等键优化 (#3342)
+      {{#if buggy}}
+      59        v4.2.0 支持信用分期支付（双十一晚场活动）(#3361)
+      {{else}}
+      59        v4.2.0 支持信用分期支付（双十一晚场活动）(#3361)
+      60        v4.1.8 支付回调幂等键优化 (#3342)
+      {{/if}}
+
+  - name: kubectl ** rollout history ** *order-sync* **
+    aliases: ["kubectl ** rollout history ** *order-sync*"]
+    clue: retry
+    output: |
+      deployment.apps/order-sync
+      REVISION  CHANGE-CAUSE
+      22        v1.9.1 发货通知模板升级 (#871)
+      23        v1.9.2 接入 order-events.DLQ（开关 ORDER_SYNC_DLQ_ENABLED，默认关闭）(#880)
+      24        v1.9.3 大促期间下游抖动多，失败重试次数 5 → 10 (#884)
+      {{#each n in range(sync_rev)}}
+      {{25 + n}}        <none>
+      {{/each}}
+
+  - name: kubectl ** rollout history **
+    output: |
+      REVISION  CHANGE-CAUSE
+      31        <none>
+      （这个服务最近两周没有发布过。）
+
+  - name: kubectl rollout undo deploy/payment-service -n prod
+    aliases: ["kubectl ** rollout undo ** *payment-service* **", "kubectl ** rollout undo ** *payment-service*"]
+    help: 回滚服务
+    variants:
+      - when: "!buggy"
+        output: "deployment.apps/payment-service skipped rollback (current template already matches revision 58)"
+    tag: rollback_pay
+    duration: 1
+    output: |
+      deployment.apps/payment-service rolled back
+      （回到 v4.1.8。分期支付入口暂时没了，但不会再产生 payAmount 是对象的 ORDER_PAID。已经在 Kafka 里的那几条，回滚管不了。）
+    do: [{ set: { buggy: false } }]
+
+  - name: kubectl ** rollout undo ** *order-sync* **
+    aliases: ["kubectl ** rollout undo ** *order-sync*"]
+    variants:
+      - when: did('set_env_sync')
+        tag: rollout_sync
+        output: |
+          deployment.apps/order-sync rolled back
+          （回到了你 set env 之前的那个版本：刚才改的环境变量全部还原了。）
+        do:
+          - set: { dlq_on: false, no_kick: false, poll_ms: 300000, retry_n: 10 }
+            tag: undo_sync
+          - add: { rb_left: "storm ? 3 : 2", rebalances: "2 * members", dupes: "members * 500" }
+    tag: rollout_sync
+    duration: 1
+    output: |
+      deployment.apps/order-sync rolled back
+      （回到 v1.9.2：失败重试 5 次，加起来 30 秒就重试完了，不会再超过 max.poll.interval.ms。）
+      （但重试完了它还是不提交 offset，seek 回去接着重试——毒消息还在。）
+    do:
+      - set: { no_kick: true, retry_n: 5 }
+        tag: undo_sync
+      - add: { rb_left: 2, rebalances: "2 * members", dupes: "members * 500" }
+
+  - name: kubectl ** rollout undo **
+    output: "（那个服务最近没有发布过，回滚不了什么。）"
+
+  - name: kubectl ** rollout status **
+    output: |
+      deployment "{{contains(input, 'payment') ? 'payment-service' : contains(input, 'order-sync') ? 'order-sync' : 'order-api'}}" successfully rolled out
+
+  # ---- 重启
+  - name: kubectl rollout restart deploy/order-sync -n prod
+    aliases: ["kubectl ** rollout restart ** *order-sync* **", "kubectl ** rollout restart ** *order-sync*"]
+    help: 重启 order-sync
+    tag: restart_consumer
+    duration: 1
+    output: |
+      deployment.apps/order-sync restarted
+      （{{replicas}} 个 Pod 一个个被替换。每走一个、来一个，消费组就 rebalance 一次。）
+      {{#if stuck > 0}}
+      （新 Pod 起来，从已提交的 offset 开始消费——{{head_p}} 号分区的 committed offset 还是 {{head_o}}。）
+      {{/if}}
+    do:
+      - tag: rollout_sync
+        add: { rb_left: "storm ? 4 : 2", rebalances: "2 * members", dupes: "members * 500", loss: 5000 }
+      - tag: rollout_restart
+
+  - name: kubectl ** rollout restart **
+    output: "（那个服务没出问题，你没动它。）"
+
+  - name: kubectl ** delete po* *order-sync* **
+    aliases: ["kubectl ** delete po* *order-sync*", "kubectl ** delete *order-sync-*"]
+    tag: restart_consumer
+    output: |
+      pod "order-sync-{{sync_rs}}-k2l4p" deleted
+      （ReplicaSet 马上补了一个新的。新 Pod 加入消费组，又是一轮 rebalance。）
+    do:
+      - add: { rb_left: "storm ? 2 : 1", rebalances: 2, dupes: 500 }
+
+  - name: kubectl ** delete **
+    output: "（删 Deployment、Service、ConfigMap？你的手停在回车上，想了想，删掉了这行命令。）"
+
+  # ---- 扩缩容
+  - name: kubectl scale deploy/order-sync --replicas={n} -n prod
+    aliases: ["kubectl ** scale ** --replicas={n} **", "kubectl ** scale ** --replicas {n} **"]
+    help: 扩缩容
+    usage: "用法：kubectl scale deploy/order-sync --replicas=<数量> -n prod"
+    args: { n: { type: int } }
+    requires:
+      when: contains(input, 'order-sync') && n >= 0
+      else: "{{contains(input, 'payment') || contains(input, 'order-api') || contains(input, 'wms') ? '（那个服务没有积压，你没动它。）' : 'error: the server doesn\\'t have a resource type \"' + input + '\"'}}"
+    variants:
+      - when: n == replicas
+        output: "deployment.apps/order-sync scaled"
+      - when: n == 0
+        tag: scale_zero
+        duration: 1
+        output: |
+          deployment.apps/order-sync scaled
+          （{{replicas}} 个 Pod 开始 Terminating。卡在重试里的那个不理 SIGTERM，30 秒后被 SIGKILL。）
+          （等了一会儿，消费组里一个成员都没有了。）
+        do: [{ set: { replicas: 0 } }]
+      - when: replicas == 0 && group_deleted
+        tag: to_latest
+        duration: 1
+        output: |
+          deployment.apps/order-sync scaled
+          （Pod 起来了。消费组 order-sync 不存在，没有任何已提交的 offset——auto.offset.reset=latest，于是从每个分区的最末尾开始消费。）
+        do:
+          - tag: rollout_sync
+            add: { lost: lag, loss: lag * 3, consumed_total: lag_free, rb_left: 1 }
+          - set:
+              replicas: n
+              lag_free: 0
+              group_deleted: false
+              st0: "st0 <= 1 ? 3 : st0"
+              st1: "st1 <= 1 ? 3 : st1"
+              st2: "st2 <= 1 ? 3 : st2"
+              st3: "prod3 && st3 <= 1 ? 3 : st3"
+              st4: "prod4 && st4 <= 1 ? 3 : st4"
+      - when: replicas == 0
+        tag: scale
+        duration: 1
+        output: |
+          deployment.apps/order-sync scaled
+          （{{n}} 个 Pod 起来了，加入消费组。{{stuck > 0 ? str(head_p) + ' 号分区的 committed offset 还是 ' + str(head_o) + '。' : ''}}）
+        do:
+          - tag: rollout_sync
+            set: { replicas: n }
+            add: { rb_left: 1, rebalances: 1 }
+          - when: (n > partitions && stuck > 0 && !no_kick) || n >= 30
+            tag: scale_storm
+      - when: n > replicas
+        tag: scale
+        output: |
+          deployment.apps/order-sync scaled
+          {{#if n > partitions}}
+          （分区只有 {{partitions}} 个，第 {{partitions + 1}} 个开始的消费者分不到分区，只会在组里排队。每加入一个成员，组就要 rebalance 一次。）
+          {{/if}}
+          {{#if n > 30}}
+          （集群只剩下能放 {{30 - min(replicas, 30)}} 个 Pod 的 CPU，剩下的会一直 Pending。）
+          {{/if}}
+        do:
+          - set: { replicas: n }
+            add: { rb_left: "storm ? 3 : 1", rebalances: "min(n, 30) - min(replicas, 30)", dupes: "c * 500" }
+          - when: (n > partitions && stuck > 0 && !no_kick) || n >= 30
+            tag: scale_storm
+    tag: scale
+    output: "deployment.apps/order-sync scaled"
+    do:
+      - set: { replicas: n }
+        add: { rb_left: 1, rebalances: 1 }
+
+  - name: kubectl ** scale **
+    output: "error: --replicas=COUNT is required, and COUNT must be greater than or equal to 0"
+
+  # ---- 配置
+  - name: kubectl describe deploy/order-sync -n prod
+    aliases: ["kubectl ** describe ** *order-sync* **", "kubectl ** describe ** *order-sync*"]
+    help: 看 Deployment / Pod 详情（环境变量）
+    clue: dlq_flag
+    output: |
+      Name:                   order-sync
+      Namespace:              prod
+      CreationTimestamp:      Mon, 19 Jan 2026 14:22:31 +0800
+      Annotations:            deployment.kubernetes.io/revision: {{24 + sync_rev}}
+      Selector:               app=order-sync
+      Replicas:               {{replicas}} desired | {{replicas}} updated | {{replicas}} total | {{members}} available | {{replicas - members}} unavailable
+      StrategyType:           RollingUpdate
+      RollingUpdateStrategy:  25% max unavailable, 25% max surge
+      Pod Template:
+        Containers:
+         order-sync:
+          Image:      registry.internal/trade/order-sync:{{retry_n == 5 && !did('set_env_sync') ? 'v1.9.2' : 'v1.9.3'}}
+          Limits:     cpu: 2, memory: 2Gi
+          Liveness:   http-get http://:8080/actuator/health/liveness delay=60s timeout=3s period=10s #success=1 #failure=3
+          Environment:
+            SPRING_PROFILES_ACTIVE:                                 prod
+            SPRING_KAFKA_BOOTSTRAP_SERVERS:                         prod-kafka-01:9092,prod-kafka-02:9092,prod-kafka-03:9092
+            SPRING_KAFKA_CONSUMER_GROUP_ID:                         order-sync
+            SPRING_KAFKA_CONSUMER_AUTO_OFFSET_RESET:                latest
+            SPRING_KAFKA_CONSUMER_MAX_POLL_RECORDS:                 500
+            SPRING_KAFKA_CONSUMER_PROPERTIES_MAX_POLL_INTERVAL_MS:  {{poll_ms}}
+            ORDER_SYNC_RETRY_MAX_ATTEMPTS:                          {{retry_n}}
+            ORDER_SYNC_RETRY_BACKOFF:                               2s,x2,max60s
+            ORDER_SYNC_DLQ_ENABLED:                                 {{dlq_on ? 'true' : 'false'}}
+            ORDER_SYNC_DLQ_TOPIC:                                   order-events.DLQ
+          Mounts:
+            /config from order-sync-config (ro)
+      Events:          <none>
+
+  - name: kubectl ** get cm **
+    aliases: ["kubectl ** get configmap* **", "kubectl ** describe cm **", "kubectl ** describe configmap* **"]
+    clue: retry
+    output: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: order-sync-config
+        namespace: prod
+      data:
+        application.yml: |
+          spring:
+            kafka:
+              consumer:
+                enable-auto-commit: false
+          order:
+            sync:
+              retry:
+                # 订单消息一条都不能丢：处理失败就原地重试，重试完了也不提交 offset，seek 回去下一轮 poll 接着重试
+                max-attempts: ${ORDER_SYNC_RETRY_MAX_ATTEMPTS:5}
+                backoff: ${ORDER_SYNC_RETRY_BACKOFF:2s,x2,max60s}   # 2s 4s 8s 16s 32s 60s 60s ...
+              dlq:
+                # true：失败 3 次（间隔 1s）后转发到 dlq.topic，提交 offset 继续往下消费，不再走上面的 retry
+                # 灰度中（ORDER-2231），生产先关着
+                enabled: ${ORDER_SYNC_DLQ_ENABLED:false}
+                topic: ${ORDER_SYNC_DLQ_TOPIC:order-events.DLQ}
+      （环境变量优先级比 application.yml 高，真正生效的值看 Deployment 的 env。）
+
+  - name: kubectl ** edit **
+    aliases: ["kubectl ** patch **"]
+    output: |
+      （你在 vim 里看了一眼 YAML，又 :q! 退了出来。半夜三更手写 YAML 太危险了。）
+      （order-sync 的配置都是环境变量，手册里写的是：kubectl set env deploy/<服务> KEY=VALUE -n prod。）
+
+  - name: kubectl ** set env ** --list **
+    aliases: ["kubectl ** set env ** --list"]
+    clue: dlq_flag
+    output: |
+      # Deployment order-sync, container order-sync
+      SPRING_PROFILES_ACTIVE=prod
+      SPRING_KAFKA_BOOTSTRAP_SERVERS=prod-kafka-01:9092,prod-kafka-02:9092,prod-kafka-03:9092
+      SPRING_KAFKA_CONSUMER_GROUP_ID=order-sync
+      SPRING_KAFKA_CONSUMER_AUTO_OFFSET_RESET=latest
+      SPRING_KAFKA_CONSUMER_MAX_POLL_RECORDS=500
+      SPRING_KAFKA_CONSUMER_PROPERTIES_MAX_POLL_INTERVAL_MS={{poll_ms}}
+      ORDER_SYNC_RETRY_MAX_ATTEMPTS={{retry_n}}
+      ORDER_SYNC_RETRY_BACKOFF=2s,x2,max60s
+      ORDER_SYNC_DLQ_ENABLED={{dlq_on ? 'true' : 'false'}}
+      ORDER_SYNC_DLQ_TOPIC=order-events.DLQ
+
+  - name: kubectl ** set env ** ORDER_SYNC_DLQ_ENABLED={v} **
+    args: { v: {} }
+    requires:
+      when: contains(input, 'order-sync')
+      else: "（那个服务没有这个环境变量。）"
+    variants:
+      - when: "lower(v) == 'true' && dlq_on"
+        output: "（已经是 true 了。）"
+      - when: "lower(v) == 'true'"
+        tag: dlq_on
+        duration: 1
+        output: |
+          deployment.apps/order-sync env updated
+          （滚动重启。新 Pod 遇到处理失败的消息，重试 3 次就转发到 order-events.DLQ，然后提交 offset 往下走。）
+        do:
+          - tag: set_env_sync
+          - when: stuck > 0
+            alert: { level: p2, text: "[order-sync] {{stuck}} 条消息转入 order-events.DLQ：payAmount 反序列化失败" }
+          - tag: rollout_sync
+            add: { dlq_count: stuck, rb_left: 2, rebalances: "2 * members", dupes: "members * 500" }
+            set:
+              dlq_on: true
+              d0: "st0 == 1 || d0"
+              d1: "st1 == 1 || d1"
+              d2: "st2 == 1 || d2"
+              d3: "st3 == 1 || d3"
+              d4: "st4 == 1 || d4"
+          - set:
+              st0: "st0 == 1 ? 2 : st0"
+              st1: "st1 == 1 ? 2 : st1"
+              st2: "st2 == 1 ? 2 : st2"
+              st3: "st3 == 1 ? 2 : st3"
+              st4: "st4 == 1 ? 2 : st4"
+      - when: "lower(v) == 'false' && !dlq_on"
+        output: "（已经是 false 了。）"
+    tag: set_env_sync
+    duration: 1
+    output: "deployment.apps/order-sync env updated"
+    do:
+      - tag: rollout_sync
+        set: { dlq_on: false }
+        add: { rb_left: 2, rebalances: "2 * members", dupes: "members * 500" }
+
+  - name: kubectl ** set env ** SPRING_KAFKA_CONSUMER_PROPERTIES_MAX_POLL_INTERVAL_MS={v} **
+    aliases:
+      - "kubectl ** set env ** SPRING_KAFKA_CONSUMER_MAX_POLL_INTERVAL_MS={v} **"
+      - "kubectl ** set env ** MAX_POLL_INTERVAL_MS={v} **"
+    args: { v: { type: int } }
+    requires:
+      when: contains(input, 'order-sync')
+      else: "（那个服务没有这个环境变量。）"
+    tag: set_env_sync
+    duration: 1
+    output: |
+      deployment.apps/order-sync env updated
+      {{#if v > 302000}}
+      （max.poll.interval.ms = {{v}}：302 秒的重试再也不会超时了。不会被踢出组，也就不会 rebalance。）
+      {{/if}}
+    do:
+      - tag: poll_up
+      - tag: rollout_sync
+        set: { poll_ms: v, no_kick: "v > 302000 || retry_n <= 9" }
+        add: { rb_left: 2, rebalances: "2 * members", dupes: "members * 500" }
+
+  - name: kubectl ** set env ** ORDER_SYNC_RETRY_MAX_ATTEMPTS={v} **
+    args: { v: { type: int } }
+    requires:
+      when: contains(input, 'order-sync')
+      else: "（那个服务没有这个环境变量。）"
+    tag: set_env_sync
+    duration: 1
+    output: |
+      deployment.apps/order-sync env updated
+      {{#if v <= 9}}
+      （重试 {{v}} 次，加起来不到 300 秒，不会再超过 max.poll.interval.ms。可重试完它还是 seek 回去接着重试。）
+      {{/if}}
+    do:
+      - tag: rollout_sync
+        set: { retry_n: v, no_kick: "v <= 9 || poll_ms > 302000" }
+        add: { rb_left: 2, rebalances: "2 * members", dupes: "members * 500" }
+
+  - name: kubectl ** set env ** SPRING_KAFKA_CONSUMER_AUTO_OFFSET_RESET={v} **
+    args: { v: {} }
+    tag: set_env_sync
+    duration: 1
+    output: |
+      deployment.apps/order-sync env updated
+      （auto.offset.reset 只在消费组没有已提交 offset 的时候才起作用。order-sync 有，所以这个改动现在什么也不会发生。）
+    do:
+      - tag: rollout_sync
+        add: { rb_left: 2, rebalances: "2 * members", dupes: "members * 500" }
+
+  - name: kubectl set env deploy/order-sync {kv} -n prod
+    aliases: ["kubectl ** set env ** {kv} **"]
+    help: 改 order-sync 的环境变量（会滚动重启）
+    args: { kv: {} }
+    requires:
+      when: contains(input, 'order-sync')
+      else: "（那个服务没出问题，你没动它。）"
+    tag: set_env_sync
+    duration: 1
+    output: |
+      deployment.apps/order-sync env updated
+      （滚动重启完成。{{kv}} 跟现在的问题关系不大。）
+    do:
+      - tag: rollout_sync
+        add: { rb_left: 2, rebalances: "2 * members", dupes: "members * 500" }
+
+  - name: kubectl ** get no* **
+    aliases: ["kubectl ** get no*"]
+    output: |
+      NAME           STATUS   ROLES    AGE    VERSION
+      {{#each i in range(18)}}
+      k8s-node-{{pad(str(i + 1), 2)}}    Ready    <none>   {{300 + i * 7}}d   v1.29.6
+      {{/each}}
+      （18 个节点都是 Ready。）
+
+  - name: kubectl ** get svc **
+    aliases: ["kubectl ** get svc", "kubectl ** get service* **"]
+    output: |
+      NAME              TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)    AGE
+      order-api         ClusterIP   10.96.41.12     <none>        8080/TCP   388d
+      order-sync        ClusterIP   10.96.88.201    <none>        8080/TCP   296d
+      payment-service   ClusterIP   10.96.17.54     <none>        8080/TCP   512d
+      wms-push          ClusterIP   10.96.120.9     <none>        8080/TCP   240d
+
+  - name: kubectl ** get ns **
+    aliases: ["kubectl ** get ns", "kubectl ** get namespace* **"]
+    output: |
+      NAME              STATUS   AGE
+      default           Active   612d
+      kube-system       Active   612d
+      monitoring        Active   598d
+      prod              Active   611d
+
+  - name: kubectl ** get rs **
+    aliases: ["kubectl ** get rs", "kubectl ** get replicaset* **"]
+    output: |
+      NAME                         DESIRED   CURRENT   READY   AGE
+      order-api-7d9f8b6c4d         2         2         2       13d
+      order-sync-{{sync_rs}}        {{padr(str(replicas), 9)}} {{padr(str(replicas), 9)}} {{padr(str(members), 7)}} {{sync_age}}
+      payment-service-5b7c9d8f6    {{buggy ? '3         3         3       ' : '0         0         0       '}}{{48 + minute}}m
+      payment-service-6f4d8c7b9    {{buggy ? '0         0         0       ' : '3         3         3       '}}9d
+      wms-push-5c8d7f9b6           1         1         1       41d
+
+  - name: kubectl ** describe ** *payment-service* **
+    aliases: ["kubectl ** describe ** *payment-service*"]
+    clue: release
+    output: |
+      Name:                   payment-service
+      Namespace:              prod
+      Annotations:            deployment.kubernetes.io/revision: {{buggy ? 59 : 60}}
+                              kubernetes.io/change-cause: {{buggy ? 'v4.2.0 支持信用分期支付（双十一晚场活动）(#3361)' : 'v4.1.8 支付回调幂等键优化 (#3342)'}}
+      Replicas:               3 desired | 3 updated | 3 total | 3 available | 0 unavailable
+      Pod Template:
+        Containers:
+         payment-service:
+          Image:      registry.internal/trade/payment-service:{{buggy ? 'v4.2.0' : 'v4.1.8'}}
+      Events:
+        Type    Reason             Age   From                   Message
+        ----    ------             ----  ----                   -------
+        Normal  ScalingReplicaSet  {{buggy ? str(48 + minute) : str(since('rollback_pay'))}}m   deployment-controller  Scaled up replica set payment-service-{{buggy ? '5b7c9d8f6' : '6f4d8c7b9'}} to 3
+
+  - name: kubectl ** describe **
+    output: "（那个服务的 Pod 都是 Running，Events 里什么都没有。）"
+
+  - name: kubectl
+    aliases: ["kubectl **"]
+    output: |
+      error: unknown command "{{input}}" for "kubectl"
+      （常用：kubectl get pods -n prod、kubectl logs <pod> -n prod、kubectl describe deploy/order-sync -n prod、kubectl rollout history deploy/<服务> -n prod）
+
+  # ======================================================== 跳板机上没有的东西（Kafka 机器上的版本在后面）
+  - name: ls /data**
+    aliases: ["ls ** /data**", "du ** /data**"]
+    output: "ls: cannot access '/data/kafka-logs': No such file or directory\n（这是跳板机。数据目录在 Kafka 机器上。）"
+  - name: cat /opt/kafka/config/server.properties
+    aliases: ["less /opt/kafka/config/server.properties", "grep ** /opt/kafka/config/server.properties"]
+    output: "cat: /opt/kafka/config/server.properties: No such file or directory"
+  - name: jps
+    aliases: ["jps **"]
+    output: "-bash: jps: command not found"
+  - name: ps
+    aliases: ["ps **"]
+    output: |
+      USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      root           1  0.0  0.1 167812 11284 ?        Ss   Aug16   2:41 /sbin/init
+      root         812  0.0  0.0  15432  7312 ?        Ss   Aug16   0:12 sshd: /usr/sbin/sshd -D
+      oncall     30211  0.0  0.0  11284  5120 pts/0    Ss   {{clock}}   0:00 -bash
+      （跳板机上没跑什么东西。）
+  - name: iostat
+    aliases: ["iostat **"]
+    output: "（跳板机的磁盘没什么好看的。）"
+
+  # ======================================================== Kafka 机器（ssh 进去以后）
+  - name: top
+    aliases: ["htop", "top **"]
+    context: "*"
+    output: |
+      top - {{clock}}:31 up 141 days,  6:02,  1 user,  load average: {{fixed(2.1 + host * 0.3, 2)}}, {{fixed(2.3 + host * 0.2, 2)}}, {{fixed(2.2 + host * 0.2, 2)}}
+      Tasks: 287 total,   1 running, 286 sleeping
+      %Cpu(s):  {{fixed(9.4 + host, 1)}} us,  3.1 sy,  0.0 ni, {{fixed(86.8 - host, 1)}} id,  0.6 wa,  0.0 hi,  0.1 si
+      MiB Mem :  64215.4 total,    812.6 free,  15904.1 used,  47498.7 buff/cache
+
+        PID USER      PR  NI    VIRT    RES  %CPU %MEM     TIME+ COMMAND
+       {{1180 + host * 7}} kafka     20   0   24.7g  13.1g {{pad(fixed(118.0 + host * 13.0, 1), 5)}}  20.9  {{20311 + host * 1093}}:41.27 java
+        903 root      20   0 1284.6m  92.1m   0.7   0.1  41:07.33 node_exporter
+      （Kafka 进程 CPU 一百多，16 核的机器，很轻松。内存大部分是 page cache，正常。）
+
+  - name: free
+    aliases: ["free **"]
+    context: "*"
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:             62          15           0           0          46          46
+      Swap:             0           0           0
+
+  - name: df
+    aliases: ["df **"]
+    context: "*"
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/nvme0n1p1   99G   18G   81G  19% /
+      /dev/md0        3.5T  1.{{host + 3}}T  2.{{4 - host}}T  {{38 + host * 2}}% /data
+
+  - name: uptime
+    context: "*"
+    output: " {{clock}}:40 up 141 days,  6:02,  1 user,  load average: {{fixed(2.1 + host * 0.3, 2)}}, {{fixed(2.3 + host * 0.2, 2)}}, {{fixed(2.2 + host * 0.2, 2)}}"
+
+  - name: iostat
+    aliases: ["iostat **"]
+    context: "*"
+    output: |
+      Device            r/s     w/s     rkB/s     wkB/s   %util
+      nvme1n1          {{fixed(3.1 + host, 1)}}   {{fixed(812.4 + host * 41, 1)}}     {{fixed(301.2 + host * 17, 1)}}  {{fixed(48211.7 + host * 2101, 1)}}    {{fixed(11.2 + host, 1)}}
+      nvme2n1          {{fixed(2.9 + host, 1)}}   {{fixed(807.9 + host * 37, 1)}}     {{fixed(288.4 + host * 13, 1)}}  {{fixed(47902.3 + host * 1987, 1)}}    {{fixed(10.8 + host, 1)}}
+      （读几乎为 0：消费者读的都是 page cache 里的新数据……或者根本没在读。）
+
+  - name: ps
+    aliases: ["ps **"]
+    context: "*"
+    output: |
+      USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      root           1  0.0  0.0 167812 11904 ?        Ss   Jun23   9:12 /sbin/init
+      kafka       {{1180 + host * 7}}  {{fixed(118.0 + host * 13.0, 1)}} 20.9 25899412 13737216 ?  Sl   Jun23 {{20311 + host * 1093}}:41 /usr/lib/jvm/java-17-openjdk-amd64/bin/java -Xmx12G -Xms12G -server -XX:+UseG1GC ... kafka.Kafka /opt/kafka/config/server.properties
+      root         903  0.7  0.1 1315432 94310 ?       Ssl  Jun23  41:07 /usr/local/bin/node_exporter
+      oncall     {{40000 + minute * 13}}  0.0  0.0  11284  5120 pts/0    Ss   {{clock}}   0:00 -bash
+
+  - name: jps
+    aliases: ["jps **"]
+    context: "*"
+    output: |
+      {{1180 + host * 7}} Kafka
+      {{20000 + minute * 31}} Jps
+
+  - name: systemctl status kafka
+    aliases: ["systemctl status kafka*", "service kafka status"]
+    context: "*"
+    clue: kafka_ok
+    output: |
+      ● kafka.service - Apache Kafka 3.6.2
+           Loaded: loaded (/etc/systemd/system/kafka.service; enabled; vendor preset: enabled)
+           Active: active (running) since Mon 2026-06-23 21:38:02 CST; 4 months 19 days ago
+         Main PID: {{1180 + host * 7}} (java)
+            Tasks: 412 (limit: 77002)
+           Memory: 13.6G
+              CPU: 1w 3d 11h 41min 7.330s
+           CGroup: /system.slice/kafka.service
+                   └─{{1180 + host * 7}} /usr/lib/jvm/java-17-openjdk-amd64/bin/java -Xmx12G -Xms12G -server -XX:+UseG1GC ...
+
+  - name: systemctl restart kafka
+    aliases: ["systemctl restart kafka*", "systemctl stop kafka*", "service kafka restart", "service kafka stop"]
+    context: "*"
+    output: |
+      （你的手指停在回车键上。Kafka 集群好好的：ISR 是满的、CPU 不高、磁盘没满。重启 broker 只会让 Leader 切换、producer 报错，order-sync 照样卡着。）
+      （你把命令删掉了。）
+
+  - name: tail -f /opt/kafka/logs/server.log
+    aliases:
+      - tail ** /opt/kafka/logs/server.log
+      - tail /opt/kafka/logs/server.log
+      - cat /opt/kafka/logs/server.log
+      - less /opt/kafka/logs/server.log
+      - grep ** /opt/kafka/logs/server.log
+      - tail ** server.log
+      - grep ** server.log
+    context: "*"
+    help: 看 Kafka 日志
+    variants:
+      - when: host != 2
+        clue: kafka_ok
+        output: |
+          [2026-11-12 {{hhmm(100 + minute - 3)}}:07,118] INFO [LocalLog partition=order-events-{{host == 1 ? 3 : 5}}, dir=/data/kafka-logs] Rolled new log segment at offset {{19000000 + floor(prod_pp) - 41022}} in 2 ms. (kafka.log.LocalLog)
+          [2026-11-12 {{hhmm(100 + minute - 2)}}:51,402] INFO [ProducerStateManager partition=order-events-{{host == 1 ? 3 : 5}}] Wrote producer snapshot at offset {{19000000 + floor(prod_pp) - 41022}} with 0 producer ids in 1 ms. (kafka.log.ProducerStateManager)
+          [2026-11-12 {{hhmm(100 + minute - 1)}}:30,000] INFO [UnifiedLog partition=payment-events-1, dir=/data/kafka-logs] Deleting segment LogSegment(baseOffset=8811023, size=1073740812, lastModifiedTime=1793810121000, largestRecordTimestamp=Some(1793810120988)) due to log retention time 604800000ms breach based on the largest record timestamp in the segment (kafka.log.UnifiedLog)
+          （很安静。order-sync 这个消费组的协调者不在这台机器上。）
+    clue: rebalance
+    output: |
+      {{#if storm}}
+      [2026-11-12 {{hhmm(100 + minute - 6)}}:02,107] INFO [GroupCoordinator 2]: Stabilized group order-sync generation {{gen - 3}} (__consumer_offsets-17) with {{members}} members (kafka.coordinator.group.GroupCoordinator)
+      [2026-11-12 {{hhmm(100 + minute - 6)}}:02,113] INFO [GroupCoordinator 2]: Assignment received from leader consumer-order-sync-1-3e0b7a51-6c2d-4f8e-9b14-7d2a6c0e91f3 for group order-sync for generation {{gen - 3}}. The group has {{members}} members, 0 of which are static. (kafka.coordinator.group.GroupCoordinator)
+      [2026-11-12 {{hhmm(100 + minute - 4)}}:40,511] INFO [GroupCoordinator 2]: Preparing to rebalance group order-sync in state PreparingRebalance with old generation {{gen - 3}} (__consumer_offsets-17) (reason: Adding new member consumer-order-sync-1-c4d90b3f-58e1-4a27-b6f0-29e7a1c5d384 with group instance id None; client reason: rebalance failed due to MemberIdRequiredException) (kafka.coordinator.group.GroupCoordinator)
+      [2026-11-12 {{hhmm(100 + minute - 1)}}:02,140] INFO [GroupCoordinator 2]: Preparing to rebalance group order-sync in state PreparingRebalance with old generation {{gen - 3}} (__consumer_offsets-17) (reason: Removing member consumer-order-sync-1-0b6a3f2e-91c4-4d7a-8e5f-2a1c9d7b3e60 on LeaveGroup; client reason: consumer poll timeout has expired.) (kafka.coordinator.group.GroupCoordinator)
+      [2026-11-12 {{hhmm(100 + minute - 1)}}:02,141] INFO [GroupCoordinator 2]: Member MemberMetadata(memberId=consumer-order-sync-1-0b6a3f2e-91c4-4d7a-8e5f-2a1c9d7b3e60, groupInstanceId=None, clientId=consumer-order-sync-1, clientHost=/10.244.2.48, sessionTimeoutMs=45000, rebalanceTimeoutMs={{poll_ms}}, supportedProtocols=List(range)) has left group order-sync through explicit `LeaveGroup`; client reason: consumer poll timeout has expired. (kafka.coordinator.group.GroupCoordinator)
+      [2026-11-12 {{hhmm(100 + minute - 1)}}:04,877] INFO [GroupCoordinator 2]: Stabilized group order-sync generation {{gen - 1}} (__consumer_offsets-17) with {{members - 1}} members (kafka.coordinator.group.GroupCoordinator)
+      [2026-11-12 {{clock}}:{{zpad(minute * 11 % 50 + 5, 2)}},871] INFO [GroupCoordinator 2]: Preparing to rebalance group order-sync in state PreparingRebalance with old generation {{gen - 1}} (__consumer_offsets-17) (reason: Adding new member consumer-order-sync-1-{{uid % 2 == 0 ? 'f13a6b08-d72c-4e5f-b94a-06c1e8d3a275' : '86e4c2a9-1f3b-4d07-9e6c-b5a2d0f74c18'}} with group instance id None; client reason: need to re-join with the given member-id) (kafka.coordinator.group.GroupCoordinator)
+      （从 {{hhmm(100 + minute - 4)}}:40 到 {{hhmm(100 + minute - 1)}}:02，这一轮 rebalance 等了 3 分多钟：协调者在等所有成员重新 join，其中一个成员正卡在自己的重试循环里，根本没空调 poll()。等待上限 rebalanceTimeoutMs={{poll_ms}}。）
+      {{else}}
+      [2026-11-12 {{hhmm(100 + minute - 3)}}:11,402] INFO [GroupCoordinator 2]: Stabilized group order-sync generation {{gen}} (__consumer_offsets-17) with {{members}} members (kafka.coordinator.group.GroupCoordinator)
+      [2026-11-12 {{hhmm(100 + minute - 3)}}:11,409] INFO [GroupCoordinator 2]: Assignment received from leader consumer-order-sync-1-3e0b7a51-6c2d-4f8e-9b14-7d2a6c0e91f3 for group order-sync for generation {{gen}}. The group has {{members}} members, 0 of which are static. (kafka.coordinator.group.GroupCoordinator)
+      （最近几分钟没有新的 rebalance。）
+      {{/if}}
+
+  - name: ls /data/kafka-logs
+    aliases: ["ls ** /data/kafka-logs", "ls /data/kafka-logs/", "ls ** /data/kafka-logs/"]
+    context: "*"
+    output: |
+      __consumer_offsets-{{host * 3 + 2}}   order-events-{{host - 1}}   order-events-{{host + 2}}   order-events-{{host + 5}}   order-events-{{host + 8}}
+      __consumer_offsets-17  order-events.DLQ-{{host - 1}}   payment-events-{{host - 1}}  inventory-events-{{host}}
+      cleaner-offset-checkpoint  log-start-offset-checkpoint  meta.properties  recovery-point-offset-checkpoint  replication-offset-checkpoint
+      （每个分区有 3 个副本，这里只列了一部分。）
+
+  - name: du ** /data**
+    context: "*"
+    output: |
+      {{410 + host * 7}}G	/data/kafka-logs/order-events-{{host - 1}}
+      {{402 + host * 9}}G	/data/kafka-logs/order-events-{{host + 2}}
+      （7 天的数据，每个分区 400 多 G。磁盘还有一半空着。）
+
+  - name: cat /opt/kafka/config/server.properties
+    aliases: ["less /opt/kafka/config/server.properties", "grep ** /opt/kafka/config/server.properties"]
+    context: "*"
+    output: |
+      process.roles=broker,controller
+      node.id={{host}}
+      controller.quorum.voters=1@prod-kafka-01:9093,2@prod-kafka-02:9093,3@prod-kafka-03:9093
+      listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+      log.dirs=/data/kafka-logs
+      num.partitions=12
+      default.replication.factor=3
+      min.insync.replicas=2
+      log.retention.hours=168
+      auto.create.topics.enable=false
+      delete.topic.enable=false
+      group.initial.rebalance.delay.ms=3000
+      # group.max.session.timeout.ms 用默认值
+      （broker 配置很普通。消费组的行为，主要看客户端配置。）
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  lag:
+    title: 积压在每个分区上都有
+    detail: order-sync 在 12 个分区上都有几十万的 LAG。不是某个分区的生产量特别大，是整个消费组都没怎么消费。
+  frozen:
+    title: 有一个分区的 CURRENT-OFFSET 一动不动
+    detail: 连着看两次 describe，卡住的分区 CURRENT-OFFSET 完全没变，其他分区在缓慢前进；每次看 CONSUMER-ID 都换了一批。
+  rebalance:
+    title: 消费组一直在 rebalance
+    detail: 组的状态反复是 PreparingRebalance，generation 已经一千多。协调者在等一个卡住的成员重新 join。
+  poison:
+    title: 一条消息反序列化失败，重试到被踢出组
+    detail: order-sync 日志里同一个 offset 反复 MismatchedInputException（payAmount 转 BigDecimal 失败），重试 10 次共 302 秒，超过 max.poll.interval.ms（300 秒），被踢出组；重试完不提交 offset，换个消费者接着卡。
+  payload:
+    title: 毒消息：payAmount 是一个对象
+    detail: 那条 ORDER_PAID 是信用分期订单，payAmount 是 {"total":…,"installments":…}，正常是一个数字。header 里是 payment-service/4.2.0。
+  release:
+    title: 00:52 payment-service v4.2.0 上线
+    detail: 「支持信用分期支付」。分期订单的 ORDER_PAID 格式变了，下游没有跟着改。
+  retry:
+    title: 重试 10 次，2 秒起翻倍，封顶 60 秒
+    detail: 2+4+8+16+32+60+60+60+60 = 302 秒，比 max.poll.interval.ms 多 2 秒。上周 v1.9.3 才从 5 次改成 10 次。
+  dlq_flag:
+    title: order-sync 有 DLQ，但没开
+    detail: ORDER_SYNC_DLQ_ENABLED=false。打开以后失败 3 次就转发到 order-events.DLQ 并提交 offset，不会再卡住整个分区。
+  kafka_ok:
+    title: Kafka 集群本身没问题
+    detail: ISR 满的、CPU 和磁盘都很闲；同一个 topic 的另一个消费组 bi-collector 积压只有几十条。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 飞行模式·睡神
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上 6 点醒来，手机里有 {{boss_calls + 19}} 个未接来电。
+      积压涨到了 {{commas(round(peak_lag))}} 条，{{commas(unpaid)}} 单付了钱的订单还显示「待付款」，
+      仓库夜班 40 个人坐了一夜，双十一的包裹一个都没出库。你被移出了值班群。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 被拉进小黑屋
+    badge: "🚪"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了，他把阿强叫了起来。
+      阿强敲了一行 kafka-consumer-groups --describe，盯着一动不动的 CURRENT-OFFSET 看了两秒，又敲了一行 kafka-console-consumer。
+      二十分钟后 DLQ 开了，积压开始往下掉。第二天的复盘会上，你坐在角落里，听阿强讲什么叫「毒消息」。
+
+  - id: read_all
+    when: lost >= 50000
+    title: 一键已读
+    badge: "📭"
+    rank: -3
+    comment: |
+      {{#if did('delete_group')}}
+      你删掉了消费组 order-sync。重新启动的时候没有任何已提交的 offset，auto.offset.reset=latest——从最新的消息开始消费。
+      {{else}}
+      {{#if altered}}
+      你给 order-events 加了分区。新分区在消费者分到它们之前就有消息写进来，而 auto.offset.reset=latest。
+      {{else}}
+      --reset-offsets --to-latest。回车之后，积压瞬间清零，监控一片绿。
+      {{/if}}
+      {{/if}}
+      被跳过的 {{commas(round(lost))}} 条消息里，大约有 {{commas(round(lost * 0.12))}} 单付款。
+      它们永远停在了「待付款」：不发货、不发积分、不发短信。300 万条消息，就这样被标成了「已读」。
+      第二天，客服和财务对着支付流水，一单一单地手工补。
+
+  - id: time_travel
+    when: did('to_earliest')
+    title: 时光倒流
+    badge: "⏪"
+    rank: -2
+    comment: |
+      --to-earliest 把 offset 拨回了 7 天前。order-sync 开始老老实实地重新处理上周的几千万条事件：
+      用户收到了上周订单的「您的订单已发货」，积分又发了一遍，优惠券核销了两次。
+      而那条 payAmount 是对象的消息，还在原来的位置等着它。
+
+  - id: misorder
+    when: altered
+    title: 乱序大师
+    badge: "🔀"
+    rank: -2
+    comment: |
+      order-events 从 12 个分区变成了 {{partitions}} 个。key 还是 orderId，但 hash(orderId) % {{partitions}} 和 % 12 不一样了——
+      同一个订单的 ORDER_CREATED 在老分区，ORDER_PAID 在新分区，谁先被消费全看运气。
+      {{commas(round(misorder))}} 单的状态被改回了「待付款」。新分区上还丢了 {{commas(round(lost))}} 条消息（auto.offset.reset=latest）。
+      Kafka 的分区只能加，不能减。这个 topic 以后就是 {{partitions}} 个分区了。
+
+  - id: fake_resolve
+    when: did('declare') && !is_fixed
+    title: 口头恢复
+    badge: "🗣️"
+    rank: -2
+    comment: |
+      你在群里宣布「已恢复」的时候，积压还有 {{commas(round(lag))}} 条，订单状态同步延迟 {{round(delay_min)}} 分钟。
+      {{#if stuck > 0 && no_kick}}
+      调大 max.poll.interval.ms（或调小重试次数）以后，rebalance 风暴确实停了，监控上那条曲线一片平静。
+      但 {{head_p}} 号分区上的消费者还在原地重试那条毒消息，这个分区和它的邻居永远不会往前走了。
+      {{else}}
+      {{#if stuck > 0}}
+      {{head_p}} 号分区的 CURRENT-OFFSET 还停在 {{head_o}}。
+      {{/if}}
+      {{/if}}
+      客服 Lily 在下面回了一张用户截图：订单详情，「待付款」。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 早高峰来了
+    badge: "🌅"
+    rank: -2
+    comment: |
+      天亮了。仓库早班到岗，发现夜班一张拣货单都没处理。
+      你看着监控上的积压曲线：{{commas(round(lag))}} 条。它从 00:58 起就没怎么往下走过。
+
+  - id: crowd
+    when: did('scale_storm')
+    title: 人海战术
+    badge: "👥"
+    rank: -1
+    comment: |
+      你把 order-sync 扩到了 {{peak_replicas}} 个。可 order-events 只有 {{partitions}} 个分区，一个分区同一时刻只能给组里的一个消费者——
+      多出来的 {{max(0, min(peak_replicas, 30) - partitions)}} 个只能在组里排队{{peak_replicas > 30 ? '，还有 ' + str(peak_replicas - 30) + ' 个因为集群 CPU 不够一直 Pending' : ''}}。
+      每加入一个成员就是一轮 rebalance，而每一轮 rebalance 都要等那个卡在毒消息上的成员。
+      {{#if is_fixed}}
+      事故最后是修好了。复盘会上大家只记得一张图：消费者越多，消费速度越低。
+      {{/if}}
+
+  - id: restart_loop
+    when: count('restart_consumer') >= 3
+    title: 重启轮回
+    badge: "♻️"
+    rank: -1
+    comment: |
+      你重启了 {{count('restart_consumer')}} 次 order-sync。每一次，新的 Pod 都从已提交的 offset 开始消费，
+      然后准时踩到同一条消息，准时在 302 秒后被踢出组。重启不会让一条坏掉的消息变好。
+      这些重启额外制造了几十次 rebalance 和 {{commas(round(dupes))}} 条重复消费{{is_fixed ? '。事故最后是修好了，但不是重启修好的' : ''}}。
+
+  - id: time_bomb
+    when: buggy
+    title: 定时炸弹
+    badge: "💣"
+    rank: -1
+    comment: |
+      积压消化完了，你松了一口气，合上电脑。
+      {{#if dlq_on}}
+      但 payment-service v4.2.0 还在线上。DLQ 开着，每一单信用分期付款都会被悄悄转进 order-events.DLQ——
+      用户付了钱，订单永远「待付款」，只是不再有告警了。DLQ 里已经有 {{dlq_count}} 条。
+      {{else}}
+      但 payment-service v4.2.0 还在线上。下一单信用分期付款，又会产生一条 payAmount 是对象的消息，
+      又会把一个分区卡死，又是一场 rebalance 风暴。也许就在你睡着以后。
+      {{/if}}
+
+  - id: blind_skip
+    when: skipped > 0 && !found('payload')
+    title: 跳过就是胜利
+    badge: "🙈"
+    rank: 0
+    good: true
+    comment: |
+      你用 --reset-offsets 跳过了 {{skipped}} 条消息，消费组恢复了，积压也消化完了。
+      但你从头到尾没看过那几条消息长什么样。复盘会上有人问：「跳过的是哪几单？用户付钱了吗？」
+      你只能回答一个 offset。第二天，支付组对着 7 号分区的 offset 去捞消息，才找到那几单分期付款。
+
+  - id: poison_hunter
+    title: 毒丸猎手
+    badge: "🏆"
+    rank: 1
+    good: true
+    comment: |
+      从一个一动不动的 CURRENT-OFFSET，追到 302 秒的重试和 300 秒的 max.poll.interval.ms，
+      再追到一条 payAmount 是对象的 ORDER_PAID，和 00:52 上线的 payment-service v4.2.0。
+      你回滚了生产者，{{dlq_on ? '打开了 DLQ，让毒消息有地方可去' : '先把消息内容记下来，再精确地跳过了 ' + str(skipped) + ' 条毒消息'}}，
+      {{peak_replicas >= 12 ? '把消费者扩到和分区数一样多，' : ''}}积压从 {{commas(round(peak_lag))}} 条消化到 {{commas(round(lag))}} 条，{{lost > 0 ? '只误伤了 ' + str(round(lost)) + ' 条消息。' : '一条消息都没有丢。'}}
+      复盘文档里，你写下了那句话：「消费者处理失败要有出口。无限重试不是不丢消息，是让所有消息都走不了。」
+
+report:
+  loss: loss
+  stats:
+    - { label: 积压峰值, value: "{{commas(round(peak_lag))}} 条" }
+    - { label: Rebalance 次数, value: "{{commas(round(rebalances))}} 次" }
+    - { label: 重复消费, value: "{{commas(round(dupes))}} 条" }
+    - { label: 丢失的消息, value: "{{commas(round(lost))}} 条" }
+    - { label: 进了 DLQ 的消息, value: "{{dlq_count}} 条" }
+    - { label: 重复付款的用户, value: "{{commas(round(double_paid))}} 人" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+
+fallback:
+  - "zsh: command not found: {{cmd}}（你在慌乱中敲错了命令。）"
+  - "{{cmd}}: command not found（手在抖。深呼吸。）"
+  - "bash: {{cmd}}: 未找到命令。凌晨两点的你，和白天的你不是同一个人。"
+  - "{{cmd}}: command not found（积压又涨了几万条。要不先看看 help？）"
+  - "-bash: {{cmd}}: command not found（仓库夜班还在等你。）"

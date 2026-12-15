@@ -1,0 +1,11 @@
+# 找到了根因，也修好了，但中途在生产上跑了 KEYS
+# expect: keys_star
+redis-cli -h prod-redis-01
+info memory
+keys item:null:*
+exit
+kubectl rollout history deploy/item-service -n prod
+kubectl rollout undo deploy/item-service -n prod
+redis-cli -h prod-redis-01 --scan --pattern 'item:null:*' | xargs -L 1000 redis-cli -h prod-redis-01 unlink
+@wait 3
+incident resolve

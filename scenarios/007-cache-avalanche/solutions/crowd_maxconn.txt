@@ -1,0 +1,9 @@
+# 听交易组的，把 max_connections 调大
+# expect: crowd
+mysql -h goods-db-01
+SET GLOBAL max_connections = 1500;
+SHOW GLOBAL STATUS LIKE 'Threads%';
+exit
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+@wait 8
+incident resolve

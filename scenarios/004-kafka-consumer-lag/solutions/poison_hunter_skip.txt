@@ -1,0 +1,26 @@
+# 也是最优解：不开 DLQ，停掉消费者，用 reset-offsets 一条条精确跳过毒消息（先看过消息内容、记下订单号）
+# 积压里还埋着 3 号、10 号分区的两条，要跳三次
+# expect: poison_hunter
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+kubectl logs deploy/order-sync -n prod
+kafka-console-consumer.sh --bootstrap-server prod-kafka-01:9092 --topic order-events --partition 7 --offset 18961207 --max-messages 1
+kubectl rollout history deploy/payment-service -n prod
+kubectl rollout undo deploy/payment-service -n prod
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --to-offset 18961208 --topic order-events:7 --dry-run
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --to-offset 18961208 --topic order-events:7 --execute
+kubectl scale deploy/order-sync --replicas=12 -n prod
+incident update 7 号分区的毒消息已跳过（订单 O20261112005318842 记下来了），payment-service 已回滚，在观察
+@wait 3
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --shift-by 1 --topic order-events:3 --execute
+kubectl scale deploy/order-sync --replicas=12 -n prod
+@wait 4
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --shift-by 1 --topic order-events:10 --execute
+kubectl scale deploy/order-sync --replicas=12 -n prod
+incident update 积压里另外两条毒消息也跳过了，三单分期订单明天手工补
+@wait 15
+incident resolve

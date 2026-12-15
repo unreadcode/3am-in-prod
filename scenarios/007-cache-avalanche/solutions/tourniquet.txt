@@ -1,0 +1,16 @@
+# 限流止血，等命中率自己回来，放开限流，修了 cron；但没开互斥锁
+# expect: tourniquet
+ssh prod-gw-01
+vim /etc/nginx/conf.d/goods.conf
+nginx -s reload
+@wait 10
+vim /etc/nginx/conf.d/goods.conf
+nginx -s reload
+exit
+ssh prod-job-01
+cat /etc/cron.d/goods-preload
+python3 /opt/jobs/goods-preload/preload.py --help
+vim /etc/cron.d/goods-preload
+exit
+@wait 3
+incident resolve

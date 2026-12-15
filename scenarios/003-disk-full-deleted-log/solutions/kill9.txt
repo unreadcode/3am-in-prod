@@ -1,0 +1,8 @@
+# 一把梭
+# expect: kill9
+ssh prod-waybill-07
+lsof +L1
+vim /opt/waybill/config/application.yml
+kill -9 21877
+@wait 3
+incident resolve

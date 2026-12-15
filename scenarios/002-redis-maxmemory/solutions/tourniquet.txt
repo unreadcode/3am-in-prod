@@ -1,0 +1,12 @@
+# 封了爬虫、清了垃圾 key，但 item-service 的 bug 还在线上
+# expect: tourniquet
+ssh prod-gw-01
+tail -f /var/log/nginx/access.log
+awk '{print $1}' /var/log/nginx/access.log | sort | uniq -c | sort -rn | head
+echo "deny 203.0.113.0/24;" >> /etc/nginx/conf.d/blocklist.conf
+nginx -t
+nginx -s reload
+exit
+redis-cli -h prod-redis-01 --scan --pattern 'item:null:*' | xargs -L 1000 redis-cli -h prod-redis-01 unlink
+@wait 3
+incident resolve

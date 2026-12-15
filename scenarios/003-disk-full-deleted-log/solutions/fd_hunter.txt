@@ -1,0 +1,20 @@
+# 最优解：df/du 对不上 → lsof +L1 → 截断 fd → 动态关 DEBUG → 改配置 → 修 logrotate
+# expect: fd_hunter
+cat runbook.md
+ssh prod-waybill-07
+df -h
+du -sh /data/*
+ls -lh /data/logs/waybill
+lsof +L1
+: > /proc/21877/fd/117
+df -h
+incident update /data 被一个已删除但仍被 java 打开的 112G 日志占满，已截断释放，服务恢复中；正在处理日志暴涨的原因
+tail -f /proc/21877/fd/117
+curl -s localhost:8081/actuator/loggers/com.lanxing.waybill
+curl -X POST localhost:8081/actuator/loggers/com.lanxing.waybill -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+curl -X POST localhost:8081/actuator/loggers/org.springframework.jdbc.core -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+vim /opt/waybill/config/application.yml
+cat /etc/logrotate.d/waybill
+vim /etc/logrotate.d/waybill
+@wait 2
+incident resolve

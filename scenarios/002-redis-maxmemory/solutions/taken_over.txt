@@ -1,0 +1,3 @@
+# 什么都不做，看着它烧
+# expect: taken_over
+@wait 240

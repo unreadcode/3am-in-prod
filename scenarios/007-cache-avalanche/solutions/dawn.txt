@@ -1,0 +1,26 @@
+# 一直在群里汇报，但一直没修好
+# expect: dawn
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19
+incident update 还在排查商品详情的问题
+@wait 19

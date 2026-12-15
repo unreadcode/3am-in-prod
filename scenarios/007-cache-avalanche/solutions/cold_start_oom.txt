@@ -1,0 +1,10 @@
+# 扩容 + 放开 max_connections：mysqld 被 OOM Killer 带走
+# expect: cold_start
+kubectl scale deploy/goods-api --replicas=30 -n prod
+mysql -h goods-db-01
+SET GLOBAL max_connections = 3000;
+@wait 3
+exit
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+@wait 12
+incident resolve

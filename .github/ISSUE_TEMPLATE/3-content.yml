@@ -1,0 +1,43 @@
+name: ✍️ 关卡内容问题
+description: 命令输出不够真实、提示剧透太多、错别字、结局不合理
+labels: ["content"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        「真的线上不会这样」是最有价值的反馈。说说真实的系统里会是什么样子。
+  - type: input
+    id: level
+    attributes:
+      label: 关卡
+      placeholder: 008 主从延迟 40 分钟
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 哪一类问题
+      options:
+        - 命令输出不真实
+        - 缺了一条常用的命令
+        - 提示或群聊剧透太多
+        - 结局判得不合理
+        - 错别字或文案
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: 现在是什么样
+      description: 贴上命令和游戏里的输出。
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: should
+    attributes:
+      label: 应该是什么样
+      description: 真实环境里的输出、文档链接，或者你的经验。
+    validations:
+      required: true

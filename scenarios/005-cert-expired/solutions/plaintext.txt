@@ -1,0 +1,6 @@
+# 关掉客户端证书校验
+# expect: plaintext
+rcfg get app.network
+rcfg set app.network.tls_verify false
+@wait 20
+incident resolve

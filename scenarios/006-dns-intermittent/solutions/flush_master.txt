@@ -1,0 +1,10 @@
+# 表满了？清空它
+# expect: flush_master
+ssh k8s-node-07
+dmesg | grep conntrack
+conntrack -F
+exit
+kubectl -n data delete job geo-backfill-29928600
+kubectl -n data edit cronjob geo-backfill
+@wait 6
+incident resolve

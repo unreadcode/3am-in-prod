@@ -1,0 +1,5 @@
+# 删掉 Evicted 的 Pod，列表干净了就宣布恢复
+# expect: fake_resolve
+kubectl get pods -A
+kubectl delete pods -A --field-selector=status.phase=Failed
+incident resolve

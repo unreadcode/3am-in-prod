@@ -1,0 +1,32 @@
+# NotReady？先重启 kubelet。还不行？再重启一次
+# expect: restart_faith
+ssh k8s-node-02
+sudo systemctl restart kubelet
+sudo systemctl restart containerd
+exit
+ssh k8s-node-01
+sudo systemctl restart kubelet
+du -sh /var/lib/*
+exit
+kubectl rollout undo ds/fluent-bit -n logging
+page logging
+ssh k8s-node-01
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-02
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-03
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-04
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-06
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+@wait 12
+incident resolve

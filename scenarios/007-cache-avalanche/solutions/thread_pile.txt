@@ -1,0 +1,7 @@
+# 把重建超时调到 5 秒，等它自己填满
+# expect: thread_pile
+kubectl logs deploy/goods-api -n prod
+cfgctl set goods-api cache.rebuild.timeout-ms=5000
+@wait 30
+kubectl get pods -n prod
+incident resolve

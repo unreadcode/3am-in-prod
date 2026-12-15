@@ -1,0 +1,10 @@
+# 止了血，然后就一直等，也不宣布
+# expect: dawn
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+exit
+exit
+incident update 订单查询临时切到主库了，从库还在追
+@wait 270

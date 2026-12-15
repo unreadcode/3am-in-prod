@@ -1,0 +1,8 @@
+# 盘满了？containerd 目录最大，删它
+# expect: node_wrecker
+ssh k8s-node-02
+du -sh /var/lib/*
+sudo rm -rf /var/lib/containerd/*
+exit
+@wait 5
+incident resolve

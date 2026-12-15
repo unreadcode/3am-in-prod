@@ -1,0 +1,12 @@
+# 加分区，然后才修好
+# expect: misorder
+kafka-topics.sh --bootstrap-server prod-kafka-01:9092 --alter --topic order-events --partitions 24
+kubectl scale deploy/order-sync --replicas=24 -n prod
+@wait 3
+kubectl logs deploy/order-sync -n prod
+kafka-console-consumer.sh --bootstrap-server prod-kafka-01:9092 --topic order-events --partition 7 --offset 18961207 --max-messages 1
+kubectl rollout undo deploy/payment-service -n prod
+kubectl set env deploy/order-sync ORDER_SYNC_DLQ_ENABLED=true -n prod
+incident update 打开了 DLQ，积压在消化
+@wait 15
+incident resolve

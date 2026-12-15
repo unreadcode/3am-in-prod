@@ -1,0 +1,1235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Scenario",
+  "description": "一个关卡剧本。",
+  "type": "object",
+  "properties": {
+    "authors": {
+      "description": "作者（GitHub 用户名）。",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "chat": {
+      "description": "群聊设置。",
+      "$ref": "#/$defs/ChatDef"
+    },
+    "clock": {
+      "$ref": "#/$defs/Clock"
+    },
+    "clues": {
+      "description": "线索。",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Clue"
+      },
+      "default": {}
+    },
+    "commands": {
+      "description": "白名单命令，按顺序匹配，第一个匹配的生效。",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Command"
+      }
+    },
+    "contexts": {
+      "description": "终端上下文（如 shell、mysql），第一个是初始上下文。",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ContextDef"
+      }
+    },
+    "derived": {
+      "description": "派生指标：只读，每次状态变化后按顺序重算，可以引用前面的派生指标。",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Expr"
+      },
+      "default": {}
+    },
+    "difficulty": {
+      "description": "难度 1-5：1 入门、2 简单、3 中等、4 困难、5 地狱。",
+      "type": "integer",
+      "format": "uint8",
+      "default": 1,
+      "maximum": 255,
+      "minimum": 0
+    },
+    "domain": {
+      "description": "所属领域，选关页按它分类。",
+      "$ref": "#/$defs/Domain",
+      "default": "other"
+    },
+    "endings": {
+      "description": "结局，按顺序匹配，第一个满足的生效；最后一个必须没有 when。",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Ending"
+      }
+    },
+    "events": {
+      "description": "定时或条件事件（群消息、告警、状态变化）。",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Event"
+      }
+    },
+    "fallback": {
+      "description": "不认识的命令随机返回其中一条（模板，可用 input、cmd）。",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "finish": {
+      "description": "结算触发条件，按顺序检查。",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Finish"
+      }
+    },
+    "flags": {
+      "description": "布尔状态变量及初始值。",
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      },
+      "default": {}
+    },
+    "id": {
+      "description": "关卡唯一 id（kebab-case）。",
+      "type": "string"
+    },
+    "intro": {
+      "description": "开场白（模板），显示在终端最上方。",
+      "type": "string"
+    },
+    "monitor": {
+      "description": "监控面板。",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Panel"
+      }
+    },
+    "rank": {
+      "description": "职级。",
+      "$ref": "#/$defs/RankDef",
+      "default": {
+        "max": 12,
+        "min": 1,
+        "prefix": "P",
+        "start": 7
+      }
+    },
+    "report": {
+      "description": "结算卡上的数据。",
+      "$ref": "#/$defs/ReportDef"
+    },
+    "rules": {
+      "description": "每分钟按顺序执行的演化规则。",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Rule"
+      }
+    },
+    "schema_version": {
+      "description": "剧本格式版本，目前固定为 1。",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "state": {
+      "description": "数值状态变量。",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/VarDef"
+      },
+      "default": {}
+    },
+    "summary": {
+      "description": "一句话简介。",
+      "type": "string",
+      "default": ""
+    },
+    "tags": {
+      "description": "自由标签，比如用到的技术。",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "teaser": {
+      "description": "开始页手机锁屏上显示的内容。不写则只显示一条以关卡标题为内容的通知。",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Teaser"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "title": {
+      "description": "关卡标题。",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "title",
+    "clock",
+    "intro",
+    "chat",
+    "contexts",
+    "commands",
+    "endings",
+    "report"
+  ],
+  "$defs": {
+    "AlertLevel": {
+      "type": "string",
+      "enum": [
+        "p0",
+        "p1",
+        "p2",
+        "resolved"
+      ]
+    },
+    "AlertMsg": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/AlertLevel"
+        },
+        "text": {
+          "description": "告警内容（模板）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "level",
+        "text"
+      ]
+    },
+    "ArgDef": {
+      "type": "object",
+      "properties": {
+        "complete": {
+          "description": "自动补全候选（表达式，返回列表）。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "$ref": "#/$defs/ArgKind",
+          "default": "str"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ArgKind": {
+      "type": "string",
+      "enum": [
+        "str",
+        "int"
+      ]
+    },
+    "ChatDef": {
+      "type": "object",
+      "properties": {
+        "group": {
+          "description": "群名。",
+          "type": "string"
+        },
+        "me": {
+          "description": "玩家在群里的显示名。",
+          "type": "string",
+          "default": "我"
+        },
+        "me_avatar": {
+          "description": "玩家的头像，写法同 people 的 avatar。不写则显示「我」。",
+          "type": "string",
+          "default": ""
+        },
+        "people": {
+          "description": "群成员，键是 id，用在 chat.from。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Person"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "group",
+        "people"
+      ]
+    },
+    "ChatMsg": {
+      "type": "object",
+      "properties": {
+        "delay": {
+          "description": "延迟几分钟发出。",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "from": {
+          "description": "发送者 id（chat.people 的键），或 me / system。",
+          "type": "string"
+        },
+        "text": {
+          "description": "消息内容（模板）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "text"
+      ]
+    },
+    "Clock": {
+      "type": "object",
+      "properties": {
+        "already_elapsed": {
+          "description": "玩家被叫醒之前事故已经持续了多少分钟（计入结算卡上的持续时间）。",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "max_minutes": {
+          "description": "最长时长（分钟），到时强制结算。",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "seconds_per_minute": {
+          "description": "建议的值班模式速度：现实多少秒 = 事故 1 分钟。",
+          "type": "number",
+          "format": "double",
+          "default": 1.0
+        },
+        "start": {
+          "description": "事故开始的时刻，HH:MM。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "max_minutes"
+      ]
+    },
+    "Clue": {
+      "type": "object",
+      "properties": {
+        "detail": {
+          "description": "复盘卡上的说明。",
+          "type": "string",
+          "default": ""
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "title"
+      ]
+    },
+    "Command": {
+      "description": "白名单命令。\n\n`name` 和 `aliases` 是匹配模式，按空白分词：\n- `{x}` 捕获一个参数（可带前后缀，如 `--replicas={n}`）；`{x...}` 捕获剩余全部；\n- `*` 匹配任意一个词，`**` 匹配任意多个词；词内的 `*` 是通配符，如 `orders*`。",
+      "type": "object",
+      "properties": {
+        "aliases": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "args": {
+          "description": "参数定义。",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ArgDef"
+          },
+          "default": {}
+        },
+        "clue": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "context": {
+          "description": "所属上下文，默认是第一个上下文；写 \"*\" 表示任意上下文。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "do": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        },
+        "duration": {
+          "description": "命令耗时（分钟）：值班模式下终端忙碌这么久，复盘模式下时钟前进这么久。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "enter": {
+          "description": "切换到另一个上下文。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "help": {
+          "description": "help 里显示的说明；不写则不出现在 help 里。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "hidden": {
+          "description": "不参与自动补全（用于隐藏操作、彩蛋或只给按钮用的命令）。",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "type": "string"
+        },
+        "output": {
+          "description": "输出（模板）。在效果执行之前渲染，反映执行命令那一刻的状态。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "requires": {
+          "description": "前置条件。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Requires"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "usage": {
+          "description": "第一个词匹配但参数不对时的提示。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "variants": {
+          "description": "分支：从上往下第一个 when 满足的生效；都不满足时走默认分支。\n顶层的 output / do / tag / clue / enter / duration 只属于默认分支，不会被 variants 继承。",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Variant"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "ContextDef": {
+      "type": "object",
+      "properties": {
+        "exit_output": {
+          "description": "exit 时的输出。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "exit_to": {
+          "description": "输入 exit/quit 时回到的上下文。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prompt": {
+          "description": "提示符（模板）。",
+          "type": "string"
+        },
+        "sql": {
+          "description": "命令不区分大小写，并忽略末尾的 `;` 和 `\\G`（SQL 客户端用）。",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "prompt"
+      ]
+    },
+    "Domain": {
+      "description": "关卡所属领域。",
+      "oneOf": [
+        {
+          "description": "数据库",
+          "type": "string",
+          "const": "database"
+        },
+        {
+          "description": "缓存",
+          "type": "string",
+          "const": "cache"
+        },
+        {
+          "description": "消息队列",
+          "type": "string",
+          "const": "queue"
+        },
+        {
+          "description": "容器与编排",
+          "type": "string",
+          "const": "container"
+        },
+        {
+          "description": "网络与 DNS",
+          "type": "string",
+          "const": "network"
+        },
+        {
+          "description": "系统、磁盘与资源",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "发布与配置",
+          "type": "string",
+          "const": "release"
+        },
+        {
+          "description": "证书与安全",
+          "type": "string",
+          "const": "security"
+        },
+        {
+          "description": "其他",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "Effect": {
+      "description": "一个效果。同一项里可以写多个键，按 set → add → tag → clue → chat → alert → after → skip → finish 的顺序执行；\n写了 when 时整项只在条件满足时执行。",
+      "type": "object",
+      "properties": {
+        "add": {
+          "description": "增加（负数为减少）。",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/Expr"
+          },
+          "default": null
+        },
+        "after": {
+          "description": "延迟若干分钟后执行 do 里的效果。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "alert": {
+          "description": "弹一条告警。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlertMsg"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "chat": {
+          "description": "发一条群消息。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatMsg"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "clue": {
+          "description": "发现线索。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "do": {
+          "description": "嵌套效果：配合 after（延迟）或 when（条件块）使用。",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        },
+        "finish": {
+          "description": "结算。写结局 id 强制该结局，写 true 按结局列表判定。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FinishTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "set": {
+          "description": "同时赋值：所有表达式先求值再写入。",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/Expr"
+          },
+          "default": null
+        },
+        "skip": {
+          "description": "快进若干分钟（只在命令的效果里生效，比如「睡一觉」）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "tag": {
+          "description": "记录一个操作标签，供 did()/count()/since() 和结局判定使用。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "when": {
+          "description": "条件。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Ending": {
+      "type": "object",
+      "properties": {
+        "badge": {
+          "description": "称号前的 emoji。",
+          "type": "string",
+          "default": ""
+        },
+        "comment": {
+          "description": "结局评语（模板）。",
+          "type": "string"
+        },
+        "good": {
+          "description": "好结局 / 坏结局，影响结算卡配色。",
+          "type": "boolean",
+          "default": false
+        },
+        "id": {
+          "type": "string"
+        },
+        "rank": {
+          "description": "职级变化。",
+          "type": "integer",
+          "format": "int32",
+          "default": 0
+        },
+        "title": {
+          "description": "称号。",
+          "type": "string"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "comment"
+      ]
+    },
+    "Event": {
+      "type": "object",
+      "properties": {
+        "alert": {
+          "description": "快捷写法：等价于 do 里的一条 alert。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlertMsg"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "at": {
+          "description": "在第几分钟触发（开局为 0）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "chat": {
+          "description": "快捷写法：等价于 do 里的一条 chat。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChatMsg"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cooldown": {
+          "description": "重复触发的最短间隔（分钟），默认 1。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "do": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "once": {
+          "description": "是否只触发一次（默认 true）。为 false 时条件持续满足会每隔 cooldown 分钟再触发。",
+          "type": "boolean",
+          "default": true
+        },
+        "when": {
+          "description": "条件触发；和 at 同时写时两者都要满足。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Expr": {
+      "description": "表达式：变量、+ - * / %、比较、&& || !、a ? b : c、函数调用。也可以直接写数字或布尔值。",
+      "type": [
+        "string",
+        "number",
+        "boolean"
+      ]
+    },
+    "Finish": {
+      "type": "object",
+      "properties": {
+        "ending": {
+          "description": "强制某个结局；不写则按结局列表判定。",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "when": {
+          "$ref": "#/$defs/Expr"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "when"
+      ]
+    },
+    "FinishTarget": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "Panel": {
+      "type": "object",
+      "properties": {
+        "crit": {
+          "description": "危险线。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "decimals": {
+          "description": "小数位数。",
+          "type": "integer",
+          "format": "uint8",
+          "default": 0,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PanelKind",
+          "default": "chart"
+        },
+        "label": {
+          "type": "string"
+        },
+        "low_is_bad": {
+          "description": "数值越低越危险（例如老板耐心）。",
+          "type": "boolean",
+          "default": false
+        },
+        "max": {
+          "description": "图表纵轴上限，不写则自动。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "unit": {
+          "type": "string",
+          "default": ""
+        },
+        "value": {
+          "description": "显示的数值（表达式）。",
+          "$ref": "#/$defs/Expr"
+        },
+        "warn": {
+          "description": "警戒线。",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "value"
+      ]
+    },
+    "PanelKind": {
+      "oneOf": [
+        {
+          "description": "折线图。",
+          "type": "string",
+          "const": "chart"
+        },
+        {
+          "description": "进度条（如老板耐心、客服怒气）。",
+          "type": "string",
+          "const": "meter"
+        },
+        {
+          "description": "大数字（如公司损失）。",
+          "type": "string",
+          "const": "counter"
+        }
+      ]
+    },
+    "Person": {
+      "type": "object",
+      "properties": {
+        "avatar": {
+          "description": "头像。可以是：\n- 图片链接：`https://...`\n- 关卡目录里的图片：`assets/boss.png`（放在 scenario.yaml 旁边的 assets/ 目录，支持 png/jpg/jpeg/gif/webp/svg/avif）\n- 一两个字或一个 emoji\n\n不写则像钉钉、飞书一样，用名字生成一个文字头像。",
+          "type": "string",
+          "default": ""
+        },
+        "name": {
+          "type": "string"
+        },
+        "title": {
+          "description": "头衔，显示在名字后面。",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "RankDef": {
+      "type": "object",
+      "properties": {
+        "max": {
+          "type": "integer",
+          "format": "int32",
+          "default": 12
+        },
+        "min": {
+          "type": "integer",
+          "format": "int32",
+          "default": 1
+        },
+        "prefix": {
+          "description": "职级前缀，如 P、T、L。",
+          "type": "string",
+          "default": "P"
+        },
+        "start": {
+          "description": "初始职级数字。",
+          "type": "integer",
+          "format": "int32",
+          "default": 7
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportDef": {
+      "type": "object",
+      "properties": {
+        "loss": {
+          "description": "公司损失（表达式，单位元）。",
+          "$ref": "#/$defs/Expr"
+        },
+        "stats": {
+          "description": "额外统计项。",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StatDef"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "loss"
+      ]
+    },
+    "Requires": {
+      "type": "object",
+      "properties": {
+        "else": {
+          "description": "条件不满足时的输出（模板）。",
+          "type": "string"
+        },
+        "when": {
+          "$ref": "#/$defs/Expr"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "when",
+        "else"
+      ]
+    },
+    "Rule": {
+      "type": "object",
+      "properties": {
+        "do": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        },
+        "every": {
+          "description": "每隔几分钟执行一次（按事故分钟数取模）。",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "id": {
+          "type": "string"
+        },
+        "when": {
+          "description": "满足条件才执行。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "do"
+      ]
+    },
+    "StatDef": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "description": "显示值（模板）。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "value"
+      ]
+    },
+    "Teaser": {
+      "description": "开始页的手机锁屏。",
+      "type": "object",
+      "properties": {
+        "date": {
+          "description": "锁屏上的日期，比如「3月17日 星期二」。",
+          "type": "string",
+          "default": ""
+        },
+        "notifications": {
+          "description": "按时间先后写，最多 4 条；最后一条显示在最上面。",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TeaserNote"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "notifications"
+      ]
+    },
+    "TeaserNote": {
+      "description": "锁屏上的一条通知。",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "来源，比如「告警中心」、群名、「电话」。",
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "default": ""
+        },
+        "time": {
+          "description": "时间，比如「03:05」。",
+          "type": "string",
+          "default": ""
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "app",
+        "title"
+      ]
+    },
+    "VarDef": {
+      "type": "object",
+      "properties": {
+        "doc": {
+          "description": "说明（给贡献者看的）。",
+          "type": "string",
+          "default": ""
+        },
+        "init": {
+          "description": "初始值。",
+          "type": "number",
+          "format": "double"
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "min": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "init"
+      ]
+    },
+    "Variant": {
+      "type": "object",
+      "properties": {
+        "clue": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "do": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        },
+        "duration": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "enter": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "output": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "when": {
+          "$ref": "#/$defs/Expr"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "when"
+      ]
+    }
+  }
+}

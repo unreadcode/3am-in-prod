@@ -1,0 +1,7 @@
+# volatile-lru 只淘汰有 TTL 的 key，垃圾 key 一个不动
+# expect: relogin
+redis-cli -h prod-redis-01
+config set maxmemory-policy volatile-lru
+exit
+@wait 25
+incident resolve

@@ -1,0 +1,11 @@
+# 修好了续期，但没管告警为什么没人收到
+# expect: renewed
+cmctl status certificate api-example-shop-com -n prod
+ssh probe-sg-01
+curl http://api.example-shop.com/.well-known/acme-challenge/test
+exit
+kubectl edit cm ingress-nginx-controller -n ingress-nginx
+cmctl renew api-example-shop-com -n prod
+@wait 3
+curl -v https://api.example-shop.com/health
+incident resolve

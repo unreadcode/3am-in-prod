@@ -1,0 +1,9 @@
+# 回滚了，maxmemory 也调大了一点（安全范围内），但垃圾 key 没清
+# expect: tap_off
+kubectl rollout history deploy/item-service -n prod
+kubectl rollout undo deploy/item-service -n prod
+redis-cli -h prod-redis-01
+config set maxmemory 20gb
+exit
+@wait 3
+incident resolve

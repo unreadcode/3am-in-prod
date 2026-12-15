@@ -1,0 +1,15 @@
+# 方向对了但顺序错了：慢查询还在跑就加索引，元数据锁把全站卡死
+# expect: mdl_assassin
+mysql -h prod-mysql-01 -uroot -p
+EXPLAIN SELECT * FROM orders WHERE created_at >= '2026-03-16';
+ALTER TABLE orders ADD INDEX idx_created_at (created_at);
+@wait 3
+SHOW PROCESSLIST;
+^C
+exit
+ssh report-worker-01
+pkill -f daily_report
+exit
+pt-kill --match-user report --kill --victims all
+@wait 3
+incident resolve

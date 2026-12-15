@@ -1,0 +1,15 @@
+# 先重启三次，最后才开 DLQ
+# expect: restart_loop
+kubectl rollout restart deploy/order-sync -n prod
+@wait 3
+kubectl rollout restart deploy/order-sync -n prod
+@wait 3
+kubectl delete pod order-sync-6d8f7c9b54-k2l4p -n prod
+kubectl logs deploy/order-sync -n prod
+kafka-console-consumer.sh --bootstrap-server prod-kafka-01:9092 --topic order-events --partition 7 --offset 18961207 --max-messages 1
+kubectl rollout undo deploy/payment-service -n prod
+kubectl set env deploy/order-sync ORDER_SYNC_DLQ_ENABLED=true -n prod
+kubectl scale deploy/order-sync --replicas=12 -n prod
+incident update 打开了 DLQ，积压在消化
+@wait 15
+incident resolve

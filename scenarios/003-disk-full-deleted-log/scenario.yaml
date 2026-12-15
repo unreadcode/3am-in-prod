@@ -1,0 +1,2890 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 04:12 磁盘 100%
+#
+# 隐藏根因（三件事叠在一起）：
+#   1. 11-25 14:19，运单组的小吴为了排查 HZ03 格口错分，在 /opt/waybill/config/application.yml 里把
+#      com.lanxing.waybill 和 JdbcTemplate 的日志级别改成了 DEBUG，重启了 waybill-svc，然后忘了改回来。
+#      DEBUG 下每次扫描要写约 4KB 日志（整个请求体 + 路由候选 + SQL），夜班分拣高峰 2600+ 扫描/秒，
+#      日志以 10MB/s（每分钟 0.6G）的速度往 /data 上写。
+#   2. /etc/logrotate.d/waybill 没有 copytruncate（postrotate 里只有一句 TODO），用的是 create：
+#      03:31 logrotate 把 waybill.log 改名成 waybill.log.1，新建了一个空的 waybill.log。
+#      Java 进程手里的 fd 还指着原来那个 inode，于是继续往 waybill.log.1 里写，waybill.log 一直是 0 字节。
+#   3. 03:46 /data 92% 告警，夜间巡检的实习生小李看到 waybill.log.1 有一百多 G，以为是「轮转下来的旧日志」，
+#      sudo rm -f 了它。文件名没了，但 java 还开着它：空间一个字节都没释放，而且还在继续涨。
+#      04:03 /data 100%，扫描事件落盘（spool）写失败，巴枪上传 500；本机 MySQL 也卡在 "Disk is full"。
+#
+# 关键现象：df 说 200G 用满了，du 加起来只有 88G；waybill.log 是 0 字节，iotop 却显示 java 每秒写 10MB。
+#           lsof +L1 / ls -l /proc/<pid>/fd 能看到 java 的 fd 117 -> /data/logs/waybill/waybill.log.1 (deleted)。
+#
+# 正确姿势：df/du 对不上 → lsof +L1 找到被删但仍被占用的文件 → `: > /proc/21877/fd/117` 截断（高峰期不重启）
+#           → actuator 动态把日志级别改回 INFO（否则 3 个多小时后再满一次）→ 改 application.yml（否则下次发布又回来）
+#           → logrotate 加 copytruncate。
+# 主要的坑：
+#   - 删更多文件：删 /var/log/*（那是根分区，/data 一点没变，还把 sudo 审计日志删了）、删备份、删 heap dump、
+#     删旧的 .gz——每样都能腾出一点空间，按 0.6G/分钟的速度十几分钟到半小时就又满了（数值模拟，不是剧情）。
+#   - rm binlog：canal 落后了一天多，还在读 mysql-bin.000417，删了它轨迹查询就断了；正确做法是先看位点再 PURGE。
+#     磁盘满的时候 PURGE 自己也会失败（要写 mysql-bin.~rec~）。
+#   - rm /data/spool：那是还没发到 Kafka 的扫描事件，删了就丢件。
+#   - 磁盘满的时候重启 mysqld：InnoDB 起不来，整个服务全挂，腾出空间后还得手动 start。
+#   - kill -9 java：确实能释放空间，但内存里没落盘的一批扫描就没了；kill（SIGTERM）则因为
+#     SuccessExitStatus=143，systemd 认为是正常退出、不会拉起来，服务直接下线。
+#   - systemctl restart waybill：能释放空间，但分拣高峰停一分钟；而且配置里还是 DEBUG，重启后照样狂写。
+#   - 改 ROOT 的日志级别：com.lanxing.waybill 显式配置了 DEBUG，改 ROOT 没用。
+#   - 只腾空间不关 DEBUG 就宣布恢复：定时炸弹。
+
+schema_version: 1
+id: disk-full-deleted-log
+title: "04:12 磁盘 100%"
+summary: 夜班分拣高峰，运单服务的数据盘满了，巴枪全在报上传失败。有人说他已经删过日志了，可 df 一个字节都没少。
+authors: [unreadcode]
+difficulty: 2
+domain: system
+tags: [Linux, 磁盘, lsof, logrotate, 日志级别]
+
+teaser:
+  date: 11月26日 星期四
+  notifications:
+    - { app: 告警中心, time: "03:46", title: "[P2] prod-waybill-07", text: /data 磁盘使用率 92% }
+    - { app: 告警中心, time: "04:03", title: "[P0] prod-waybill-07", text: "/data 磁盘使用率 100%（200G / 200G）" }
+    - { app: 【P0】华东运单扫描故障群, time: "04:09", title: 张姐, text: "@值班 三号转运中心的巴枪全在报上传失败，线上包裹堆成山了" }
+    - { app: 电话, time: "04:11", title: 王总, text: 未接来电（2） }
+
+clock:
+  start: "04:12"
+  already_elapsed: 9       # 04:03 磁盘满
+  max_minutes: 240
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P0] prod-waybill-07  /data 磁盘使用率 100%（200G / 200G）  已持续 9 分钟
+  [P0] waybill-svc      扫描上传失败率 {{fixed(error_rate * 100, 0)}}%  HTTP 500
+
+  04:12，手机第四次把你震醒。
+  这个点是华东区转运中心的夜班分拣高峰，几十条分拣线的巴枪每秒往运单服务上传两千多次扫描。
+  05:30 第一批干线车发车——扫不上的包裹，装不了车。
+  你是本周的值班工程师。你摸黑打开电脑，连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】华东运单扫描故障群"
+  me: 值班工程师（你）
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: 张姐, title: 三号转运中心夜班主管 }
+    pm:     { name: 老周, title: 网络调度 }
+    intern: { name: 小李, title: 实习生（夜间巡检） }
+    dev:    { name: 小吴, title: 运单组后端 }
+    dba:    { name: 老张, title: DBA }
+    sre:    { name: 阿强, title: SRE }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  # /data（xfs，200G）上的东西，单位 GB
+  mysql_gb:     { init: 30.6, min: 0, doc: MySQL 数据文件（不含 binlog） }
+  binlog_first: { init: 399, min: 399, max: 421, doc: 最老的一个 binlog 编号（421 是当前在写的） }
+  backup_gb:    { init: 21.3, min: 0, doc: /data/backup 每日 mysqldump，7 个 }
+  run_gb:       { init: 8.9, min: 0, doc: /data/waybill 工作目录（含一个 8.4G 的旧 heap dump） }
+  spool_gb:     { init: 1.1, min: 0, doc: /data/spool/waybill 还没发到 Kafka 的扫描事件 }
+  oldlog_gb:    { init: 3.3, min: 0, doc: /data/logs/waybill 下轮转压缩过的旧日志 }
+  tmp_gb:       { init: 0.4, min: 0, doc: /data/tmp（nginx 临时文件） }
+  deleted_gb:   { init: 112.0, min: 0, doc: 已经被 rm、但 java 还开着的 waybill.log.1 }
+  newlog_gb:    { init: 0, min: 0, doc: 看得见的 waybill.log（重启之后才会有人写它） }
+  wrote_now:    { init: 0, doc: 本分钟写进日志的 GB（临时） }
+  purge_to:     { init: 399, doc: PURGE 计算用（临时） }
+
+  java_pid:     { init: 21877 }
+  restart_at:   { init: 0, doc: 最近一次 java 启动在第几分钟 }
+  app_down:     { init: 0, min: 0, doc: java 还要几分钟才能起来 }
+
+  backlog:      { init: 27500, min: 0, doc: 线上没扫上、堆着的包裹 }
+  peak_backlog: { init: 27500 }
+  failed_scans: { init: 1370000, doc: 上传失败的扫描次数 }
+  lost_scans:   { init: 0, doc: 彻底丢掉的扫描事件 }
+  full_minutes: { init: 9, doc: /data 100% 的累计分钟 }
+  peak_deleted: { init: 112.0 }
+  log_total_gb: { init: 0, doc: 你醒来之后日志一共写了多少 }
+  healthy_minutes: { init: 0 }
+  boss_patience: { init: 100, min: 0, max: 100 }
+  cs_anger:     { init: 55, min: 0, max: 100 }
+  boss_calls:   { init: 0 }
+  loss:         { init: 62000, doc: 你醒来之前的 9 分钟已经损失了这么多 }
+
+flags:
+  runtime_debug: true        # 正在跑的进程里 com.lanxing.waybill 是 DEBUG
+  runtime_jdbc_debug: true   # 正在跑的进程里 JdbcTemplate 是 DEBUG
+  config_debug: true         # application.yml 里还写着 DEBUG（重启后生效的值）
+  logrotate_fixed: false     # /etc/logrotate.d/waybill 加上了 copytruncate
+  writing_deleted: true      # java 正在往一个已删除的 inode 里写
+  restarted: false
+  app_stopped: false         # SIGTERM / systemctl stop 之后没人拉起来
+  mysql_down: false
+  mysql_hang: true           # MySQL 在 "Waiting for someone to free space"
+  canal_broken: false
+  gz_gone: false
+  backup_gone: false
+  hprof_gone: false
+  spool_gone: false
+  varlog_wiped: false
+
+derived:
+  base_qps: "hour < 5.5 ? 2650 : (hour < 7 ? 2650 - (hour - 5.5) * 800 : 1450 + (hour - 7) * 1300)"
+  binlog_gb: "(421 - binlog_first) * 1.0 + 0.41"
+  visible_gb: "mysql_gb + binlog_gb + backup_gb + run_gb + spool_gb + oldlog_gb + tmp_gb + newlog_gb"
+  used_gb: "min(200, visible_gb + deleted_gb)"
+  free_gb: "max(0, 200 - visible_gb - deleted_gb)"
+  disk_full: free_gb < 0.05
+  disk_pct: used_gb / 2
+  disk_pct_i: "min(100, ceil(used_gb / 2 - 0.001))"
+  app_up: "!app_stopped && app_down <= 0"
+  log_kb: "0.18 + (runtime_debug ? 3.45 : 0) + (runtime_jdbc_debug ? 0.47 : 0)"
+  error_rate: >-
+    !app_up ? 1 :
+    mysql_down ? 1 :
+    disk_full ? 0.96 :
+    mysql_hang ? 0.55 :
+    free_gb < 1.5 ? 0.22 : 0.003
+  qps: "base_qps * (1 + error_rate * 0.35) + noise(18)"
+  log_mb_s: "app_up && !disk_full ? base_qps * log_kb / 1024 : 0"
+  fill_min: "log_mb_s > 0 ? free_gb * 1024 / log_mb_s / 60 : 99999"
+  bytes_deleted: round(deleted_gb * 1073741824)
+  bytes_newlog: round(newlog_gb * 1073741824)
+  # du / df -h 风格的容量
+  h_used: "used_gb >= 9.95 ? str(round(used_gb)) + 'G' : fixed(used_gb, 1) + 'G'"
+  h_free: "free_gb >= 9.95 ? str(round(free_gb)) + 'G' : (free_gb >= 0.995 ? fixed(free_gb, 1) + 'G' : (free_gb >= 0.001 ? str(round(free_gb * 1024)) + 'M' : '0'))"
+  h_visible: "visible_gb >= 9.95 ? str(round(visible_gb)) + 'G' : fixed(visible_gb, 1) + 'G'"
+  h_deleted: "deleted_gb >= 9.95 ? str(round(deleted_gb)) + 'G' : (deleted_gb >= 0.995 ? fixed(deleted_gb, 1) + 'G' : str(round(deleted_gb * 1024)) + 'M')"
+  mysql_all: mysql_gb + binlog_gb
+  h_mysql: "mysql_all >= 9.95 ? str(round(mysql_all)) + 'G' : fixed(mysql_all, 1) + 'G'"
+  h_binlog: "binlog_gb >= 9.95 ? str(round(binlog_gb)) + 'G' : (binlog_gb >= 0.995 ? fixed(binlog_gb, 1) + 'G' : str(round(binlog_gb * 1024)) + 'M')"
+  h_backup: "backup_gb >= 9.95 ? str(round(backup_gb)) + 'G' : (backup_gb > 0 ? fixed(backup_gb, 1) + 'G' : '0')"
+  h_run: "run_gb >= 0.995 ? fixed(run_gb, 1) + 'G' : str(round(run_gb * 1024)) + 'M'"
+  logs_gb: oldlog_gb + newlog_gb
+  h_logs: "logs_gb >= 9.95 ? str(round(logs_gb)) + 'G' : (logs_gb >= 0.995 ? fixed(logs_gb, 1) + 'G' : str(max(1, round(logs_gb * 1024))) + 'M')"
+  h_newlog: "newlog_gb >= 9.95 ? str(round(newlog_gb)) + 'G' : (newlog_gb >= 0.995 ? fixed(newlog_gb, 1) + 'G' : (newlog_gb > 0.0005 ? str(round(newlog_gb * 1024)) + 'M' : '0'))"
+  h_spool: "spool_gb >= 0.995 ? fixed(spool_gb, 1) + 'G' : str(max(0, round(spool_gb * 1024))) + 'M'"
+  h_tmp: "tmp_gb > 0.001 ? str(round(tmp_gb * 1024)) + 'M' : '0'"
+  # 日志里的时间戳：磁盘满的时候文件写不进去，最后一行停在 04:03:41
+  log_ts: "disk_full && writing_deleted ? '2026-11-26 04:03:41' : '2026-11-26 ' + clock + ':' + zpad(minute * 7 % 60, 2)"
+  java_since: "restarted ? 'Thu 2026-11-26 ' + hhmm(252 + restart_at) + ':' + zpad(restart_at * 13 % 60, 2) + ' CST; ' + str(max(1, minute - restart_at)) + 'min ago' : 'Wed 2026-11-25 14:23:07 CST; 13h ago'"
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  # java 往日志里写：写进已删除的 inode 还是写进看得见的 waybill.log
+  - id: logging
+    when: app_up
+    do:
+      - set: { wrote_now: "min(free_gb, base_qps * log_kb * 60 / 1048576)" }
+      - when: writing_deleted
+        add: { deleted_gb: wrote_now, log_total_gb: wrote_now }
+      - when: "!writing_deleted"
+        add: { newlog_gb: wrote_now, log_total_gb: wrote_now }
+
+  # MySQL 每 60 秒重试一次写盘
+  - id: mysql-disk-wait
+    do:
+      - set: { mysql_hang: "disk_full && !mysql_down" }
+
+  - id: bleeding
+    do:
+      - add:
+          loss: base_qps * 60 * error_rate * 0.045
+          failed_scans: base_qps * 60 * error_rate
+          backlog: "base_qps * 60 * error_rate * 0.02 - (error_rate < 0.05 ? 9000 : 0)"
+          boss_patience: -error_rate * 0.6
+          cs_anger: error_rate * 2.2 - 0.8
+      - set:
+          peak_backlog: max(peak_backlog, backlog)
+          peak_deleted: max(peak_deleted, deleted_gb)
+          full_minutes: "disk_full ? full_minutes + 1 : full_minutes"
+          healthy_minutes: "error_rate < 0.01 ? healthy_minutes + 1 : 0"
+      # 老板最受不了的不是故障，是没有消息
+      - when: minute > 20 && since('status_update') > 25 && error_rate > 0.05
+        add: { boss_patience: -0.8 }
+      - when: "!disk_full && !did('space_freed')"
+        tag: space_freed
+
+  - id: app-starting
+    when: app_down > 0
+    do:
+      - add: { app_down: -1 }
+
+  - id: canal-stale
+    when: canal_broken
+    do:
+      - add: { loss: 1200, cs_anger: 0.3 }
+
+  # 05:30 第一批干线车
+  - id: trunk-trucks
+    when: hour >= 5.5 && !did('trucks')
+    do:
+      - tag: trucks
+      - when: backlog > 30000
+        tag: trucks_late
+        add: { loss: 180000, boss_patience: -12 }
+        chat: { from: pm, text: "05:30 第一批干线车只装了一半就走了，还有 {{commas(round(backlog))}} 件没扫上，全部滞留到下一班。时效赔付我先不算了 😮‍💨" }
+      - when: backlog <= 30000
+        chat: { from: pm, text: "05:30 第一批干线车准点发车 🚚 线上剩下的件赶下一班没问题。" }
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p0, text: "[prod-waybill-07] /data 磁盘使用率 100%（200G / 200G），已持续 9 分钟" }
+  - at: 0
+    alert: { level: p0, text: "[waybill-svc] 扫描上传失败率 {{fixed(error_rate * 100, 0)}}%，HTTP 500" }
+  - at: 0
+    chat: { from: cs, text: "@值班 三号转运中心所有线的巴枪都在报「上传失败(500)」，包裹全堵在线上了！！" }
+  - at: 1
+    chat: { from: pm, text: "05:30 第一批干线车发车，没扫上的件装不了车。现在线上已经压了 {{commas(round(backlog))}} 件。" }
+  - at: 3
+    chat: { from: boss, text: "@值班 什么情况？多久能好？" }
+  - at: 6
+    when: disk_full
+    chat: { from: intern, text: "磁盘满了的话……删点日志应该就好了吧？/var/log 下面挺大的 😅" }
+  - at: 9
+    when: error_rate > 0.2
+    chat: { from: cs, text: "人工补扫根本补不过来，线上 {{commas(round(backlog))}} 件了，叉车都开不进去了" }
+  - at: 11
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 14
+    when: disk_full && !backup_gone
+    chat: { from: intern, text: "我看 /data/backup 里有 20 多 G 的旧备份，要不先删了腾地方？" }
+  - at: 18
+    when: error_rate > 0.2
+    chat: { from: pm, text: "离第一班干线车发车还有一个小时……" }
+  - at: 22
+    when: error_rate > 0.2
+    chat: { from: boss, text: "给我一个 ETA。现在、立刻。" }
+    do: [{ add: { boss_patience: -5 } }]
+  - at: 26
+    when: "!found('who_rm')"
+    chat:
+      from: intern
+      text: "那个……03:50 左右我收到 /data 92% 的告警，看 /data/logs/waybill 下面有个 waybill.log.1 一百多 G，以为是轮转下来的旧日志，就 rm 掉了……但是 df 一点都没变，我以为是监控延迟，就……对不起 😭"
+    do: [{ clue: who_rm }]
+  - at: 28
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 38
+    when: runtime_debug && !found('debug')
+    chat:
+      from: dev
+      text: "刚起来看到群……昨天下午我为了查 HZ03 格口错分，把 waybill 的日志级别开成 DEBUG 了，好像忘了改回来 🙏 会不会有关系？"
+    do: [{ clue: debug }]
+  - at: 46
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && error_rate > 0.05
+    chat: { from: boss, text: "半个小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我现在就把阿强叫起来。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "我已经把华东大区总经理拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+
+  - id: freed-cs
+    when: healthy_minutes == 1 && full_minutes > 0
+    chat: { from: cs, text: "好了好了！巴枪能传了 🎉 线上开始消化了" }
+  - id: relapse
+    when: did('space_freed') && disk_full
+    once: false
+    cooldown: 20
+    alert: { level: p0, text: "[prod-waybill-07] /data 磁盘使用率 100%（又满了）" }
+  - id: relapse-cs
+    when: did('space_freed') && disk_full
+    chat: { from: cs, text: "？？？又 500 了！刚才不是好了吗！！" }
+    do: [{ add: { boss_patience: -8, cs_anger: 10 } }]
+  - id: sre-hint
+    when: did('space_freed') && since('space_freed') >= 7 && !disk_full && log_mb_s > 4 && writing_deleted
+    chat:
+      from: sre
+      text: "被吵醒了，在床上看了眼监控：/data 每分钟涨 {{fixed(log_mb_s * 60 / 1024, 2)}}G，照这个速度 {{hhmm(252 + minute + fill_min)}} 左右又要满。du 看不出是谁在写——是不是又是删了还开着的文件？"
+  - id: sre-hint-visible
+    when: did('space_freed') && since('space_freed') >= 7 && !disk_full && log_mb_s > 4 && !writing_deleted
+    chat:
+      from: sre
+      text: "被吵醒了，在床上看了眼监控：/data 每分钟涨 {{fixed(log_mb_s * 60 / 1024, 2)}}G，照这个速度 {{hhmm(252 + minute + fill_min)}} 左右又要满。waybill.log 这么能写的吗？"
+
+  - id: dba-binlog
+    when: did('saw_binlog') && !canal_broken
+    chat: { from: dba, text: "看到你在看 binlog。要清的话千万别直接 rm，先去 canal-01 看一眼位点——canal 从前天晚上 ES 扩容以后一直追不上。" }
+  - id: canal-down
+    when: canal_broken && since('break_canal') >= 2
+    chat: { from: pm, text: "轨迹查询那边炸了：canal 报 Could not find first log file name in binary log index file，客户查到的物流轨迹全停在昨天……" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: canal-boss
+    when: canal_broken && since('break_canal') >= 4
+    chat: { from: boss, text: "谁删的 binlog？？老张说 canal 得从全量重新同步，要大半天！" }
+  - id: mysql-fail
+    when: did('restart_mysql_full')
+    chat: { from: boss, text: "数据库也起不来了？？你到底在干什么？" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: app-stopped
+    when: app_stopped && since('stop_app') >= 1
+    chat: { from: cs, text: "现在不是 500 了，是 502！！全部！！刚才好歹还能偶尔传上一个！" }
+    do: [{ add: { boss_patience: -6 } }]
+  - id: app-stopped-alert
+    when: app_stopped
+    once: false
+    cooldown: 10
+    alert: { level: p0, text: "[waybill-svc] 实例 prod-waybill-07:8080 健康检查失败（connection refused）" }
+  - id: kill9-lost
+    when: did('kill9') && since('kill9') >= 3
+    chat: { from: cs, text: "奇怪，有一批件巴枪上显示上传成功了，系统里却查不到到件记录？" }
+  - id: spool-lost
+    when: did('rm_spool') && since('rm_spool') >= 2
+    chat: { from: pm, text: "调度系统里有 3 万多件包裹凭空少了到件扫描，路由全乱了……这些件早上要错分到别的城市去了" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: varlog-audit
+    when: did('wipe_varlog') && since('wipe_varlog') >= 3
+    chat: { from: boss, text: "安全组刚给我打电话：prod-waybill-07 的 /var/log/secure 和审计日志怎么全没了？？" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: restart-peak
+    when: did('restart_peak') && since('restart_peak') == 1
+    chat: { from: cs, text: "刚才那一分钟是全挂了吗？3 号线 5 号线都停了" }
+  - id: recovered-alert
+    when: healthy_minutes == 2
+    once: false
+    cooldown: 20
+    alert: { level: resolved, text: "[waybill-svc] 扫描上传失败率 {{fixed(error_rate * 100, 2)}}%，告警已恢复" }
+  - id: disk-ok-alert
+    when: disk_pct < 85 && did('space_freed')
+    alert: { level: resolved, text: "[prod-waybill-07] /data 磁盘使用率 {{disk_pct_i}}%，告警已恢复" }
+  - id: recovered-hint
+    when: healthy_minutes >= 3 && !did('declare')
+    chat: { from: boss, text: "监控看着好了？好了就在群里发个通报（incident resolve），然后写复盘。" }
+  - id: morning
+    when: hour >= 7 && error_rate > 0.1
+    alert: { level: p1, text: "[waybill-svc] 早班揽收开始：{{fixed(qps, 0)}} 扫描/秒" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: disk, label: /data 使用率, value: disk_pct, unit: "%", max: 100, warn: 85, crit: 95, decimals: 1 }
+  - { id: errors, label: 扫描上传失败率, value: error_rate * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: logw, label: /data 写入（日志）, value: log_mb_s, unit: MB/s, warn: 3, crit: 8, decimals: 1 }
+  - { id: qps, label: 扫描 QPS, value: qps }
+  - { id: backlog, label: 线上滞留包裹, value: backlog, warn: 10000, crit: 30000 }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 转运中心怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  app:
+    prompt: "[oncall@prod-waybill-07 ~]$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-waybill-07 closed."
+  canal:
+    prompt: "[oncall@canal-01 ~]$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to canal-01 closed."
+  mysql:
+    prompt: "mysql> "
+    sql: true
+    exit_to: app
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: |
+      你在群里发了一条消息：【已恢复】华东运单扫描已恢复正常，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和转运中心
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 8
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧修。" }
+            add: { boss_patience: -3 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 8, cs_anger: -6 }
+      - when: disk_full && found('deleted_fd')
+        chat: { from: boss, text: "好，知道原因就行。抓紧。" }
+
+  - name: incident
+    context: "*"
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: "你打开了飞行模式，把手机扣在床头，翻身睡了过去。分拣线上的包裹还在一件一件地堆。"
+    do:
+      - skip: 150
+      - after: 150
+        do: [{ finish: airplane }]
+
+  - name: date
+    context: "*"
+    output: "Thu Nov 26 {{clock}}:{{zpad(minute * 7 % 60, 2)}} CST 2026"
+
+  # ======================================================== 跳板机
+  - name: ls
+    aliases: [ls -l, ls -la, ls -al, ls ~]
+    output: "runbook.md  scripts/"
+
+  - name: cat runbook.md
+    aliases: ["cat ~/runbook.md", "less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*"]
+    help: 值班手册
+    output: |
+      # 运单服务（华东区）值班手册          最后更新：2025-06（阿强）
+
+      ## 机器
+      - prod-waybill-07   华东区运单服务 waybill-svc（单机，迁 K8s 排期中）
+                          同机部署：nginx（80 → 8080）、MySQL 8.0（本地运单库）、filebeat
+      - canal-01          订阅 prod-waybill-07 的 binlog，同步到轨迹查询（ES）
+
+      ## 目录（prod-waybill-07）
+      - /opt/waybill               程序和配置（config/application.yml）
+      - /data/logs/waybill         应用日志，logrotate 每天轮转（/etc/logrotate.d/waybill）
+      - /data/spool/waybill        扫描事件本地落盘，发到 Kafka 之前先写这里（删了就丢件！！）
+      - /data/mysql                MySQL 数据（data/）和 binlog（binlog/）
+      - /data/backup               每日 mysqldump，已同步到对象存储
+
+      ## 常用操作
+      - 登机器：ssh prod-waybill-07
+      - 服务：systemctl status|restart waybill    ← 夜班分拣高峰（22:00–06:00）重启要先报备
+      - 管理端口 8081：curl localhost:8081/actuator/health
+        日志级别可以动态调：/actuator/loggers/<logger 名>（Spring Boot Actuator）
+      - MySQL：本机直接 mysql（~/.my.cnf 已配）
+      - binlog 不要直接 rm！要清用 PURGE BINARY LOGS，并且先确认 canal 的消费位点：
+        ssh canal-01，看 /home/admin/canal/conf/waybill/meta.dat
+
+      ## 事故沟通
+      - 每 10~15 分钟在群里同步一次进展：incident update <消息>
+      - 恢复后宣布：incident resolve
+
+  - name: ls scripts
+    aliases: [ls scripts/, ls ~/scripts]
+    output: "clean_logs.sh.bak"
+
+  - name: cat scripts/clean_logs.sh.bak
+    aliases: ["cat ** clean_logs.sh.bak"]
+    output: |
+      #!/bin/bash
+      # 磁盘满了就跑一下（2022 年的老脚本，谁写的不知道）
+      find /data/logs -name "*.log*" -mtime +3 -delete
+      find /var/log -name "*.gz" -delete
+      # rm -rf /data/mysql/binlog/*    <- 千万别打开！！！ 2023-04 老张
+      （一个不知道谁写的清理脚本。最后一行的注释有血泪的味道。）
+
+  - name: cat /etc/hosts
+    output: |
+      127.0.0.1   localhost
+      10.0.12.37  prod-waybill-07
+      10.0.12.38  prod-waybill-08   # 已下线（迁 K8s，2025-10）
+      10.0.6.31   canal-01
+
+  - name: ssh prod-waybill-07
+    aliases: ["ssh * prod-waybill-07", "ssh *@prod-waybill-07", "ssh 10.0.12.37", "ssh *@10.0.12.37"]
+    enter: app
+    help: 登录运单服务机器
+    output: |
+      Last login: Wed Nov 25 14:17:52 2026 from 10.0.1.15
+
+  - name: ssh canal-01
+    aliases: ["ssh * canal-01", "ssh *@canal-01", "ssh 10.0.6.31", "ssh *@10.0.6.31"]
+    enter: canal
+    output: "Last login: Mon Nov 23 10:02:41 2026 from 10.0.1.15"
+
+  - name: ssh prod-waybill-08
+    aliases: ["ssh 10.0.12.38", "ssh *@prod-waybill-08"]
+    output: "ssh: connect to host prod-waybill-08 port 22: No route to host\n（这台去年就下线了。）"
+
+  - name: ssh {host}
+    args: { host: {} }
+    output: "ssh: Could not resolve hostname {{host}}: Name or service not known"
+
+  - name: ping prod-waybill-07
+    aliases: ["ping ** prod-waybill-07", "ping 10.0.12.37", "ping ** 10.0.12.37"]
+    output: |
+      PING prod-waybill-07 (10.0.12.37) 56(84) bytes of data.
+      64 bytes from prod-waybill-07 (10.0.12.37): icmp_seq=1 ttl=64 time=0.287 ms
+      64 bytes from prod-waybill-07 (10.0.12.37): icmp_seq=2 ttl=64 time=0.301 ms
+      ^C
+      （网络是通的。）
+
+  - name: top
+    aliases: ["htop", "top **"]
+    output: |
+      top - {{clock}}:41 up 211 days,  1 user,  load average: 0.03, 0.05, 0.01
+      Tasks: 118 total,   1 running, 117 sleeping
+      %Cpu(s):  0.3 us,  0.2 sy,  0.0 ni, 99.5 id
+      （这是跳板机。出事的是 prod-waybill-07。）
+
+  - name: df -h
+    aliases: ["df", "df **"]
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/vda1        40G  9.8G   31G  25% /
+      （跳板机的磁盘好好的。满的是 prod-waybill-07 的 /data。）
+
+  - name: curl ** *actuator* **
+    aliases: ["curl ** *:8081* **", "curl ** *:8080* **"]
+    output: "curl: (7) Failed to connect to localhost port 8081: Connection refused\n（你在跳板机上。管理端口只监听本机，先 ssh 过去。）"
+
+  # ======================================================== prod-waybill-07：看磁盘
+  - name: df -h
+    aliases: ["df -h /data", "df -h /data/", "df -hT", "df -Th", "df -h -T", "df -hT /data", "df -lh", "df -hl", "df -h **"]
+    context: app
+    help: 看磁盘空间
+    clue: full
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      devtmpfs         16G     0   16G   0% /dev
+      tmpfs            16G     0   16G   0% /dev/shm
+      tmpfs            16G  8.9M   16G   1% /run
+      tmpfs            16G     0   16G   0% /sys/fs/cgroup
+      /dev/vda1        50G   14G   37G  28% /
+      /dev/vdb        200G {{pad(h_used, 5)}} {{pad(h_free, 5)}} {{pad(str(disk_pct_i) + '%', 4)}} /data
+      tmpfs           3.2G     0  3.2G   0% /run/user/1001
+
+  - name: df -i
+    aliases: ["df -ih", "df -hi", "df -i **"]
+    context: app
+    output: |
+      Filesystem       Inodes  IUsed    IFree IUse% Mounted on
+      devtmpfs        4084523    412  4084111    1% /dev
+      tmpfs           4087271      1  4087270    1% /dev/shm
+      /dev/vda1      26213888 118734 26095154    1% /
+      /dev/vdb        {{disk_full ? '    5168' : '104857600'}}   4291 {{disk_full ? '     877' : '104853309'}}   {{disk_full ? '83' : ' 1'}}% /data
+      （inode 不缺。缺的是块。）
+
+  - name: df
+    aliases: ["df -k", "df /data"]
+    context: app
+    clue: full
+    output: |
+      Filesystem     1K-blocks      Used Available Use% Mounted on
+      devtmpfs        16338092         0  16338092   0% /dev
+      tmpfs           16349084         0  16349084   0% /dev/shm
+      /dev/vda1       52403200  14218260  38184940  28% /
+      /dev/vdb       209612800 {{pad(str(round(used_gb / 200 * 209612800)), 9)}} {{pad(str(round(free_gb / 200 * 209612800)), 9)}} {{pad(str(disk_pct_i) + '%', 4)}} /data
+
+  - name: du -sh /data
+    aliases: ["du -sh /data/", "du -hs /data", "du -sh /data/.", "du -s /data", "du -shx /data", "du -sxh /data"]
+    context: app
+    clue: du_mismatch
+    duration: 1
+    output: |
+      {{h_visible}}	/data
+      {{#if deleted_gb > 5}}
+      （du 说 /data 下面的文件加起来只有 {{h_visible}}，df 却说用了 {{h_used}}。有 {{h_deleted}} 不知道去哪了。）
+      {{/if}}
+
+  - name: du -sh /data/*
+    aliases:
+      - du -sh /data/* **
+      - du -hs /data/*
+      - du -sch /data/*
+      - du -csh /data/*
+      - du -h --max-depth=1 /data
+      - du -h --max-depth=1 /data/
+      - du -h -d 1 /data
+      - du -h -d1 /data
+      - du -hd1 /data
+      - du -hd 1 /data
+      - du -h --max-depth 1 /data
+      - du -sh /data/*/
+      - du -s /data/*
+      - du -h /data
+      - du -h /data/
+      - du -ah /data
+      - du ** /data/* **
+    context: app
+    help: 看 /data 下各目录大小
+    clue: du_mismatch
+    duration: 1
+    output: |
+      {{h_backup}}	/data/backup
+      {{h_logs}}	/data/logs
+      {{h_mysql}}	/data/mysql
+      {{h_spool}}	/data/spool
+      {{h_tmp}}	/data/tmp
+      {{h_run}}	/data/waybill
+      {{#if contains(input, 'depth') || contains(input, 'd1') || contains(input, 'd 1') || contains(input, '-c')}}
+      {{h_visible}}	{{contains(input, '-c') ? 'total' : '/data'}}
+      {{/if}}
+      {{#if deleted_gb > 5}}
+      （全加起来才 {{h_visible}}。可 df 说 /data 用了 {{h_used}}。）
+      {{/if}}
+
+  - name: du -sh /*
+    aliases: ["du -sh /* **", "du -hs /*", "du -h --max-depth=1 /", "du -h -d 1 /", "du -hd1 /", "du -sch /*", "du -sh / **", "du -sh /"]
+    context: app
+    duration: 1
+    output: |
+      0	/bin
+      212M	/boot
+      {{h_visible}}	/data
+      0	/dev
+      31M	/etc
+      1.3G	/home
+      0	/lib
+      0	/lib64
+      0	/media
+      0	/mnt
+      412M	/opt
+      du: cannot access '/proc/31233/task/31233/fd/4': No such file or directory
+      du: cannot access '/proc/31233/task/31233/fdinfo/4': No such file or directory
+      0	/proc
+      88K	/root
+      8.9M	/run
+      0	/sbin
+      0	/srv
+      0	/sys
+      36K	/tmp
+      4.1G	/usr
+      {{varlog_wiped ? '1.1G' : '6.3G'}}	/var
+      {{#if deleted_gb > 5}}
+      （/data 只有 {{h_visible}}。df 说 /data 用了 {{h_used}}。）
+      {{/if}}
+
+  - name: du -sh /data/logs/*
+    aliases:
+      - du -sh /data/logs/waybill
+      - du -sh /data/logs/waybill/
+      - du -sh /data/logs
+      - du -sh /data/logs/
+      - du -sh /data/logs/waybill/*
+      - du -sh /data/logs/waybill/* **
+      - du -h /data/logs/waybill
+      - du -ah /data/logs/waybill
+      - du -sh /data/logs/* **
+    context: app
+    clue: du_mismatch
+    output: |
+      {{#if contains(input, 'waybill/*') || contains(input, '-ah')}}
+      {{h_newlog}}	/data/logs/waybill/waybill.log
+      {{#if !gz_gone}}
+      1.1G	/data/logs/waybill/waybill.log.2.gz
+      802M	/data/logs/waybill/waybill.log.3.gz
+      776M	/data/logs/waybill/waybill.log.4.gz
+      391M	/data/logs/waybill/waybill.log.5.gz
+      236M	/data/logs/waybill/waybill.log.6.gz
+      {{/if}}
+      {{else}}
+      {{h_logs}}	/data/logs/waybill
+      {{/if}}
+
+  - name: du -sh /data/mysql/*
+    aliases: ["du -sh /data/mysql/* **", "du -sh /data/mysql", "du -sh /data/mysql/", "du -h --max-depth=1 /data/mysql", "du -sh /data/mysql/binlog", "du -sh /data/mysql/data"]
+    context: app
+    output: |
+      {{h_binlog}}	/data/mysql/binlog
+      31G	/data/mysql/data
+
+  - name: du -sh /var/log/*
+    aliases: ["du -sh /var/log/* **", "du -sh /var/log", "du -sh /var/log/", "du -h --max-depth=1 /var/log", "du -sch /var/log/*", "du -sh /var/*", "du -sh /var"]
+    context: app
+    variants:
+      - when: varlog_wiped
+        output: "du: cannot access '/var/log/*': No such file or directory\n（/var/log 已经被你清空了。而且它本来就在根分区上，不在 /data。）"
+    output: |
+      4.0M	/var/log/anaconda
+      25M	/var/log/audit
+      0	/var/log/btmp
+      2.1M	/var/log/cron
+      60K	/var/log/dnf.log
+      3.9G	/var/log/journal
+      61M	/var/log/messages
+      18M	/var/log/mysql
+      1.1G	/var/log/nginx
+      3.2M	/var/log/secure
+      （/var/log 在根分区（/dev/vda1）上，不在 /data。）
+
+  - name: find /data -type f -size +1G
+    aliases:
+      - find /data ** -size **
+      - find / ** -size **
+      - find /data -size **
+      - find /data/ ** -size **
+    context: app
+    help: 找大文件
+    duration: 1
+    output: |
+      {{#if !backup_gone}}
+      /data/backup/waybill-20261120.sql.gz
+      /data/backup/waybill-20261121.sql.gz
+      /data/backup/waybill-20261122.sql.gz
+      /data/backup/waybill-20261123.sql.gz
+      /data/backup/waybill-20261124.sql.gz
+      /data/backup/waybill-20261125.sql.gz
+      /data/backup/waybill-20261126.sql.gz
+      {{/if}}
+      /data/mysql/data/waybill/scan_event.ibd
+      /data/mysql/data/waybill/waybill_route.ibd
+      {{#each i in range(binlog_first, 421)}}
+      /data/mysql/binlog/mysql-bin.000{{i}}
+      {{/each}}
+      {{#if !gz_gone}}
+      /data/logs/waybill/waybill.log.2.gz
+      {{/if}}
+      {{#if !hprof_gone}}
+      /data/waybill/java_pid9122.hprof
+      {{/if}}
+      {{#if newlog_gb >= 1}}
+      /data/logs/waybill/waybill.log
+      {{/if}}
+      {{#if deleted_gb > 5}}
+      （没有一个文件超过 25G。可是 df 说少了 {{h_deleted}}……find 只能找到还有名字的文件。）
+      {{/if}}
+
+  - name: ssh {host}
+    aliases: ["ssh * {host}"]
+    context: app
+    args: { host: {} }
+    output: "ssh: connect to host {{host}} port 22: Connection timed out\n（生产机之间不通 ssh。先 exit 回跳板机。）"
+
+  - name: ls /data
+    aliases: ["ls ** /data", "ls ** /data/", "ls /data/"]
+    context: app
+    output: |
+      {{#if contains(input, '-l') || !contains(input, ' -')}}
+      total 0
+      drwxr-xr-x  2 mysql   mysql    {{backup_gone ? '  6' : '252'}} Nov 26 02:10 backup
+      drwxr-xr-x  3 root    root      21 Mar  3  2024 logs
+      drwxr-xr-x  4 mysql   mysql     33 Mar  3  2024 mysql
+      drwxr-xr-x  3 waybill waybill   21 Mar  3  2024 spool
+      drwxrwxrwt  3 root    root      19 Jun 11 16:22 tmp
+      drwxr-xr-x  3 waybill waybill   67 Nov 25 14:23 waybill
+      {{else}}
+      backup  logs  mysql  spool  tmp  waybill
+      {{/if}}
+
+  - name: ls -lh /data/logs/waybill
+    aliases:
+      - ls ** /data/logs/waybill
+      - ls ** /data/logs/waybill/
+      - ls /data/logs/waybill
+      - ls /data/logs/waybill/
+      - ls ** /data/logs/waybill/*
+      - ls ** /data/logs/waybill/waybill.log*
+    context: app
+    help: 看应用日志目录
+    clue: rotate_mystery
+    output: |
+      {{#if contains(input, '-l') || !contains(input, ' -')}}
+      total {{h_logs}}
+      -rw-r--r-- 1 waybill waybill {{pad((!contains(input, ' -') || contains(input, 'h')) ? h_newlog : str(bytes_newlog), (!contains(input, ' -') || contains(input, 'h')) ? 4 : 11)}} Nov 26 {{writing_deleted ? '03:31' : clock}} waybill.log
+      {{#if !gz_gone}}
+      -rw-r--r-- 1 waybill waybill {{(!contains(input, ' -') || contains(input, 'h')) ? '1.1G' : ' 1181227214'}} Nov 26 03:33 waybill.log.2.gz
+      -rw-r--r-- 1 waybill waybill {{(!contains(input, ' -') || contains(input, 'h')) ? '802M' : '  840957182'}} Nov 25 03:32 waybill.log.3.gz
+      -rw-r--r-- 1 waybill waybill {{(!contains(input, ' -') || contains(input, 'h')) ? '776M' : '  813690419'}} Nov 24 03:32 waybill.log.4.gz
+      -rw-r--r-- 1 waybill waybill {{(!contains(input, ' -') || contains(input, 'h')) ? '391M' : '  409993011'}} Nov 23 03:31 waybill.log.5.gz
+      -rw-r--r-- 1 waybill waybill {{(!contains(input, ' -') || contains(input, 'h')) ? '236M' : '  247463936'}} Nov 22 03:32 waybill.log.6.gz
+      {{/if}}
+      {{else}}
+      waybill.log{{gz_gone ? '' : '  waybill.log.2.gz  waybill.log.3.gz  waybill.log.4.gz  waybill.log.5.gz  waybill.log.6.gz'}}
+      {{/if}}
+      {{#if writing_deleted && newlog_gb < 0.001}}
+      （waybill.log 是 0 字节，最后修改时间 03:31——可 java 进程明明活着，一直在处理请求。还有，waybill.log.1 去哪了？）
+      {{/if}}
+
+  - name: stat /data/logs/waybill/waybill.log
+    context: app
+    output: |2
+        File: /data/logs/waybill/waybill.log
+        Size: {{bytes_newlog}}{{bytes_newlog == 0 ? '         ' : '  '}}Blocks: {{round(bytes_newlog / 512)}}          IO Block: 4096   regular {{bytes_newlog == 0 ? 'empty ' : ''}}file
+      Device: fd10h/64784d    Inode: {{writing_deleted ? 201326734 : 201326745}}   Links: 1
+      Access: (0644/-rw-r--r--)  Uid: (  987/ waybill)   Gid: (  987/ waybill)
+      Modify: 2026-11-26 {{writing_deleted ? '03:31:02.118229841' : clock + ':12.551902334'}} +0800
+       Birth: 2026-11-26 {{writing_deleted ? '03:31:02.118229841' : hhmm(252 + restart_at) + ':02.009121773'}} +0800
+
+  - name: tail -f /data/logs/waybill/waybill.log
+    aliases:
+      - tail ** /data/logs/waybill/waybill.log
+      - tail /data/logs/waybill/waybill.log
+      - less /data/logs/waybill/waybill.log
+      - cat /data/logs/waybill/waybill.log
+      - head ** /data/logs/waybill/waybill.log
+      - tail ** waybill.log
+    context: app
+    help: 看应用日志
+    variants:
+      - when: writing_deleted
+        clue: rotate_mystery
+        output: |
+          {{#if contains(input, '-f') || contains(input, '-F')}}
+          （光标停在那里，一行都没有出来。等了半分钟，还是什么都没有。你按下 Ctrl+C。）
+          {{/if}}
+          （waybill.log 是空的。可现在是分拣高峰，java 一秒钟要处理两千多个请求，它的日志写到哪去了？）
+    output: |
+      {{log_ts}}.104 {{runtime_debug ? 'DEBUG' : ' INFO'}} {{java_pid}} --- [io-8080-exec-118] c.l.waybill.scan.ScanUploadController    : {{runtime_debug ? '>>> POST /api/scan/batch deviceId=PDA-HZ03-0517 size=24 body=[{"waybillNo":"LX7720419938152","scanType":"ARRIVAL","siteCode":"HZ03","lineNo":"L5","weight":1.27,"vol":"32x21x12","operator":"HZ03-1188"},{"waybillNo":"LX7720419938177",…' : 'batch ok deviceId=PDA-HZ03-0517 size=24 cost=7ms'}}
+      {{#if runtime_debug}}
+      {{log_ts}}.105 DEBUG {{java_pid}} --- [io-8080-exec-118] c.l.waybill.route.ChuteRouter            : resolve chute waybillNo=LX7720419938152 dest=330106 candidates=[L5-C017(R-HZ-0091,0.82), L5-C022(R-HZ-0107,0.64), L5-C031(R-HZ-0003,0.11)]
+      {{/if}}
+      {{#if runtime_jdbc_debug}}
+      {{log_ts}}.106 DEBUG {{java_pid}} --- [io-8080-exec-118] o.s.jdbc.core.JdbcTemplate               : Executing prepared SQL statement [insert into scan_event (waybill_no, scan_type, site_code, line_no, chute, weight, operator, scan_time) values (?, ?, ?, ?, ?, ?, ?, ?)]
+      {{/if}}
+      {{log_ts}}.211 {{runtime_debug ? 'DEBUG' : ' INFO'}} {{java_pid}} --- [io-8080-exec-121] c.l.waybill.scan.ScanUploadController    : {{runtime_debug ? '>>> POST /api/scan/batch deviceId=PDA-HZ03-0233 size=31 body=[{"waybillNo":"LX7720419940026","scanType":"ARRIVAL","siteCode":"HZ03","lineNo":"L3",…' : 'batch ok deviceId=PDA-HZ03-0233 size=31 cost=6ms'}}
+      {{#if runtime_debug}}
+      （刷屏速度快到看不清，每秒 {{fixed(log_mb_s, 1)}}MB。）
+      {{/if}}
+
+  - name: tail -f /proc/{p}
+    aliases:
+      - tail ** /proc/{p}
+      - tail /proc/{p}
+      - less /proc/{p}
+      - cat /proc/{p}
+      - head ** /proc/{p}
+      - head /proc/{p}
+    context: app
+    args: { p: {} }
+    variants:
+      - when: p == str(java_pid) + '/cmdline'
+        output: "/usr/bin/java-Xms8g-Xmx8g-XX:+HeapDumpOnOutOfMemoryError-XX:HeapDumpPath=/data/waybill-jar/opt/waybill/waybill-svc.jar--spring.config.additional-location=/opt/waybill/config/"
+      - when: p == str(java_pid) + '/fdinfo/117'
+        output: |
+          pos:{{writing_deleted ? bytes_deleted : bytes_newlog}}
+          flags:	0102001
+          mnt_id:	97
+          （flags 里有 O_APPEND（02000）：截断以后，下一次写会从新的文件末尾开始，不会留下一个稀疏的大洞。）
+      - when: p == 'mounts'
+        output: |
+          /dev/vda1 / xfs rw,seclabel,relatime,attr2,inode64,logbufs=8,logbsize=32k,noquota 0 0
+          /dev/vdb /data xfs rw,seclabel,noatime,attr2,inode64,logbufs=8,logbsize=32k,noquota 0 0
+      - when: p == str(java_pid) + '/fd/117' && contains(input, 'cat ')
+        clue: debug
+        output: "（屏幕被 DEBUG 日志淹没了，几秒钟滚过去几十万行。你按了 Ctrl+C。用 tail 看会好一点。）"
+      - when: p == str(java_pid) + '/fd/117'
+        clue: debug
+        output: |
+          {{log_ts}}.104 {{runtime_debug ? 'DEBUG' : ' INFO'}} {{java_pid}} --- [io-8080-exec-118] c.l.waybill.scan.ScanUploadController    : {{runtime_debug ? '>>> POST /api/scan/batch deviceId=PDA-HZ03-0517 size=24 body=[{"waybillNo":"LX7720419938152","scanType":"ARRIVAL","siteCode":"HZ03","lineNo":"L5","weight":1.27,"vol":"32x21x12","operator":"HZ03-1188"},{"waybillNo":"LX7720419938177",…' : 'batch ok deviceId=PDA-HZ03-0517 size=24 cost=7ms'}}
+          {{#if runtime_debug}}
+          {{log_ts}}.105 DEBUG {{java_pid}} --- [io-8080-exec-118] c.l.waybill.route.ChuteRouter            : resolve chute waybillNo=LX7720419938152 dest=330106 candidates=[L5-C017(R-HZ-0091,0.82), L5-C022(R-HZ-0107,0.64), L5-C031(R-HZ-0003,0.11)]
+          {{log_ts}}.105 DEBUG {{java_pid}} --- [io-8080-exec-118] c.l.waybill.route.ChuteRouter            : rule R-HZ-0091 matched {"destPrefix":"3301","weightMax":30.0,"lineNo":"L5","chutes":["L5-C017","L5-C018"],"priority":40,"updatedBy":"ops_hz03"}
+          {{/if}}
+          {{#if runtime_jdbc_debug}}
+          {{log_ts}}.106 DEBUG {{java_pid}} --- [io-8080-exec-118] o.s.jdbc.core.JdbcTemplate               : Executing prepared SQL statement [insert into scan_event (waybill_no, scan_type, site_code, line_no, chute, weight, operator, scan_time) values (?, ?, ?, ?, ?, ?, ?, ?)]
+          {{/if}}
+          {{#if runtime_debug}}
+          {{log_ts}}.107 DEBUG {{java_pid}} --- [io-8080-exec-118] c.l.waybill.spool.SpoolWriter            : append seg-00008817.dat offset=91827712 len=1873
+          {{log_ts}}.211 DEBUG {{java_pid}} --- [io-8080-exec-121] c.l.waybill.scan.ScanUploadController    : >>> POST /api/scan/batch deviceId=PDA-HZ03-0233 size=31 body=[{"waybillNo":"LX7720419940026","scanType":"ARRIVAL","siteCode":"HZ03","lineNo":"L3",…
+          {{else}}
+          {{log_ts}}.211  INFO {{java_pid}} --- [io-8080-exec-121] c.l.waybill.scan.ScanUploadController    : batch ok deviceId=PDA-HZ03-0233 size=31 cost=6ms
+          {{/if}}
+          {{#if disk_full && writing_deleted}}
+          （最后一行停在 04:03:41——那一刻磁盘满了，日志也写不进去了。日志级别是 DEBUG，每个请求连请求体都打出来了。）
+          {{else}}
+          {{#if runtime_debug}}
+          （这就是「消失」的日志：DEBUG 级别，每次扫描连整个请求体都打出来，每秒 {{fixed(log_mb_s, 1)}}MB。）
+          {{/if}}
+          {{/if}}
+      - when: contains(p, '/fd/')
+        output: "（{{p}} 不是日志文件。终端里吐出一堆乱码，你赶紧按了 Ctrl+C。）"
+    output: "{{contains(input, 'tail') ? 'tail: cannot open' : 'cat:'}} '/proc/{{p}}'{{contains(input, 'tail') ? ' for reading' : ''}}: No such file or directory"
+
+  - name: ls -lh /data/backup
+    aliases: ["ls ** /data/backup", "ls ** /data/backup/", "ls /data/backup", "ls /data/backup/"]
+    context: app
+    output: |
+      {{#if backup_gone}}
+      total 0
+      {{else}}
+      total 22G
+      -rw-r--r-- 1 mysql mysql 3.0G Nov 20 02:14 waybill-20261120.sql.gz
+      -rw-r--r-- 1 mysql mysql 3.0G Nov 21 02:13 waybill-20261121.sql.gz
+      -rw-r--r-- 1 mysql mysql 3.0G Nov 22 02:15 waybill-20261122.sql.gz
+      -rw-r--r-- 1 mysql mysql 3.0G Nov 23 02:14 waybill-20261123.sql.gz
+      -rw-r--r-- 1 mysql mysql 3.0G Nov 24 02:16 waybill-20261124.sql.gz
+      -rw-r--r-- 1 mysql mysql 3.1G Nov 25 02:14 waybill-20261125.sql.gz
+      -rw-r--r-- 1 mysql mysql 3.1G Nov 26 02:15 waybill-20261126.sql.gz
+      -rw-r--r-- 1 mysql mysql    0 Nov 26 02:31 .uploaded-20261126
+      {{/if}}
+
+  - name: ls -lh /data/waybill
+    aliases: ["ls ** /data/waybill", "ls ** /data/waybill/", "ls /data/waybill", "ls /data/waybill/"]
+    context: app
+    output: |
+      total {{h_run}}
+      {{#if !hprof_gone}}
+      -rw------- 1 waybill waybill 8.4G Sep 14 11:02 java_pid9122.hprof
+      {{/if}}
+      drwxr-xr-x 3 waybill waybill   18 Nov 25 14:23 tomcat.8080.{{restarted ? '3319260447217826105' : '8711240531184466530'}}
+      （java_pid9122.hprof：9 月份一次 OOM 留下的 heap dump。）
+
+  - name: ls -lh /data/spool/waybill
+    aliases: ["ls ** /data/spool/waybill", "ls ** /data/spool", "ls ** /data/spool/", "ls /data/spool", "ls /data/spool/waybill", "ls ** /data/spool/waybill/"]
+    context: app
+    output: |
+      {{#if spool_gone}}
+      total 0
+      {{else}}
+      total 1.1G
+      {{#each i in range(8809, 8818)}}
+      -rw-r--r-- 1 waybill waybill 128M Nov 26 {{hhmm(i * 3 - 26187 + 240)}} seg-0000{{i}}.dat
+      {{/each}}
+      -rw-r--r-- 1 waybill waybill   64 Nov 26 04:03 ack.offset
+      （发往 Kafka 之前的扫描事件。ack.offset 停在 04:03——磁盘满了之后，新的扫描一条也没落下来。）
+      {{/if}}
+
+  - name: ls -lh /data/mysql/binlog
+    aliases: ["ls ** /data/mysql/binlog", "ls ** /data/mysql/binlog/", "ls /data/mysql/binlog", "ls /data/mysql/binlog/", "ls ** /data/mysql/binlog/mysql-bin*"]
+    context: app
+    output: |
+      total {{h_binlog}}
+      {{#each i in range(binlog_first, 421)}}
+      -rw-r----- 1 mysql mysql 1.0G Nov {{19 + floor(((i - 398) * 440 + 360) / 1440)}} {{hhmm((i - 398) * 440 + 360)}} mysql-bin.000{{i}}
+      {{/each}}
+      -rw-r----- 1 mysql mysql 412M Nov 26 04:03 mysql-bin.000421
+      -rw-r----- 1 mysql mysql  {{binlog_first == 399 ? '874' : (canal_broken && did('rm_binlog') ? '874' : str(23 + (421 - binlog_first) * 38))}} Nov {{did('purge_safe') ? '26 ' + clock : '25 23:20'}} mysql-bin.index
+
+  - name: ls /data/mysql
+    aliases: ["ls ** /data/mysql", "ls ** /data/mysql/"]
+    context: app
+    output: "binlog  data"
+
+  # ======================================================== 被删除但仍被打开的文件
+  - name: lsof +L1
+    aliases:
+      - lsof -nP +L1
+      - lsof +L 1
+      - lsof -n +L1
+      - lsof +L1 **
+      - lsof ** +L1
+      - lsof ** +L1 **
+      - lsof -a +L1 /data
+      - lsof +aL1 /data
+    context: app
+    help: 列出被删除但还被进程打开的文件
+    clue: deleted_fd
+    output: |
+      COMMAND   PID    USER   FD   TYPE DEVICE     SIZE/OFF NLINK      NODE NAME
+      mysqld   1893   mysql    5u   REG  253,1            0     0  25165956 /tmp/ibk9Qf2a (deleted)
+      mysqld   1893   mysql    6u   REG  253,1            0     0  25165957 /tmp/ibYx1mPc (deleted)
+      mysqld   1893   mysql    7u   REG  253,1            0     0  25165958 /tmp/ib2RtWnd (deleted)
+      mysqld   1893   mysql   11u   REG  253,1            0     0  25165959 /tmp/ibr4sXQe (deleted)
+      {{#if writing_deleted}}
+      java    {{pad(str(java_pid), 5)}} waybill  117w   REG 253,16 {{pad(str(bytes_deleted), 12)}}     0 {{did('rm_live_log') ? '201326745' : '201326721'}} /data/logs/waybill/waybill.log{{did('rm_live_log') ? '' : '.1'}} (deleted)
+      {{/if}}
+      {{#if writing_deleted && deleted_gb > 1}}
+      （java 进程的 fd 117 还开着一个已经被删除的文件，大小 {{h_deleted}}。）
+      {{/if}}
+
+  - name: lsof
+    aliases: ["lsof -n", "lsof -nP", "lsof /data", "lsof /data/", "lsof -n /data", "lsof ** /data"]
+    context: app
+    help: 列出进程打开的文件
+    duration: 1
+    output: |
+      COMMAND     PID    USER   FD      TYPE             DEVICE     SIZE/OFF      NODE NAME
+      {{#if !contains(input, '/data')}}
+      systemd       1    root  cwd       DIR              253,1          224       128 /
+      sshd       1011    root    3u     IPv4              21177          0t0       TCP *:ssh (LISTEN)
+      nginx      1204    root    6u     IPv4              22471          0t0       TCP *:http (LISTEN)
+      {{/if}}
+      mysqld     1893   mysql  cwd       DIR             253,16           4096   67108992 /data/mysql/data
+      {{#if !contains(input, '/data')}}
+      mysqld     1893   mysql    5u      REG              253,1            0   25165956 /tmp/ibk9Qf2a (deleted)
+      mysqld     1893   mysql    6u      REG              253,1            0   25165957 /tmp/ibYx1mPc (deleted)
+      {{/if}}
+      mysqld     1893   mysql   12u      REG             253,16  26214400000   67109120 /data/mysql/data/waybill/scan_event.ibd
+      mysqld     1893   mysql   41w      REG             253,16    431122318  134218017 /data/mysql/binlog/mysql-bin.000421
+      java      {{pad(str(java_pid), 5)}} waybill  cwd       DIR             253,16           67  201326592 /data/waybill
+      {{#if !contains(input, '/data')}}
+      java      {{pad(str(java_pid), 5)}} waybill    4r      REG              253,1     98112403   1966093 /opt/waybill/waybill-svc.jar
+      {{/if}}
+      {{#if writing_deleted}}
+      java      {{pad(str(java_pid), 5)}} waybill  117w      REG             253,16 {{pad(str(bytes_deleted), 12)}}  {{did('rm_live_log') ? '201326745' : '201326721'}} /data/logs/waybill/waybill.log{{did('rm_live_log') ? '' : '.1'}} (deleted)
+      {{else}}
+      java      {{pad(str(java_pid), 5)}} waybill  117w      REG             253,16 {{pad(str(bytes_newlog), 12)}}  201326745 /data/logs/waybill/waybill.log
+      {{/if}}
+      java      {{pad(str(java_pid), 5)}} waybill  121u      REG             253,16    {{spool_gone ? '        0' : '91827712'}}  268435591 /data/spool/waybill/seg-00008817.dat
+      {{#if !contains(input, '/data')}}
+      java      {{pad(str(java_pid), 5)}} waybill  140u     IPv6           48119207          0t0       TCP localhost:41822->localhost:mysql (ESTABLISHED)
+      filebeat   1422    root    9r      REG              253,1     88123311    1572991 /var/log/nginx/access.log
+      {{/if}}
+      （输出太长，这里只截了一部分。可以 | grep 一下。）
+
+  - name: lsof -p {pid}
+    aliases: ["lsof -p {pid} **", "lsof -np {pid}", "lsof -nP -p {pid}"]
+    context: app
+    args: { pid: { type: int } }
+    variants:
+      - when: pid == java_pid
+        output: |
+          COMMAND   PID    USER   FD      TYPE   DEVICE     SIZE/OFF      NODE NAME
+          java    {{java_pid}} waybill  cwd       DIR   253,16           67 201326592 /data/waybill
+          java    {{java_pid}} waybill  txt       REG    253,1        12720   1704212 /usr/lib/jvm/java-11-openjdk-11.0.22.0.7-2.el8.x86_64/bin/java
+          java    {{java_pid}} waybill    0r      CHR      1,3          0t0      1028 /dev/null
+          java    {{java_pid}} waybill    1u     unix 0x000000002ac4a3f1      0t0  48113027 type=STREAM
+          java    {{java_pid}} waybill    2u     unix 0x000000002ac4a3f1      0t0  48113027 type=STREAM
+          java    {{java_pid}} waybill    4r      REG    253,1     98112403   1966093 /opt/waybill/waybill-svc.jar
+          {{#if writing_deleted}}
+          java    {{java_pid}} waybill  117w      REG   253,16 {{pad(str(bytes_deleted), 12)}} {{did('rm_live_log') ? '201326745' : '201326721'}} /data/logs/waybill/waybill.log{{did('rm_live_log') ? '' : '.1'}} (deleted)
+          {{else}}
+          java    {{java_pid}} waybill  117w      REG   253,16 {{pad(str(bytes_newlog), 12)}} 201326745 /data/logs/waybill/waybill.log
+          {{/if}}
+          java    {{java_pid}} waybill  121u      REG   253,16     91827712 268435591 /data/spool/waybill/seg-00008817.dat
+          java    {{java_pid}} waybill  138u     IPv6 48119201          0t0       TCP *:webcache (LISTEN)
+          java    {{java_pid}} waybill  139u     IPv6 48119204          0t0       TCP *:tproxy (LISTEN)
+          java    {{java_pid}} waybill  140u     IPv6 48119207          0t0       TCP localhost:41822->localhost:mysql (ESTABLISHED)
+          （省略了 300 多行 jar 和 socket。）
+        clue: deleted_fd
+      - when: pid == 1893
+        output: |
+          COMMAND  PID  USER   FD   TYPE DEVICE    SIZE/OFF      NODE NAME
+          mysqld  1893 mysql  cwd    DIR 253,16        4096  67108992 /data/mysql/data
+          mysqld  1893 mysql    5u   REG  253,1           0  25165956 /tmp/ibk9Qf2a (deleted)
+          mysqld  1893 mysql   12u   REG 253,16 26214400000  67109120 /data/mysql/data/waybill/scan_event.ibd
+          mysqld  1893 mysql   41w   REG 253,16   431122318 134218017 /data/mysql/binlog/mysql-bin.000421
+          （mysqld 那几个 /tmp/ib* (deleted) 是 InnoDB 的临时文件，0 字节，正常现象，而且在根分区。）
+    output: "（这个进程没开什么有意思的文件。）"
+
+  - name: ls -l /proc/{p}
+    aliases: ["ls ** /proc/{p}", "ll /proc/{p}", "find /proc/{p} **"]
+    context: app
+    args: { p: {} }
+    variants:
+      - when: p == str(java_pid) + '/fd' || p == str(java_pid) + '/fd/'
+        clue: deleted_fd
+        output: |
+          total 0
+          lr-x------ 1 waybill waybill 64 Nov 25 14:23 0 -> /dev/null
+          lrwx------ 1 waybill waybill 64 Nov 25 14:23 1 -> socket:[48113027]
+          lrwx------ 1 waybill waybill 64 Nov 25 14:23 2 -> socket:[48113027]
+          lr-x------ 1 waybill waybill 64 Nov 25 14:23 3 -> /usr/lib/jvm/java-11-openjdk-11.0.22.0.7-2.el8.x86_64/lib/modules
+          lr-x------ 1 waybill waybill 64 Nov 25 14:23 4 -> /opt/waybill/waybill-svc.jar
+          {{#each i in range(5, 12)}}
+          lr-x------ 1 waybill waybill 64 Nov 25 14:23 {{i}} -> /opt/waybill/lib/BOOT-INF-{{i}}.jar
+          {{/each}}
+          {{#if writing_deleted}}
+          l-wx------ 1 waybill waybill 64 Nov 25 14:23 117 -> /data/logs/waybill/waybill.log{{did('rm_live_log') ? '' : '.1'}} (deleted)
+          {{else}}
+          l-wx------ 1 waybill waybill 64 Nov 26 {{hhmm(252 + restart_at)}} 117 -> /data/logs/waybill/waybill.log
+          {{/if}}
+          lrwx------ 1 waybill waybill 64 Nov 25 14:23 121 -> /data/spool/waybill/seg-00008817.dat
+          lrwx------ 1 waybill waybill 64 Nov 25 14:23 138 -> socket:[48119201]
+          lrwx------ 1 waybill waybill 64 Nov 25 14:23 139 -> socket:[48119204]
+          lrwx------ 1 waybill waybill 64 Nov 25 14:23 140 -> socket:[48119207]
+          （省略了几百个 socket。）
+      - when: p == '*/fd' || p == '*/fd/*'
+        clue: deleted_fd
+        output: |
+          {{#if writing_deleted}}
+          l-wx------ 1 waybill waybill 64 Nov 25 14:23 /proc/{{java_pid}}/fd/117 -> /data/logs/waybill/waybill.log{{did('rm_live_log') ? '' : '.1'}} (deleted)
+          {{/if}}
+          lrwx------ 1 mysql   mysql   64 Oct  2 09:12 /proc/1893/fd/5 -> /tmp/ibk9Qf2a (deleted)
+          lrwx------ 1 mysql   mysql   64 Oct  2 09:12 /proc/1893/fd/6 -> /tmp/ibYx1mPc (deleted)
+          （省略了几千行。）
+      - when: p == str(java_pid) + '/fd/117'
+        output: |
+          l-wx------ 1 waybill waybill 64 Nov 25 14:23 /proc/{{java_pid}}/fd/117 -> /data/logs/waybill/waybill.log{{writing_deleted && !did('rm_live_log') ? '.1' : ''}}{{writing_deleted ? ' (deleted)' : ''}}
+      - when: p == str(java_pid) || p == str(java_pid) + '/'
+        output: |
+          attr        cmdline          environ  io         mem         ns             pagemap      schedstat  stat     timerslack_ns
+          autogroup   comm             exe      limits     mountinfo   numa_maps      patch_state  sessionid  statm    uid_map
+          auxv        coredump_filter  fd       loginuid   mounts      oom_adj        personality  setgroups  status   wchan
+          cgroup      cpuset           fdinfo   map_files  mountstats  oom_score      projid_map   smaps      syscall
+          clear_refs  cwd              gid_map  maps       net         oom_score_adj  root         stack      task
+    output: "ls: cannot access '/proc/{{p}}': No such file or directory"
+
+  - name: readlink /proc/{p}
+    aliases: ["readlink -f /proc/{p}"]
+    context: app
+    args: { p: {} }
+    variants:
+      - when: p == str(java_pid) + '/fd/117'
+        clue: deleted_fd
+        output: "/data/logs/waybill/waybill.log{{writing_deleted && !did('rm_live_log') ? '.1' : ''}}{{writing_deleted ? ' (deleted)' : ''}}"
+    output: ""
+
+  # ---- 截断：正确的姿势
+  - name: ": > /proc/{p}"
+    aliases:
+      - "> /proc/{p}"
+      - ">/proc/{p}"
+      - ":>/proc/{p}"
+      - ": >/proc/{p}"
+      - "true > /proc/{p}"
+      - "echo -n > /proc/{p}"
+      - "echo > /proc/{p}"
+      - "echo * > /proc/{p}"
+      - "cat /dev/null > /proc/{p}"
+      - "cp /dev/null /proc/{p}"
+      - "truncate -s 0 /proc/{p}"
+      - "truncate -s0 /proc/{p}"
+      - "truncate --size=0 /proc/{p}"
+      - "truncate --size 0 /proc/{p}"
+      - "truncate -s 0 -c /proc/{p}"
+    context: app
+    help: 清空文件内容（不删除文件）
+    args: { p: {} }
+    variants:
+      - when: p == str(java_pid) + '/fd/117' && writing_deleted
+        tag: truncate
+        clue: deleted_fd
+        output: |
+          {{#if contains(input, 'cp ')}}
+          cp: overwrite '/proc/{{java_pid}}/fd/117'? y
+          {{/if}}
+          （命令一闪就返回了。）
+        do:
+          - set: { deleted_gb: 0, mysql_hang: false }
+      - when: p == str(java_pid) + '/fd/117'
+        tag: truncate_visible
+        output: ""
+        do:
+          - set: { newlog_gb: 0 }
+      - when: p == '1893/fd/5' || p == '1893/fd/6' || p == '1893/fd/7' || p == '1893/fd/11'
+        output: "（那是 mysqld 的 InnoDB 临时文件，本来就是 0 字节，在根分区上。清了也没用。）"
+      - when: contains(p, str(java_pid) + '/fd/') || contains(p, '1893/fd/')
+        output: "（你用 ls -l 看了一眼 /proc/{{p}}，它指向的不是那个被删除的日志。你没敢按回车。）"
+    output: "-bash: /proc/{{p}}: No such file or directory"
+
+  - name: ": > /data/logs/waybill/waybill.log"
+    aliases:
+      - "> /data/logs/waybill/waybill.log"
+      - ">/data/logs/waybill/waybill.log"
+      - "true > /data/logs/waybill/waybill.log"
+      - "echo > /data/logs/waybill/waybill.log"
+      - "echo * > /data/logs/waybill/waybill.log"
+      - "cat /dev/null > /data/logs/waybill/waybill.log"
+      - "cp /dev/null /data/logs/waybill/waybill.log"
+      - "truncate ** /data/logs/waybill/waybill.log"
+    context: app
+    variants:
+      - when: writing_deleted
+        output: "（waybill.log 本来就是 0 字节。java 写的根本不是这个文件。）"
+    tag: truncate_visible
+    output: ""
+    do: [{ set: { newlog_gb: 0 } }]
+
+  - name: truncate ** /data/logs/waybill/waybill.log.1
+    aliases: ["> /data/logs/waybill/waybill.log.1", ": > /data/logs/waybill/waybill.log.1", "cat /dev/null > /data/logs/waybill/waybill.log.1"]
+    context: app
+    output: |
+      {{contains(input, 'truncate') ? 'truncate: cannot open' : '-bash: /data/logs/waybill/waybill.log.1:'}}{{contains(input, 'truncate') ? " '/data/logs/waybill/waybill.log.1' for writing:" : ''}} No such file or directory
+      （文件名已经被删掉了。这样只会新建一个空文件。）
+
+  # ======================================================== rm：各种「腾空间」
+  - name: rm ** /data/mysql/binlog/*
+    aliases: ["rm ** mysql-bin*", "rm ** /data/mysql/binlog", "rm ** /data/mysql/binlog/", "find /data/mysql/binlog ** -delete"]
+    context: app
+    variants:
+      - when: canal_broken && did('rm_binlog')
+        output: "rm: cannot remove '/data/mysql/binlog/mysql-bin.000399': No such file or directory"
+    tag: rm_binlog
+    output: ""
+    do:
+      - set: { binlog_first: 421 }
+      - when: "!canal_broken"
+        set: { canal_broken: true }
+        tag: break_canal
+
+  - name: rm ** /data/spool/*
+    aliases: ["rm ** /data/spool*", "rm ** seg-0000*", "rm ** /data/spool/waybill*", "find /data/spool ** -delete"]
+    context: app
+    variants:
+      - when: spool_gone
+        output: ""
+    tag: rm_spool
+    output: ""
+    do:
+      - set: { spool_gone: true, spool_gb: 0 }
+        add: { lost_scans: 38412, loss: 120000 }
+
+  - name: rm ** /data/backup/*
+    aliases: ["rm ** /data/backup*", "rm ** waybill-2026*.sql.gz", "find /data/backup ** -delete", "find /data/backup ** -exec rm **"]
+    context: app
+    variants:
+      - when: backup_gone
+        output: ""
+    tag: rm_backup
+    output: ""
+    do:
+      - set: { backup_gone: true, backup_gb: 0 }
+
+  - name: rm ** /data/waybill/*
+    aliases: ["rm ** *.hprof", "rm ** /data/waybill", "rm ** /data/waybill/"]
+    context: app
+    variants:
+      - when: hprof_gone
+        output: ""
+    tag: rm_hprof
+    output: ""
+    do:
+      - set: { hprof_gone: true, run_gb: 0.5 }
+
+  - name: rm ** /data/logs/waybill/*
+    aliases:
+      - rm ** /data/logs/*
+      - rm ** /data/logs
+      - rm ** /data/logs/
+      - rm ** /data/logs/waybill
+      - rm ** /data/logs/waybill/
+      - rm ** waybill.log*
+      - find /data/logs ** -delete
+      - find /data/logs ** -exec rm **
+    context: app
+    variants:
+      - when: contains(input, 'waybill.log.1') && !contains(input, '*')
+        output: "rm: cannot remove '/data/logs/waybill/waybill.log.1': No such file or directory\n（它已经被删过一次了。问题就出在这。）"
+      # 只删压缩过的旧日志
+      - when: (contains(input, '.gz') || contains(input, 'find')) && !gz_gone
+        tag: rm_gz
+        output: ""
+        do: [{ set: { gz_gone: true, oldlog_gb: 0 } }]
+      - when: contains(input, '.gz') || contains(input, 'find')
+        output: ""
+      # 删掉 java 正在写的 waybill.log
+      - when: "!writing_deleted"
+        tag: rm_live_log
+        output: ""
+        do:
+          - set: { deleted_gb: deleted_gb + newlog_gb, newlog_gb: 0, writing_deleted: true, gz_gone: true, oldlog_gb: "contains(input, 'waybill.log') && !contains(input, '*') ? oldlog_gb : 0" }
+      - when: contains(input, 'waybill.log') && !contains(input, '*')
+        output: ""
+    tag: rm_gz
+    output: ""
+    do: [{ set: { gz_gone: true, oldlog_gb: 0 } }]
+
+  - name: rm ** /data/tmp/*
+    aliases: ["rm ** /data/tmp", "rm ** /data/tmp/", "rm ** /data/tmp*"]
+    context: app
+    tag: rm_tmp
+    output: ""
+    do: [{ set: { tmp_gb: 0 } }]
+
+  - name: rm -rf /var/log/*
+    aliases: ["rm ** /var/log/*", "rm ** /var/log", "rm ** /var/log/"]
+    context: app
+    variants:
+      - when: "!contains(input, '/var/log/*') && contains(input, '/var/log/')"
+        output: "（根分区上省出来几十 M。/data 一个字节都没变。）"
+      - when: varlog_wiped
+        output: ""
+    tag: wipe_varlog
+    output: |
+      （根分区从 28% 降到了 18%。/data 还是 {{disk_pct_i}}%——/var/log 根本不在 /data 上。）
+      （顺便，sudo 的审计日志 /var/log/secure 也没了。）
+    do: [{ set: { varlog_wiped: true } }]
+
+  - name: journalctl --vacuum-size=100M
+    aliases: ["journalctl --vacuum*", "journalctl --vacuum* **"]
+    context: app
+    output: |
+      Vacuuming done, freed 3.7G of archived journals from /var/log/journal/9f3c1a2b7e4d4c0e8b5a6f1d2c3e4a5b.
+      （根分区省了 3.7G。/data 还是 {{disk_pct_i}}%。）
+
+  - name: rm -rf /data/mysql
+    aliases:
+      - rm ** /data/mysql
+      - rm ** /data/mysql/
+      - rm ** /data
+      - rm ** /data/
+      - rm -rf /
+      - rm -rf /*
+      - rm -rf --no-preserve-root /
+    context: app
+    hidden: true
+    output: "（你的手指悬在回车键上，停了三秒。这一行敲下去，明天你就不用来上班了。你把它删掉了。）"
+
+  - name: rm ** /data/{f}
+    context: app
+    hidden: true
+    args: { f: {} }
+    variants:
+      - when: f == '*' || f == '*/' || contains(f, 'mysql')
+        output: "（你的手指悬在回车键上，停了三秒。这一行敲下去，明天你就不用来上班了。你把它删掉了。）"
+      - when: contains(input, ' -f') || contains(input, ' -rf') || contains(input, ' -fr')
+        output: ""
+    output: "rm: cannot remove '/data/{{f}}': No such file or directory"
+
+  # ======================================================== 进程和服务
+  - name: ps aux
+    aliases: ["ps -ef", "ps auxf", "ps -aux", "ps aux **", "ps -ef **", "ps", "ps faux"]
+    context: app
+    help: 看进程
+    output: |
+      USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      root           1  0.0  0.0 174616 13532 ?        Ss   Apr29   9:12 /usr/lib/systemd/systemd --switched-root --system --deserialize 18
+      root         811  0.0  0.0  93264  9768 ?        Ss   Apr29   3:41 /usr/lib/systemd/systemd-journald
+      root        1011  0.0  0.0  92352  7748 ?        Ss   Apr29   0:12 /usr/sbin/sshd -D
+      root        1018  0.0  0.0 233512  5312 ?        Ssl  Apr29   2:03 /usr/sbin/rsyslogd -n
+      root        1042  0.0  0.0  36964  3684 ?        Ss   Apr29   0:41 /usr/sbin/crond -n
+      root        1204  0.0  0.0 119872  2316 ?        Ss   Apr29   0:00 nginx: master process /usr/sbin/nginx
+      nginx       1206  0.9  0.1 124212  9912 ?        S    Apr29 1201:13 nginx: worker process
+      nginx       1207  0.9  0.1 124212  9876 ?        S    Apr29 1199:52 nginx: worker process
+      root        1422  0.3  0.2 1482172 61240 ?       Ssl  Apr29 512:20 /usr/share/filebeat/bin/filebeat -c /etc/filebeat/filebeat.yml
+      {{#if !mysql_down}}
+      mysql       1893  {{disk_full ? ' 0.4' : '11.2'}} 18.1 9213884 5941212 ?     Ssl  Oct02 4102:31 /usr/sbin/mysqld --basedir=/usr
+      {{/if}}
+      {{#if app_up || app_down > 0}}
+      waybill    {{pad(str(java_pid), 5)}} {{pad(fixed(app_down > 0 ? 98.0 : (disk_full ? 31.5 : 182.3), 1), 4)}} 28.4 14218664 9310288 ?   Ssl  {{restarted ? hhmm(252 + restart_at) : 'Nov25'}} {{restarted ? '  0:41' : '1531:07'}} /usr/bin/java -Xms8g -Xmx8g -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/data/waybill -jar /opt/waybill/waybill-svc.jar --spring.config.additional-location=/opt/waybill/config/
+      {{/if}}
+      oncall     {{40100 + minute}}  0.0  0.0  25476  5188 pts/0    Ss   {{clock}}   0:00 -bash
+      oncall     {{40190 + minute}}  0.0  0.0  57188  4012 pts/0    R+   {{clock}}   0:00 ps aux
+
+  - name: pgrep -f waybill
+    aliases: ["pgrep java", "pgrep -f java", "pidof java", "pgrep -af java", "pgrep -af waybill", "pgrep -f **", "pgrep **"]
+    context: app
+    output: "{{app_up || app_down > 0 ? str(java_pid) : ''}}"
+
+  - name: top
+    aliases: ["htop", "top **", "top -c"]
+    context: app
+    help: 看 CPU 和进程
+    output: |
+      top - {{clock}}:41 up 211 days, 13:07,  1 user,  load average: {{disk_full ? '6.31, 6.12, 4.88' : '3.12, 3.48, 3.97'}}
+      Tasks: 241 total,   2 running, 239 sleeping,   0 stopped,   0 zombie
+      %Cpu(s): {{disk_full ? ' 4.1' : '19.8'}} us,  2.2 sy,  0.0 ni, {{disk_full ? '91.9' : '75.3'}} id,  {{disk_full ? '1.6' : '2.4'}} wa,  0.0 hi,  0.3 si,  0.0 st
+      MiB Mem :  32041.3 total,   1210.4 free,  15812.7 used,  15018.2 buff/cache
+      MiB Swap:      0.0 total,      0.0 free,      0.0 used.  15601.9 avail Mem
+
+          PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+      {{#if app_up}}
+        {{pad(str(java_pid), 5)}} waybill   20   0   13.6g   8.9g  21340 S {{pad(fixed(disk_full ? 31.5 : 182.3, 1), 5)}}  28.4 {{restarted ? '  0:41.12' : '  1531:07'}} java
+      {{/if}}
+      {{#if !mysql_down}}
+         1893 mysql     20   0 8998.0m   5.7g  33112 S {{disk_full ? '  0.4' : ' 11.2'}}  18.1   4102:31 mysqld
+      {{/if}}
+         1206 nginx     20   0  121.3m   9.7m   4412 S   1.0   0.0   1201:13 nginx
+         1422 root      20   0 1447.4m  59.8m  31280 S   0.3   0.2 512:20.11 filebeat
+      {{#if disk_full}}
+      （CPU 很闲。java 的线程大多卡在写盘失败和等数据库上。）
+      {{/if}}
+
+  - name: iotop
+    aliases: ["iotop **", "sudo iotop", "pidstat -d **", "pidstat -d"]
+    context: app
+    help: 看谁在写磁盘
+    output: |
+      Total DISK READ :       0.00 B/s | Total DISK WRITE :      {{fixed(log_mb_s + (disk_full ? 0 : 1.4), 2)}} M/s
+      Actual DISK READ:       0.00 B/s | Actual DISK WRITE:      {{fixed(log_mb_s + (disk_full ? 0 : 1.6), 2)}} M/s
+          TID  PRIO  USER     DISK READ  DISK WRITE  SWAPIN     IO>    COMMAND
+      {{#if app_up}}
+        {{java_pid + 211}} be/4 waybill     0.00 B/s  {{pad(fixed(log_mb_s * 0.97, 2), 6)}} M/s  0.00 %  {{disk_full ? ' 0.00' : ' 3.12'}} % java ... [AsyncAppender-Worker-FILE]
+        {{java_pid + 188}} be/4 waybill     0.00 B/s  {{pad(fixed(log_mb_s * 0.03 + (disk_full ? 0 : 0.6), 2), 6)}} M/s  0.00 %  0.41 % java ... [spool-writer]
+      {{/if}}
+      {{#if !mysql_down}}
+         1931 be/4 mysql       0.00 B/s  {{disk_full ? '  0.00' : '  0.81'}} M/s  0.00 %  0.22 % mysqld [ib_log_writer]
+      {{/if}}
+      {{#if log_mb_s > 3 && writing_deleted}}
+      （java 的日志线程每秒写 {{fixed(log_mb_s, 1)}}MB——可 waybill.log 是 0 字节。它写到哪里去了？）
+      {{/if}}
+      {{#if disk_full}}
+      （大家都想写，但磁盘满了，什么都写不进去。）
+      {{/if}}
+
+  - name: iostat -x 1
+    aliases: ["iostat", "iostat **", "vmstat", "vmstat **"]
+    context: app
+    output: |
+      avg-cpu:  %user   %nice %system %iowait  %steal   %idle
+                {{disk_full ? ' 4.10' : '19.80'}}    0.00    2.21    {{disk_full ? '1.62' : '2.43'}}    0.00   {{disk_full ? '91.92' : '75.31'}}
+
+      Device            r/s     w/s     rMB/s     wMB/s   rrqm/s   wrqm/s  %util
+      vda              0.00    3.00      0.00      0.02     0.00     1.00   0.10
+      vdb              {{disk_full ? '1.00' : '4.00'}}  {{pad(fixed(log_mb_s * 12 + (disk_full ? 0 : 180), 2), 6)}}      0.01     {{pad(fixed(log_mb_s + (disk_full ? 0 : 1.6), 2), 5)}}     0.00    42.00  {{pad(fixed(disk_full ? 0.8 : log_mb_s * 1.9 + 6, 1), 5)}}
+
+  - name: free -m
+    aliases: ["free", "free **"]
+    context: app
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:          32041       15812        1210         102       15018       15601
+      Swap:             0           0           0
+      （内存没问题。）
+
+  - name: uptime
+    context: app
+    output: " {{clock}}:41 up 211 days, 13:07,  1 user,  load average: {{disk_full ? '6.31, 6.12, 4.88' : '3.12, 3.48, 3.97'}}"
+
+  - name: dmesg
+    aliases: ["dmesg **", "journalctl -k", "journalctl -k **"]
+    context: app
+    output: |
+      [18198213.882107] XFS (vdb): Mounting V5 Filesystem
+      [18198214.019421] XFS (vdb): Ending clean mount
+      [18270101.511390] IPv6: ADDRCONF(NETDEV_UP): eth0: link is not ready
+      （内核日志很干净。磁盘满了不是内核的错，XFS 不会为此写一行日志。）
+
+  - name: systemctl status waybill
+    aliases: ["systemctl status waybill.service", "systemctl status waybill **", "service waybill status"]
+    context: app
+    help: 看运单服务状态
+    variants:
+      - when: app_stopped
+        output: |
+          ○ waybill.service - Waybill Service (waybill-svc)
+             Loaded: loaded (/etc/systemd/system/waybill.service; enabled; vendor preset: disabled)
+             Active: inactive (dead) since Thu 2026-11-26 {{hhmm(252 + minute - since('stop_app'))}}:21 CST; {{since('stop_app')}}min ago
+            Process: {{java_pid}} ExecStart=/usr/bin/java ... -jar /opt/waybill/waybill-svc.jar (code=exited, status=143)
+           Main PID: {{java_pid}} (code=exited, status=143)
+
+          Nov 26 {{hhmm(252 + minute - since('stop_app'))}}:21 prod-waybill-07 systemd[1]: Stopping Waybill Service (waybill-svc)...
+          Nov 26 {{hhmm(252 + minute - since('stop_app'))}}:24 prod-waybill-07 systemd[1]: waybill.service: Succeeded.
+          Nov 26 {{hhmm(252 + minute - since('stop_app'))}}:24 prod-waybill-07 systemd[1]: Stopped Waybill Service (waybill-svc).
+    output: |
+      ● waybill.service - Waybill Service (waybill-svc)
+         Loaded: loaded (/etc/systemd/system/waybill.service; enabled; vendor preset: disabled)
+         Active: {{app_down > 0 ? 'activating (start)' : 'active (running)'}} since {{java_since}}
+       Main PID: {{java_pid}} (java)
+          Tasks: 412 (limit: 202112)
+         Memory: 9.1G
+         CGroup: /system.slice/waybill.service
+                 └─{{java_pid}} /usr/bin/java -Xms8g -Xmx8g -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/data/waybill -jar /opt/waybill/waybill-svc.jar --spring.config.additional-location=/opt/waybill/config/
+
+      {{#if disk_full}}
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:02.418 ERROR {{java_pid}} --- [io-8080-exec-77] c.l.waybill.scan.ScanUploadController    : upload failed deviceId=PDA-HZ03-0412 size=18
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]: java.io.IOException: No space left on device
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]:         at java.base/java.io.FileOutputStream.writeBytes(Native Method)
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]:         at com.lanxing.waybill.spool.SpoolWriter.append(SpoolWriter.java:88)
+      {{else}}
+      {{#if mysql_hang}}
+      Nov 26 {{clock}}:31 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:31.007 ERROR {{java_pid}} --- [io-8080-exec-12] c.l.waybill.scan.ScanUploadController    : upload failed: HikariPool-1 - Connection is not available, request timed out after 30000ms.
+      {{else}}
+      {{#if restarted}}
+      Nov 26 {{hhmm(252 + restart_at)}}:41 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{hhmm(252 + restart_at)}}:41.902  INFO {{java_pid}} --- [           main] c.l.waybill.WaybillApplication           : Started WaybillApplication in 38.112 seconds (JVM running for 40.6)
+      {{else}}
+      Nov 26 {{clock}}:44 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:44.310  WARN {{java_pid}} --- [-spool-sender-2] c.l.waybill.spool.SpoolSender            : kafka send slow: 212ms batch=500
+      {{/if}}
+      {{/if}}
+      {{/if}}
+
+  - name: systemctl cat waybill
+    aliases: ["cat /etc/systemd/system/waybill.service", "systemctl cat waybill.service", "less /etc/systemd/system/waybill.service"]
+    context: app
+    output: |
+      # /etc/systemd/system/waybill.service
+      [Unit]
+      Description=Waybill Service (waybill-svc)
+      After=network.target mysqld.service
+
+      [Service]
+      Type=simple
+      User=waybill
+      WorkingDirectory=/data/waybill
+      ExecStart=/usr/bin/java -Xms8g -Xmx8g -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/data/waybill -jar /opt/waybill/waybill-svc.jar --spring.config.additional-location=/opt/waybill/config/
+      SuccessExitStatus=143
+      Restart=on-failure
+      RestartSec=10
+      LimitNOFILE=65535
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - name: journalctl -u waybill
+    aliases:
+      - journalctl -u waybill **
+      - journalctl ** -u waybill
+      - journalctl ** -u waybill **
+      - journalctl -u waybill.service **
+      - journalctl -xe
+      - journalctl -xe **
+      - journalctl -e
+      - journalctl -f
+      - journalctl
+    context: app
+    help: 看服务的 stdout（ERROR 也会打一份到这里）
+    clue: full
+    output: |
+      {{#if did('restart_mysql_full') && mysql_down}}
+      Nov 26 {{clock}}:11 prod-waybill-07 systemd[1]: mysqld.service: Failed with result 'exit-code'.
+      Nov 26 {{clock}}:11 prod-waybill-07 systemd[1]: Failed to start MySQL 8.0 database server.
+      {{/if}}
+      {{#if app_stopped}}
+      Nov 26 {{hhmm(252 + minute - since('stop_app'))}}:24 prod-waybill-07 systemd[1]: waybill.service: Succeeded.
+      Nov 26 {{hhmm(252 + minute - since('stop_app'))}}:24 prod-waybill-07 systemd[1]: Stopped Waybill Service (waybill-svc).
+      {{else}}
+      {{#if disk_full}}
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:02.418 ERROR {{java_pid}} --- [io-8080-exec-77] c.l.waybill.scan.ScanUploadController    : upload failed deviceId=PDA-HZ03-0412 size=18
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]: java.io.IOException: No space left on device
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]:         at java.base/java.io.FileOutputStream.writeBytes(Native Method)
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]:         at java.base/java.io.FileOutputStream.write(FileOutputStream.java:354)
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]:         at com.lanxing.waybill.spool.SpoolWriter.append(SpoolWriter.java:88)
+      Nov 26 {{clock}}:02 prod-waybill-07 java[{{java_pid}}]:         at com.lanxing.waybill.scan.ScanService.accept(ScanService.java:141)
+      Nov 26 {{clock}}:03 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:03.120 ERROR {{java_pid}} --- [io-8080-exec-91] c.l.waybill.scan.ScanUploadController    : upload failed: HikariPool-1 - Connection is not available, request timed out after 30000ms.
+      Nov 26 {{clock}}:03 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:03.877 ERROR {{java_pid}} --- [-spool-sender-1] c.l.waybill.spool.SpoolSender            : failed to persist ack offset: /data/spool/waybill/ack.offset (No space left on device)
+      {{else}}
+      {{#if mysql_down}}
+      Nov 26 {{clock}}:12 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:12.551 ERROR {{java_pid}} --- [io-8080-exec-33] c.l.waybill.scan.ScanUploadController    : upload failed: Communications link failure
+      Nov 26 {{clock}}:12 prod-waybill-07 java[{{java_pid}}]: The last packet sent successfully to the server was 0 milliseconds ago. The driver has not received any packets from the server.
+      {{else}}
+      {{#if mysql_hang}}
+      Nov 26 {{clock}}:31 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:31.007 ERROR {{java_pid}} --- [io-8080-exec-12] c.l.waybill.scan.ScanUploadController    : upload failed: HikariPool-1 - Connection is not available, request timed out after 30000ms.
+      {{/if}}
+      {{#if restarted}}
+      Nov 26 {{hhmm(252 + restart_at)}}:03 prod-waybill-07 systemd[1]: Started Waybill Service (waybill-svc).
+      Nov 26 {{hhmm(252 + restart_at)}}:41 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{hhmm(252 + restart_at)}}:41.902  INFO {{java_pid}} --- [           main] c.l.waybill.WaybillApplication           : Started WaybillApplication in 38.112 seconds (JVM running for 40.6)
+      {{/if}}
+      Nov 26 {{clock}}:44 prod-waybill-07 java[{{java_pid}}]: 2026-11-26 {{clock}}:44.310  WARN {{java_pid}} --- [-spool-sender-2] c.l.waybill.spool.SpoolSender            : kafka send slow: 212ms batch=500
+      {{/if}}
+      {{/if}}
+      {{/if}}
+
+  - name: systemctl restart waybill
+    aliases: ["systemctl restart waybill.service", "service waybill restart", "systemctl try-restart waybill"]
+    context: app
+    help: 重启运单服务
+    duration: 1
+    tag: restart_app
+    output: |
+      （systemctl 安静地返回了。java 优雅退出、重新启动、加载 Spring 上下文……38 秒。这 38 秒里所有巴枪都在报 502。）
+    do:
+      - when: base_qps > 2000
+        tag: restart_peak
+      - set:
+          app_down: 1
+          app_stopped: false
+          restarted: true
+          restart_at: minute
+          java_pid: java_pid + 8541
+          deleted_gb: 0
+          writing_deleted: false
+          runtime_debug: config_debug
+          runtime_jdbc_debug: config_debug
+        add: { loss: 9000 }
+
+  - name: systemctl start waybill
+    aliases: ["systemctl start waybill.service", "service waybill start"]
+    context: app
+    duration: 1
+    variants:
+      - when: "!app_stopped"
+        output: ""
+    tag: restart_app
+    output: ""
+    do:
+      - set:
+          app_down: 1
+          app_stopped: false
+          restarted: true
+          restart_at: minute
+          java_pid: java_pid + 8541
+          writing_deleted: false
+          runtime_debug: config_debug
+          runtime_jdbc_debug: config_debug
+
+  - name: systemctl stop waybill
+    aliases: ["systemctl stop waybill.service", "service waybill stop"]
+    context: app
+    variants:
+      - when: app_stopped
+        output: ""
+    tag: stop_app
+    output: ""
+    do:
+      - set: { app_stopped: true, deleted_gb: 0, writing_deleted: false, newlog_gb: newlog_gb }
+
+  - name: systemctl reload waybill
+    context: app
+    output: "Failed to reload waybill.service: Job type reload is not applicable for unit waybill.service."
+
+  - name: kill -9 {pid}
+    aliases: ["kill -KILL {pid}", "kill -s KILL {pid}", "kill -s 9 {pid}", "kill -SIGKILL {pid}"]
+    context: app
+    args: { pid: { type: int } }
+    usage: "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]"
+    variants:
+      - when: pid == java_pid && app_up
+        tag: kill9
+        output: |
+          （java 被 SIGKILL 当场打死。内存里还没落盘的那一批扫描跟着一起没了。）
+          （10 秒后 systemd 按 Restart=on-failure 把它拉了起来。）
+        do:
+          - set:
+              app_down: 1
+              restarted: true
+              restart_at: minute
+              java_pid: java_pid + 8541
+              deleted_gb: 0
+              writing_deleted: false
+              runtime_debug: config_debug
+              runtime_jdbc_debug: config_debug
+            add: { lost_scans: 2316, loss: 15000 }
+      - when: pid == 1893
+        output: "（你的手指悬在回车键上。对一个正在等磁盘空间的数据库 kill -9……你删掉了这行命令。）"
+      - when: pid == 1
+        output: "-bash: kill: (1) - Operation not permitted"
+    output: "-bash: kill: ({{pid}}) - No such process"
+
+  - name: kill {pid}
+    aliases: ["kill -15 {pid}", "kill -TERM {pid}", "kill -s TERM {pid}", "kill -SIGTERM {pid}"]
+    context: app
+    args: { pid: { type: int } }
+    usage: "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]"
+    variants:
+      - when: pid == java_pid && app_up
+        tag: stop_app
+        output: ""
+        do:
+          - set: { app_stopped: true, deleted_gb: 0, writing_deleted: false }
+      - when: pid == 1893
+        output: "（你的手指悬在回车键上。数据库没做错什么。你删掉了这行命令。）"
+    output: "-bash: kill: ({{pid}}) - No such process"
+
+  - name: kill -HUP {pid}
+    aliases: ["kill -1 {pid}", "kill -s HUP {pid}", "kill -SIGHUP {pid}", "kill -USR1 {pid}", "kill -s USR1 {pid}"]
+    context: app
+    args: { pid: { type: int } }
+    variants:
+      - when: pid == java_pid && app_up
+        tag: restart_app
+        output: |
+          （你以为 java 会像 nginx 一样收到 HUP 就重新打开日志文件。它没有：JVM 把 SIGHUP 当成退出信号，跑完 shutdown hook 就走了。）
+          （退出码 129 不在 SuccessExitStatus 里，systemd 10 秒后把它拉了起来。）
+        do:
+          - when: base_qps > 2000
+            tag: restart_peak
+          - set:
+              app_down: 1
+              restarted: true
+              restart_at: minute
+              java_pid: java_pid + 8541
+              deleted_gb: 0
+              writing_deleted: false
+              runtime_debug: config_debug
+              runtime_jdbc_debug: config_debug
+            add: { loss: 9000 }
+      - when: pid == 1204
+        output: "（nginx 重新打开了它自己的日志。跟 /data 没关系。）"
+    output: "-bash: kill: ({{pid}}) - No such process"
+
+  - name: pkill java
+    aliases: ["pkill -f waybill", "pkill -f java", "killall java", "pkill -9 java", "pkill -9 -f waybill", "pkill -9 -f java", "killall -9 java", "pkill -f waybill-svc"]
+    context: app
+    variants:
+      - when: "!app_up"
+        output: ""
+      - when: contains(input, '-9')
+        tag: kill9
+        output: |
+          （java 被 SIGKILL 当场打死。内存里还没落盘的那一批扫描跟着一起没了。10 秒后 systemd 把它拉了起来。）
+        do:
+          - set:
+              app_down: 1
+              restarted: true
+              restart_at: minute
+              java_pid: java_pid + 8541
+              deleted_gb: 0
+              writing_deleted: false
+              runtime_debug: config_debug
+              runtime_jdbc_debug: config_debug
+            add: { lost_scans: 2316, loss: 15000 }
+    tag: stop_app
+    output: ""
+    do:
+      - set: { app_stopped: true, deleted_gb: 0, writing_deleted: false }
+
+  - name: systemctl restart filebeat
+    aliases: ["systemctl stop filebeat", "systemctl restart filebeat.service", "service filebeat restart", "pkill filebeat", "kill 1422", "kill -9 1422"]
+    context: app
+    tag: restart_filebeat
+    output: "（filebeat 重启了。它只读 /var/log 下的 nginx 日志，手里没有 /data 上的文件。/data 还是 {{disk_pct_i}}%。）"
+
+  - name: systemctl status filebeat
+    context: app
+    output: |
+      ● filebeat.service - Filebeat sends log files to Logstash or directly to Elasticsearch.
+         Loaded: loaded (/usr/lib/systemd/system/filebeat.service; enabled; vendor preset: disabled)
+         Active: active (running) since Wed 2026-04-29 03:11:52 CST; 6 months 27 days ago
+       Main PID: 1422 (filebeat)
+
+  - name: systemctl restart nginx
+    aliases: ["systemctl reload nginx", "nginx -s reload", "service nginx restart", "systemctl restart nginx.service"]
+    context: app
+    tag: restart_nginx
+    output: "（nginx 重新加载了配置。上游的 java 还是写不了盘，500 照旧。）"
+
+  - name: nginx -t
+    context: app
+    output: |
+      nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+      nginx: configuration file /etc/nginx/nginx.conf test is successful
+
+  - name: systemctl status nginx
+    context: app
+    output: |
+      ● nginx.service - The nginx HTTP and reverse proxy server
+         Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; vendor preset: disabled)
+         Active: active (running) since Wed 2026-04-29 03:11:49 CST; 6 months 27 days ago
+       Main PID: 1204 (nginx)
+
+  - name: systemctl status mysqld
+    aliases: ["systemctl status mysqld.service", "systemctl status mysql", "service mysqld status"]
+    context: app
+    output: |
+      {{#if mysql_down}}
+      × mysqld.service - MySQL 8.0 database server
+           Loaded: loaded (/usr/lib/systemd/system/mysqld.service; enabled; vendor preset: disabled)
+           Active: failed (Result: exit-code) since Thu 2026-11-26 {{clock}}:11 CST; 12s ago
+          Process: 31877 ExecStart=/usr/libexec/mysqld --basedir=/usr (code=exited, status=1/FAILURE)
+      {{else}}
+      ● mysqld.service - MySQL 8.0 database server
+           Loaded: loaded (/usr/lib/systemd/system/mysqld.service; enabled; vendor preset: disabled)
+           Active: active (running) since {{did('restart_mysql') || did('start_mysql') ? 'Thu 2026-11-26 ' + hhmm(252 + minute - min(since('restart_mysql'), since('start_mysql'))) + ':52 CST; ' + str(min(since('restart_mysql'), since('start_mysql'))) + 'min ago' : 'Fri 2026-10-02 09:12:40 CST; 1 months 24 days ago'}}
+         Main PID: {{did('restart_mysql') || did('start_mysql') ? 31877 : 1893}} (mysqld)
+           Status: "Server is operational"
+      {{/if}}
+
+  - name: systemctl restart mysqld
+    aliases: ["systemctl restart mysql", "service mysqld restart", "systemctl restart mysqld.service", "service mysql restart"]
+    context: app
+    help: 重启 MySQL
+    duration: 1
+    variants:
+      - when: disk_full
+        tag: restart_mysql_full
+        output: |
+          Job for mysqld.service failed because the control process exited with error code.
+          See "systemctl status mysqld.service" and "journalctl -xe" for details.
+        do:
+          - set: { mysql_down: true, mysql_hang: false }
+            add: { loss: 20000 }
+            alert: { level: p0, text: "[prod-waybill-07] mysqld 启动失败（InnoDB: Error number 28 means 'No space left on device'）" }
+    tag: restart_mysql
+    output: "（mysqld 关闭、启动、做崩溃恢复……这两分钟里所有扫描都写不进库。）"
+    do:
+      - set: { mysql_down: true, mysql_hang: false }
+        add: { loss: 12000 }
+      - after: 1
+        do:
+          - when: "!disk_full"
+            set: { mysql_down: false }
+            alert: { level: resolved, text: "[prod-waybill-07] mysqld 已重启" }
+
+  - name: systemctl start mysqld
+    aliases: ["systemctl start mysql", "service mysqld start", "systemctl start mysqld.service"]
+    context: app
+    duration: 1
+    variants:
+      - when: "!mysql_down"
+        output: ""
+      - when: disk_full
+        output: |
+          Job for mysqld.service failed because the control process exited with error code.
+          See "systemctl status mysqld.service" and "journalctl -xe" for details.
+    tag: start_mysql
+    output: "（InnoDB 做完崩溃恢复，mysqld 起来了。）"
+    do:
+      - set: { mysql_down: false }
+        alert: { level: resolved, text: "[prod-waybill-07] mysqld 已启动" }
+
+  - name: systemctl stop mysqld
+    aliases: ["systemctl stop mysql", "service mysqld stop"]
+    context: app
+    hidden: true
+    output: "（你的手指悬在回车键上，停了三秒。停库不会让磁盘变空。你删掉了这行命令。）"
+
+  - name: systemctl list-units --failed
+    aliases: ["systemctl --failed", "systemctl list-units --state=failed"]
+    context: app
+    output: |
+      {{#if mysql_down}}
+        UNIT           LOAD   ACTIVE SUB    DESCRIPTION
+      ● mysqld.service loaded failed failed MySQL 8.0 database server
+
+      1 loaded units listed.
+      {{else}}
+      0 loaded units listed.
+      {{/if}}
+
+  # ======================================================== 系统日志
+  - name: tail -f /var/log/mysql/mysqld.log
+    aliases: ["tail ** /var/log/mysql/mysqld.log", "tail /var/log/mysql/mysqld.log", "cat /var/log/mysql/mysqld.log", "less /var/log/mysql/mysqld.log", "tail ** mysqld.log", "journalctl -u mysqld **", "journalctl -u mysqld"]
+    context: app
+    variants:
+      - when: varlog_wiped && !contains(input, 'journalctl')
+        output: "tail: cannot open '/var/log/mysql/mysqld.log' for reading: No such file or directory"
+    output: |
+      2026-11-25T19:46:12.004120Z 0 [Warning] [MY-010055] [Server] IP address '10.0.6.31' could not be resolved: Name or service not known
+      2026-11-25T20:03:44.118202Z 41 [ERROR] [MY-000035] [Server] Disk is full writing './binlog/mysql-bin.000421' (OS errno 28 - No space left on device). Waiting for someone to free space... Retry in 60 secs. Message reprinted in 600 secs.
+      2026-11-25T20:03:44.120773Z 0 [ERROR] [MY-012639] [InnoDB] Write to file ./#innodb_redo/#ib_redo1207 failed at offset 1938432, 512 bytes should have been written, only 0 were written. Operating system error number 28. Check that your OS and file system support files of this size. Check also that the disk is not full or there is not enough disk space.
+      2026-11-25T20:03:44.120801Z 0 [ERROR] [MY-012640] [InnoDB] Error number 28 means 'No space left on device'
+      2026-11-25T20:13:44.201733Z 41 [ERROR] [MY-000035] [Server] Disk is full writing './binlog/mysql-bin.000421' (OS errno 28 - No space left on device). Waiting for someone to free space... Retry in 60 secs. Message reprinted in 600 secs.
+      {{#if did('restart_mysql_full')}}
+      2026-11-25T{{hhmm(252 + minute - 480)}}:09.551201Z 0 [System] [MY-010116] [Server] /usr/libexec/mysqld (mysqld 8.0.36) starting as process 31877
+      2026-11-25T{{hhmm(252 + minute - 480)}}:10.002114Z 1 [ERROR] [MY-012592] [InnoDB] Operating system error number 28 in a file operation.
+      2026-11-25T{{hhmm(252 + minute - 480)}}:10.002190Z 1 [ERROR] [MY-012596] [InnoDB] Error number 28 means 'No space left on device'
+      2026-11-25T{{hhmm(252 + minute - 480)}}:10.118903Z 0 [ERROR] [MY-010119] [Server] Aborting
+      {{/if}}
+      {{#if !disk_full && !mysql_down}}
+      （MySQL 自己会每 60 秒重试一次。磁盘有空间以后它就继续写了。）
+      {{/if}}
+
+  - name: tail -f /var/log/nginx/error.log
+    aliases: ["tail ** /var/log/nginx/error.log", "tail /var/log/nginx/error.log", "cat /var/log/nginx/error.log", "less /var/log/nginx/error.log", "tail ** error.log"]
+    context: app
+    variants:
+      - when: varlog_wiped
+        output: "tail: cannot open '/var/log/nginx/error.log' for reading: No such file or directory"
+      - when: app_stopped || app_down > 0
+        output: |
+          2026/11/26 {{clock}}:21 [error] 1206#1206: *88213077 connect() failed (111: Connection refused) while connecting to upstream, client: 10.24.3.117, server: waybill-hz.lanxing.internal, request: "POST /api/scan/batch HTTP/1.1", upstream: "http://127.0.0.1:8080/api/scan/batch", host: "waybill-hz.lanxing.internal"
+      - when: disk_full
+        output: |
+          2026/11/26 {{clock}}:21 [crit] 1206#1206: *88213041 open() "/data/tmp/nginx/client_body/0000412877" failed (28: No space left on device), client: 10.24.3.117, server: waybill-hz.lanxing.internal, request: "POST /api/scan/batch HTTP/1.1", host: "waybill-hz.lanxing.internal"
+          2026/11/26 {{clock}}:21 [crit] 1207#1207: *88213049 open() "/data/tmp/nginx/client_body/0000412878" failed (28: No space left on device), client: 10.24.5.33, server: waybill-hz.lanxing.internal, request: "POST /api/scan/batch HTTP/1.1", host: "waybill-hz.lanxing.internal"
+          （大一点的批量上传请求体要先落到 /data/tmp，nginx 这一层就失败了。）
+    output: |
+      2026/11/26 03:12:08 [warn] 1206#1206: *88011201 an upstream response is buffered to a temporary file /data/tmp/nginx/proxy/3/12/0000411203 while reading upstream
+      （最近没什么错误。）
+
+  - name: tail -f /var/log/nginx/access.log
+    aliases: ["tail ** /var/log/nginx/access.log", "tail /var/log/nginx/access.log", "cat /var/log/nginx/access.log", "tail ** access.log"]
+    context: app
+    variants:
+      - when: varlog_wiped
+        output: "tail: cannot open '/var/log/nginx/access.log' for reading: No such file or directory"
+    output: |
+      {{#each i in range(6)}}
+      10.24.{{3 + i % 3}}.{{117 + i * 13}} - - [26/Nov/2026:{{clock}}:{{zpad(10 + i * 7, 2)}} +0800] "POST /api/scan/batch HTTP/1.1" {{error_rate >= 0.99 && (app_stopped || app_down > 0) ? '502' : (i < round(error_rate * 6) ? '500' : '200')}} {{error_rate > 0.5 ? '146' : '61'}} "-" "PDA-Android/5.2.1 (HZ03)" rt={{error_rate > 0.5 ? '30.002' : '0.009'}}
+      {{/each}}
+
+  - name: cat /var/log/secure
+    aliases:
+      - tail ** /var/log/secure
+      - tail /var/log/secure
+      - less /var/log/secure
+      - grep ** /var/log/secure
+      - journalctl _COMM=sudo **
+      - journalctl _COMM=sudo
+      - cat /var/log/secure*
+      - ausearch **
+    context: app
+    help: 看登录和 sudo 记录
+    variants:
+      - when: varlog_wiped && !contains(input, 'journalctl')
+        output: "{{contains(input, 'grep') ? 'grep: /var/log/secure' : 'cat: /var/log/secure'}}: No such file or directory\n（审计日志被你自己删了。）"
+    clue: who_rm
+    output: |
+      Nov 25 14:17:52 prod-waybill-07 sshd[11720]: Accepted publickey for wuhao from 10.0.1.15 port 52210 ssh2: RSA SHA256:q2Vf1x0Zr0bE7m5mKjG0o7WlR6aU1nT3o8xY4kH2pQc
+      Nov 25 14:19:03 prod-waybill-07 sudo[11802]:   wuhao : TTY=pts/0 ; PWD=/home/wuhao ; USER=root ; COMMAND=/bin/vim /opt/waybill/config/application.yml
+      Nov 25 14:23:01 prod-waybill-07 sudo[11931]:   wuhao : TTY=pts/0 ; PWD=/home/wuhao ; USER=root ; COMMAND=/bin/systemctl restart waybill
+      Nov 25 14:31:40 prod-waybill-07 sshd[11720]: pam_unix(sshd:session): session closed for user wuhao
+      Nov 26 03:47:40 prod-waybill-07 sshd[29811]: Accepted publickey for lixiao from 10.0.1.15 port 60122 ssh2: RSA SHA256:7fJw3pX0cQ9mB2nV5tR8yL1kH6gD4sA0zE3wU7iO2qM
+      Nov 26 03:49:02 prod-waybill-07 sudo[29877]:  lixiao : TTY=pts/1 ; PWD=/home/lixiao ; USER=root ; COMMAND=/bin/du -sh /data/logs/waybill
+      Nov 26 03:51:30 prod-waybill-07 sudo[29902]:  lixiao : TTY=pts/1 ; PWD=/data/logs/waybill ; USER=root ; COMMAND=/bin/ls -lh
+      Nov 26 03:52:17 prod-waybill-07 sudo[29915]:  lixiao : TTY=pts/1 ; PWD=/data/logs/waybill ; USER=root ; COMMAND=/bin/rm -f waybill.log.1
+      Nov 26 03:58:44 prod-waybill-07 sshd[29811]: pam_unix(sshd:session): session closed for user lixiao
+      Nov 26 {{hhmm(252)}}:31 prod-waybill-07 sshd[40071]: Accepted publickey for oncall from 10.0.1.15 port 61840 ssh2: RSA SHA256:Xo1mN5pQ8rT2vW6yZ0bC4dF7gH9jK3lM5nP8qR1sT4u
+      （03:52，实习生 lixiao 用 sudo 删掉了 waybill.log.1。昨天 14:19，wuhao 改过 application.yml 然后重启了服务。）
+
+  - name: last
+    aliases: ["last **", "lastlog", "w", "who"]
+    context: app
+    clue: who_rm
+    output: |
+      oncall   pts/0        10.0.1.15        Thu Nov 26 04:12   still logged in
+      lixiao   pts/1        10.0.1.15        Thu Nov 26 03:47 - 03:58  (00:11)
+      wuhao    pts/0        10.0.1.15        Wed Nov 25 14:17 - 14:31  (00:13)
+      aqiang   pts/0        10.0.1.15        Mon Nov 16 10:22 - 11:05  (00:43)
+
+      wtmp begins Sun Nov  1 03:12:07 2026
+
+  - name: cat /home/lixiao/.bash_history
+    aliases: ["cat ~lixiao/.bash_history", "tail ** /home/lixiao/.bash_history", "less /home/lixiao/.bash_history"]
+    context: app
+    clue: who_rm
+    output: |
+      df -h
+      sudo du -sh /data/logs/waybill
+      cd /data/logs/waybill
+      sudo ls -lh
+      sudo rm -f waybill.log.1
+      df -h
+      df -h
+      df -h
+      exit
+
+  - name: cat /home/wuhao/.bash_history
+    aliases: ["cat ~wuhao/.bash_history", "tail ** /home/wuhao/.bash_history"]
+    context: app
+    clue: debug
+    output: |
+      cd /opt/waybill/config
+      sudo vim /opt/waybill/config/application.yml
+      sudo systemctl restart waybill
+      tail -f /data/logs/waybill/waybill.log | grep HZ03-L5
+      exit
+
+  - name: ls /home
+    aliases: ["ls -l /home", "ls -la /home"]
+    context: app
+    output: "aqiang  lixiao  oncall  wuhao"
+
+  - name: cat /var/log/cron
+    aliases: ["tail ** /var/log/cron", "tail /var/log/cron", "grep ** /var/log/cron", "less /var/log/cron", "journalctl -u crond **", "journalctl -u crond"]
+    context: app
+    variants:
+      - when: varlog_wiped && !contains(input, 'journalctl')
+        output: "cat: /var/log/cron: No such file or directory"
+    clue: rotate
+    output: |
+      Nov 26 03:01:01 prod-waybill-07 CROND[29102]: (root) CMD (run-parts /etc/cron.hourly)
+      Nov 26 03:01:01 prod-waybill-07 anacron[29110]: Anacron started on 2026-11-26
+      Nov 26 03:01:01 prod-waybill-07 anacron[29110]: Will run job `cron.daily' in 30 min.
+      Nov 26 03:01:01 prod-waybill-07 anacron[29110]: Jobs will be executed sequentially
+      Nov 26 03:31:01 prod-waybill-07 anacron[29110]: Job `cron.daily' started
+      Nov 26 03:31:01 prod-waybill-07 run-parts(/etc/cron.daily)[29355]: starting logrotate
+      Nov 26 03:33:48 prod-waybill-07 run-parts(/etc/cron.daily)[29561]: finished logrotate
+      Nov 26 03:33:48 prod-waybill-07 anacron[29110]: Job `cron.daily' terminated
+      Nov 26 04:01:01 prod-waybill-07 CROND[30017]: (root) CMD (run-parts /etc/cron.hourly)
+
+  - name: cat /var/lib/logrotate/logrotate.status
+    aliases: ["cat /var/lib/logrotate/*", "cat /var/lib/logrotate/status", "grep ** /var/lib/logrotate/logrotate.status"]
+    context: app
+    clue: rotate
+    output: |
+      logrotate state -- version 2
+      "/var/log/nginx/access.log" 2026-11-26-3:31:1
+      "/var/log/nginx/error.log" 2026-11-26-3:31:1
+      "/data/logs/waybill/waybill.log" 2026-11-26-3:31:2
+      "/var/log/mysql/mysqld.log" 2026-11-22-3:31:0
+      "/var/log/dnf.log" 2026-11-01-3:31:0
+
+  - name: cat /etc/logrotate.d/waybill
+    aliases: ["less /etc/logrotate.d/waybill", "more /etc/logrotate.d/waybill", "cat /etc/logrotate.d/waybill*"]
+    context: app
+    help: 看应用日志的轮转配置
+    clue: rotate
+    output: |
+      {{#if logrotate_fixed}}
+      /data/logs/waybill/*.log {
+          daily
+          rotate 7
+          maxsize 20G
+          missingok
+          notifempty
+          compress
+          delaycompress
+          copytruncate
+      }
+      {{else}}
+      /data/logs/waybill/*.log {
+          daily
+          rotate 7
+          missingok
+          notifempty
+          compress
+          delaycompress
+          create 0644 waybill waybill
+          sharedscripts
+          postrotate
+              # TODO: 通知应用重新打开日志文件（logback 不认 HUP，回头看看怎么弄）  -- 2024-03
+          endscript
+      }
+      （create 模式：把 waybill.log 改名成 waybill.log.1，再新建一个空的 waybill.log。可是 postrotate 里什么也没做——java 不会知道文件换了。）
+      {{/if}}
+
+  - name: ls /etc/logrotate.d
+    aliases: ["ls ** /etc/logrotate.d", "ls ** /etc/logrotate.d/", "ls /etc/logrotate.d/"]
+    context: app
+    output: "btmp  dnf  filebeat  mysql  nginx  sssd  waybill  wtmp"
+
+  - name: cat /etc/logrotate.conf
+    context: app
+    output: |
+      # see "man logrotate" for details
+      weekly
+      rotate 4
+      create
+      dateext
+      include /etc/logrotate.d
+
+  - name: vim /etc/logrotate.d/waybill
+    aliases: ["vi /etc/logrotate.d/waybill", "nano /etc/logrotate.d/waybill"]
+    context: app
+    help: 改日志轮转配置
+    variants:
+      - when: logrotate_fixed
+        output: "（已经改好了：copytruncate + maxsize 20G。你 :q 退出了。）"
+    tag: fix_logrotate
+    clue: rotate
+    output: |
+      （你删掉了 create 那行和空的 postrotate，加上 copytruncate——先拷贝再原地清空，java 手里的 fd 一直有效。）
+      （又顺手加了 maxsize 20G：哪怕再有人开 DEBUG，单个文件也不会一夜长到一百多 G。:wq）
+    do: [{ set: { logrotate_fixed: true } }]
+
+  - name: sed -i ** /etc/logrotate.d/waybill
+    context: app
+    variants:
+      - when: contains(input, 'copytruncate')
+        tag: fix_logrotate
+        output: ""
+        do: [{ set: { logrotate_fixed: true } }]
+    output: "（sed 跑完了。你 cat 了一眼，copytruncate 还是没有。）"
+
+  - name: logrotate -d /etc/logrotate.d/waybill
+    aliases: ["logrotate -d **", "logrotate -v -d **", "logrotate -dv **"]
+    context: app
+    clue: rotate
+    output: |
+      warning: logrotate in debug mode does nothing except printing debug messages!  Consider using verbose mode (-v) instead if this is not what you want.
+
+      reading config file /etc/logrotate.d/waybill
+      Reading state from file: /var/lib/logrotate/logrotate.status
+      Allocating hash table for state file, size 64 entries
+      Creating new state
+
+      Handling 1 logs
+
+      rotating pattern: /data/logs/waybill/*.log  after 1 days empty log files are not rotated, (7 rotations), old logs are removed
+      considering log /data/logs/waybill/waybill.log
+        Now: 2026-11-26 {{clock}}
+        Last rotated at 2026-11-26 03:31
+        log does not need rotating (log has been already rotated)
+      {{#if !logrotate_fixed}}
+      （上一次轮转是 03:31。配置里是 create，不是 copytruncate。）
+      {{/if}}
+
+  - name: logrotate -f /etc/logrotate.d/waybill
+    aliases: ["logrotate -f **", "logrotate -vf **", "logrotate --force **"]
+    context: app
+    variants:
+      - when: writing_deleted && newlog_gb < 0.001
+        output: |
+          （waybill.log 是 0 字节，notifempty，logrotate 什么都没做。java 写的那个文件已经没有名字了，logrotate 根本看不见它。）
+      - when: "!logrotate_fixed"
+        output: |
+          （logrotate 把 waybill.log 改名成 waybill.log.1，又新建了一个空的 waybill.log。java 继续往 waybill.log.1 里写——你亲手把 03:31 的事情重演了一遍。）
+    output: |
+      （copytruncate：拷贝了一份 waybill.log.1，然后把 waybill.log 原地清空。拷贝要先占一份同样大的空间，幸好现在盘够。）
+
+
+  # ---- 其他常见排查命令
+  - name: ls
+    aliases: [ls -l, ls -la, ls -al, ls -lah, ls -alh, ls ~]
+    context: app
+    output: |
+      {{#if contains(input, 'a')}}
+      total 16
+      drwx------  3 oncall oncall  95 Nov 26 04:12 .
+      drwxr-xr-x. 6 root   root    60 Jun 11  2025 ..
+      -rw-------  1 oncall oncall 812 Nov 16 10:58 .bash_history
+      -rw-r--r--  1 oncall oncall 231 Mar  3  2024 .bashrc
+      -rw-------  1 oncall oncall  61 Mar  3  2024 .my.cnf
+      drwx------  2 oncall oncall  29 Mar  3  2024 .ssh
+      {{/if}}
+
+  - name: cat /etc/os-release
+    aliases: ["cat /etc/redhat-release", "cat /etc/system-release"]
+    context: app
+    output: |
+      {{#if contains(input, 'os-release')}}
+      NAME="Rocky Linux"
+      VERSION="8.9 (Green Obsidian)"
+      ID="rocky"
+      ID_LIKE="rhel centos fedora"
+      VERSION_ID="8.9"
+      PRETTY_NAME="Rocky Linux 8.9 (Green Obsidian)"
+      {{else}}
+      Rocky Linux release 8.9 (Green Obsidian)
+      {{/if}}
+
+  - name: uname -a
+    aliases: ["uname", "uname -r", "uname **"]
+    context: app
+    output: "{{contains(input, '-r') ? '4.18.0-513.24.1.el8_9.x86_64' : (contains(input, '-a') ? 'Linux prod-waybill-07 4.18.0-513.24.1.el8_9.x86_64 #1 SMP Thu Apr 4 18:13:02 UTC 2024 x86_64 x86_64 x86_64 GNU/Linux' : 'Linux')}}"
+
+  - name: cat /etc/fstab
+    context: app
+    output: |
+      #
+      # /etc/fstab
+      # Created by anaconda on Sun Mar  3 09:41:22 2024
+      #
+      UUID=6a1c2f0e-4b7d-4a8e-9c31-2f5d7e9b0a14 /                       xfs     defaults        0 0
+      UUID=0f3b9d62-1e7a-4c55-8b2e-a4d1c6e7f902 /data                   xfs     defaults,noatime 0 0
+
+  - name: mount
+    aliases: ["mount -l", "mount **", "findmnt", "findmnt **"]
+    context: app
+    output: |
+      /dev/vda1 on / type xfs (rw,relatime,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota)
+      /dev/vdb on /data type xfs (rw,noatime,seclabel,attr2,inode64,logbufs=8,logbsize=32k,noquota)
+      tmpfs on /run/user/1001 type tmpfs (rw,nosuid,nodev,relatime,seclabel,size=3280844k,mode=700,uid=1001,gid=1001)
+
+  - name: lsblk
+    aliases: ["lsblk **", "fdisk -l", "blkid"]
+    context: app
+    output: |
+      NAME   MAJ:MIN RM  SIZE RO TYPE MOUNTPOINT
+      vda    253:0    0   50G  0 disk
+      └─vda1 253:1    0   50G  0 part /
+      vdb    253:16   0  200G  0 disk /data
+      （/data 是一块独立的 200G 数据盘。云盘在线扩容要走工单，白天才有人审批。）
+
+  - name: xfs_growfs /data
+    aliases: ["xfs_growfs **", "resize2fs **", "growpart **"]
+    context: app
+    output: |
+      meta-data=/dev/vdb               isize=512    agcount=4, agsize=13107200 blks
+      data     =                       bsize=4096   blocks=52428800, imaxpct=25
+      data blocks changed from 52428800 to 52428800
+      （块设备本身没扩，growfs 什么都没长出来。）
+
+  - name: ss -lntp
+    aliases: ["ss **", "ss", "netstat **", "netstat"]
+    context: app
+    output: |
+      State    Recv-Q   Send-Q     Local Address:Port      Peer Address:Port  Process
+      LISTEN   0        128              0.0.0.0:22             0.0.0.0:*      users:(("sshd",pid=1011,fd=3))
+      LISTEN   0        511              0.0.0.0:80             0.0.0.0:*      users:(("nginx",pid=1207,fd=6),("nginx",pid=1206,fd=6))
+      LISTEN   0        151            127.0.0.1:3306           0.0.0.0:*      users:(("mysqld",pid=1893,fd=33))
+      {{#if app_up}}
+      LISTEN   0        100                    *:8080                 *:*      users:(("java",pid={{java_pid}},fd=138))
+      LISTEN   0        100                    *:8081                 *:*      users:(("java",pid={{java_pid}},fd=139))
+      {{/if}}
+      LISTEN   0        128                    *:9100                 *:*      users:(("node_exporter",pid=988,fd=3))
+
+  - name: crontab -l
+    aliases: ["crontab -l **", "cat /etc/crontab", "ls /etc/cron.daily", "ls /etc/cron.daily/"]
+    context: app
+    output: |
+      {{#if contains(input, 'cron.daily')}}
+      logrotate  man-db.cron
+      {{else}}
+      {{#if contains(input, '/etc/crontab')}}
+      SHELL=/bin/bash
+      PATH=/sbin:/bin:/usr/sbin:/usr/bin
+      MAILTO=root
+      # （空的。每日任务走 anacron：/etc/anacrontab）
+      {{else}}
+      no crontab for oncall
+      {{/if}}
+      {{/if}}
+
+  - name: cat /etc/anacrontab
+    context: app
+    clue: rotate
+    output: |
+      # /etc/anacrontab: configuration file for anacron
+      SHELL=/bin/sh
+      PATH=/sbin:/bin:/usr/sbin:/usr/bin
+      MAILTO=root
+      # the maximal random delay added to the base delay of the jobs
+      RANDOM_DELAY=45
+      # the jobs will be started during the following hours only
+      START_HOURS_RANGE=3-22
+
+      #period in days   delay in minutes   job-identifier   command
+      1       5       cron.daily              nice run-parts /etc/cron.daily
+      7       25      cron.weekly             nice run-parts /etc/cron.weekly
+      @monthly 45     cron.monthly            nice run-parts /etc/cron.monthly
+
+  - name: tail /var/log/messages
+    aliases: ["tail ** /var/log/messages", "cat /var/log/messages", "less /var/log/messages", "grep ** /var/log/messages"]
+    context: app
+    variants:
+      - when: varlog_wiped
+        output: "tail: cannot open '/var/log/messages' for reading: No such file or directory"
+    output: |
+      Nov 26 03:31:01 prod-waybill-07 systemd[1]: Started Run anacron jobs.
+      Nov 26 03:33:48 prod-waybill-07 systemd[1]: anacron.service: Succeeded.
+      Nov 26 03:47:40 prod-waybill-07 systemd-logind[1009]: New session 8812 of user lixiao.
+      Nov 26 03:58:44 prod-waybill-07 systemd-logind[1009]: Session 8812 logged out. Waiting for processes to exit.
+      Nov 26 04:03:44 prod-waybill-07 filebeat[1422]: 2026-11-26T04:03:44.112+0800#011WARN#011[file_watcher]#011stat /data/logs/waybill/waybill.log.1: no such file or directory
+      Nov 26 {{clock}}:01 prod-waybill-07 node_exporter[988]: level=info msg="filesystem /data almost full" avail_bytes={{round(free_gb * 1073741824)}}
+
+  - name: ls /var/log
+    aliases: ["ls ** /var/log", "ls ** /var/log/", "ls /var/log/"]
+    context: app
+    output: |
+      {{#if varlog_wiped}}
+      {{else}}
+      anaconda  btmp  dnf.librepo.log  dnf.log  hawkey.log  lastlog  mysql   secure       tuned
+      audit     cron  dnf.rpm.log      filebeat journal     maillog  messages nginx  sssd  wtmp
+      {{/if}}
+
+  - name: ncdu /data
+    aliases: ["ncdu **", "ncdu"]
+    context: app
+    output: |
+      ncdu 1.18 ~ Use the arrow keys to navigate, press ? for help
+      --- /data -----------------------------------------------------
+         {{pad(h_mysql, 6)}} [##########] /mysql
+         {{pad(h_backup, 6)}} [####      ] /backup
+         {{pad(h_run, 6)}} [##        ] /waybill
+         {{pad(h_logs, 6)}} [#         ] /logs
+         {{pad(h_spool, 6)}} [          ] /spool
+         {{pad(h_tmp, 6)}} [          ] /tmp
+       Total disk usage: {{h_visible}}  Apparent size: {{h_visible}}  Items: 61
+      （ncdu 也只看得见有名字的文件。）
+
+  - name: jps
+    aliases: ["jps **"]
+    context: app
+    output: "{{app_up ? str(java_pid) + ' waybill-svc.jar' : ''}}\n{{40300 + minute}} Jps"
+
+  - name: java -version
+    aliases: ["java --version"]
+    context: app
+    output: |
+      openjdk version "11.0.22" 2024-01-16 LTS
+      OpenJDK Runtime Environment (Red_Hat-11.0.22.0.7-2) (build 11.0.22+7-LTS)
+      OpenJDK 64-Bit Server VM (Red_Hat-11.0.22.0.7-2) (build 11.0.22+7-LTS, mixed mode, sharing)
+
+  - name: jstack {pid}
+    aliases: ["jstack ** {pid}", "jcmd {pid} **"]
+    context: app
+    args: { pid: { type: int } }
+    output: |
+      {{pid}}: Unable to open socket file /proc/{{pid}}/root/tmp/.java_pid{{pid}}: target process {{pid}} doesn't respond within 10500ms or HotSpot VM not loaded
+      （jstack 要以 waybill 用户的身份跑：sudo -u waybill jstack。不过线程栈也不会告诉你磁盘去哪了。）
+
+  - name: systemctl status
+    aliases: ["systemctl", "systemctl list-units", "systemctl list-units **"]
+    context: app
+    output: |
+      ● prod-waybill-07
+          State: {{mysql_down || app_stopped ? 'degraded' : 'running'}}
+           Jobs: 0 queued
+         Failed: {{mysql_down ? 1 : 0}} units
+          Since: Wed 2026-04-29 03:11:40 CST; 6 months 27 days ago
+         CGroup: /
+                 ├─user.slice
+                 ├─init.scope
+                 └─system.slice
+                   ├─nginx.service
+                   ├─mysqld.service
+                   ├─waybill.service
+                   ├─filebeat.service
+                   └─sshd.service
+
+  - name: systemctl {verb} {unit}
+    context: app
+    args: { verb: {}, unit: {} }
+    output: "{{verb == 'status' ? 'Unit ' + unit + '.service could not be found.' : 'Failed to ' + verb + ' ' + unit + '.service: Unit ' + unit + '.service not found.'}}"
+
+  # ======================================================== 应用配置 & actuator
+  - name: ls /opt/waybill
+    aliases: ["ls ** /opt/waybill", "ls ** /opt/waybill/", "ls /opt/waybill/"]
+    context: app
+    output: |
+      {{#if contains(input, '-l')}}
+      total 95812
+      drwxr-xr-x 2 root root       59 Nov 25 14:19 config
+      drwxr-xr-x 2 root root     4096 Nov 17 20:31 lib
+      -r--r--r-- 1 root root 98112403 Nov 17 20:31 waybill-svc.jar
+      {{else}}
+      config  lib  waybill-svc.jar
+      {{/if}}
+
+  - name: ls /opt/waybill/config
+    aliases: ["ls ** /opt/waybill/config", "ls ** /opt/waybill/config/", "ls /opt/waybill/config/"]
+    context: app
+    output: |
+      {{#if contains(input, '-l')}}
+      total 12
+      -rw-r--r-- 1 root root 1893 {{config_debug ? 'Nov 25 14:19' : 'Nov 26 ' + clock}} application.yml
+      -rw-r--r-- 1 root root 2210 Jun 11  2025 application.yml.bak
+      -rw-r--r-- 1 root root 1407 Mar  3  2024 logback-spring.xml.unused
+      {{else}}
+      application.yml  application.yml.bak  logback-spring.xml.unused
+      {{/if}}
+
+  - name: cat /opt/waybill/config/application.yml
+    aliases: ["less /opt/waybill/config/application.yml", "more /opt/waybill/config/application.yml", "cat ** application.yml", "grep ** /opt/waybill/config/application.yml"]
+    context: app
+    help: 看应用配置
+    clue: debug
+    output: |
+      server:
+        port: 8080
+        tomcat:
+          threads:
+            max: 400
+      management:
+        server:
+          port: 8081
+        endpoints:
+          web:
+            exposure:
+              include: health,info,loggers,prometheus
+      spring:
+        datasource:
+          url: jdbc:mysql://127.0.0.1:3306/waybill?useSSL=false&serverTimezone=Asia/Shanghai
+          username: waybill
+          password: '******'
+          hikari:
+            maximum-pool-size: 64
+        kafka:
+          bootstrap-servers: kafka-hz-01:9092,kafka-hz-02:9092,kafka-hz-03:9092
+      waybill:
+        spool:
+          dir: /data/spool/waybill
+          segment-size: 128MB
+        route:
+          rules-refresh: 60s
+      logging:
+        file:
+          name: /data/logs/waybill/waybill.log
+        level:
+          root: INFO
+      {{#if config_debug}}
+          com.lanxing.waybill: DEBUG            # 临时排查 HZ03 格口错分，用完改回 INFO  -- wuhao 11-25
+          org.springframework.jdbc.core: DEBUG
+      {{else}}
+          com.lanxing.waybill: INFO
+      {{/if}}
+
+  - name: cat /opt/waybill/config/application.yml.bak
+    context: app
+    output: |
+      ……
+      logging:
+        file:
+          name: /data/logs/waybill/waybill.log
+        level:
+          root: INFO
+      （6 月份的备份。那时候日志级别还是 INFO。）
+
+  - name: vim /opt/waybill/config/application.yml
+    aliases: ["vi /opt/waybill/config/application.yml", "nano /opt/waybill/config/application.yml", "vim application.yml", "vi application.yml"]
+    context: app
+    help: 改应用配置
+    variants:
+      - when: "!config_debug"
+        output: "（日志级别已经是 INFO 了。你 :q 退出了。）"
+    tag: fix_config
+    clue: debug
+    output: |
+      （你把 com.lanxing.waybill: DEBUG 改回 INFO，删掉了 org.springframework.jdbc.core: DEBUG 那一行。:wq）
+      {{#if runtime_debug}}
+      （注意：正在跑的 java 不会重新读这个文件。要么重启，要么用 actuator 动态改。）
+      {{/if}}
+    do: [{ set: { config_debug: false } }]
+
+  - name: sed -i ** /opt/waybill/config/application.yml
+    aliases: ["sed -i ** application.yml"]
+    context: app
+    variants:
+      - when: contains(input, 'DEBUG') && contains(input, 'INFO')
+        tag: fix_config
+        output: |
+          {{#if runtime_debug}}
+          （配置文件改好了。正在跑的 java 不会重新读它。）
+          {{/if}}
+        do: [{ set: { config_debug: false } }]
+    output: "（sed 跑完了。你 grep 了一眼，DEBUG 还在。）"
+
+  - name: curl ** *actuator/loggers* **
+    aliases: ["curl *actuator/loggers*", "curl ** *actuator/loggers*"]
+    context: app
+    help: 查看/修改日志级别（Spring Boot Actuator）
+    requires:
+      when: app_up && contains(input, '8081')
+      else: "{{app_up ? '{\"timestamp\":\"2026-11-26T' + clock + ':00.000+08:00\",\"status\":404,\"error\":\"Not Found\",\"path\":\"/actuator/loggers\"}' : 'curl: (7) Failed to connect to localhost port 8081: Connection refused'}}"
+    variants:
+      # 修改
+      - when: (contains(input, 'POST') || contains(input, ' -d') || contains(input, '--data')) && (contains(input, 'DEBUG') || contains(input, 'TRACE'))
+        output: ""
+        do: [{ set: { runtime_debug: "contains(input, 'com.lanxing') ? true : runtime_debug" } }]
+      - when: (contains(input, 'POST') || contains(input, ' -d') || contains(input, '--data')) && contains(input, 'com.lanxing.waybill')
+        tag: fix_runtime
+        clue: debug
+        output: ""
+        do: [{ set: { runtime_debug: false } }]
+      - when: (contains(input, 'POST') || contains(input, ' -d') || contains(input, '--data')) && contains(input, 'org.springframework.jdbc')
+        output: ""
+        do: [{ set: { runtime_jdbc_debug: false } }]
+      - when: (contains(input, 'POST') || contains(input, ' -d') || contains(input, '--data')) && (contains(input, 'loggers/ROOT') || contains(input, 'loggers/root'))
+        tag: fix_root
+        output: ""
+      - when: contains(input, 'POST') || contains(input, ' -d') || contains(input, '--data')
+        output: ""
+      # 查询
+      - when: contains(input, 'com.lanxing.waybill')
+        clue: debug
+        output: '{"configuredLevel":"{{runtime_debug ? "DEBUG" : "INFO"}}","effectiveLevel":"{{runtime_debug ? "DEBUG" : "INFO"}}"}'
+      - when: contains(input, 'org.springframework.jdbc')
+        output: '{"configuredLevel":"{{runtime_jdbc_debug ? "DEBUG" : "INFO"}}","effectiveLevel":"{{runtime_jdbc_debug ? "DEBUG" : "INFO"}}"}'
+      - when: contains(input, 'loggers/ROOT') || contains(input, 'loggers/root')
+        output: '{"configuredLevel":"INFO","effectiveLevel":"INFO"}'
+    clue: debug
+    output: |
+      {"levels":["OFF","ERROR","WARN","INFO","DEBUG","TRACE"],"loggers":{"ROOT":{"configuredLevel":"INFO","effectiveLevel":"INFO"},"com":{"effectiveLevel":"INFO"},"com.lanxing":{"effectiveLevel":"INFO"},"com.lanxing.waybill":{"configuredLevel":"{{runtime_debug ? 'DEBUG' : 'INFO'}}","effectiveLevel":"{{runtime_debug ? 'DEBUG' : 'INFO'}}"},"com.lanxing.waybill.route":{"effectiveLevel":"{{runtime_debug ? 'DEBUG' : 'INFO'}}"},"com.lanxing.waybill.route.ChuteRouter":{"effectiveLevel":"{{runtime_debug ? 'DEBUG' : 'INFO'}}"},"com.lanxing.waybill.scan":{"effectiveLevel":"{{runtime_debug ? 'DEBUG' : 'INFO'}}"},"com.lanxing.waybill.spool":{"effectiveLevel":"{{runtime_debug ? 'DEBUG' : 'INFO'}}"},…,"org.springframework.jdbc.core":{"configuredLevel":"{{runtime_jdbc_debug ? 'DEBUG' : 'INFO'}}","effectiveLevel":"{{runtime_jdbc_debug ? 'DEBUG' : 'INFO'}}"},…}}
+      （输出很长，这里截了一段。）
+
+  - name: curl ** *actuator/health* **
+    aliases: ["curl *actuator/health*", "curl ** *actuator/health*", "curl *actuator*", "curl ** *actuator*"]
+    context: app
+    requires:
+      when: app_up && contains(input, '8081')
+      else: "{{app_up ? '{\"timestamp\":\"2026-11-26T' + clock + ':00.000+08:00\",\"status\":404,\"error\":\"Not Found\",\"path\":\"/actuator/health\"}' : 'curl: (7) Failed to connect to localhost port 8081: Connection refused'}}"
+    output: |
+      {"status":"{{error_rate > 0.05 ? 'DOWN' : 'UP'}}","components":{"db":{"status":"{{mysql_hang || mysql_down ? 'DOWN' : 'UP'}}","details":{"database":"MySQL","validationQuery":"isValid()"{{mysql_hang ? ',"error":"java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms."' : ''}}}},"diskSpace":{"status":"{{free_gb * 1024 < 10 ? 'DOWN' : 'UP'}}","details":{"total":214748364800,"free":{{round(free_gb * 1073741824)}},"threshold":10485760,"path":"/data/waybill/.","exists":true}},"kafka":{"status":"UP"},"ping":{"status":"UP"}}}
+
+  - name: curl ** *:8080* **
+    aliases: ["curl *:8080*", "curl ** *:8080*", "curl *:80/*", "curl localhost", "curl 127.0.0.1"]
+    context: app
+    output: |
+      {{#if !app_up}}
+      curl: (7) Failed to connect to localhost port 8080: Connection refused
+      {{else}}
+      {{#if error_rate > 0.5}}
+      {"timestamp":"2026-11-26T{{clock}}:07.118+08:00","status":500,"error":"Internal Server Error","path":"/api/scan/batch"}
+      {{else}}
+      {"timestamp":"2026-11-26T{{clock}}:07.118+08:00","status":405,"error":"Method Not Allowed","path":"/api/scan/batch"}
+      {{/if}}
+      {{/if}}
+
+  # ======================================================== 本机 MySQL
+  - name: mysql
+    aliases: ["mysql -uroot", "mysql -uroot -p", "mysql -u root -p", "mysql -u root", "mysql **"]
+    context: app
+    help: 连本机 MySQL
+    variants:
+      - when: mysql_down
+        output: "ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/var/lib/mysql/mysql.sock' (2)"
+    enter: mysql
+    output: |
+      Welcome to the MySQL monitor.  Commands end with ; or \g.
+      Your MySQL connection id is {{88213 + minute * 31}}
+      Server version: 8.0.36 MySQL Community Server - GPL
+
+      Copyright (c) 2000, 2024, Oracle and/or its affiliates.
+
+  - name: SHOW BINARY LOGS
+    aliases: [SHOW MASTER LOGS, SHOW BINARY LOGS **]
+    context: mysql
+    help: 列出 binlog
+    tag: saw_binlog
+    output: |
+      +------------------+------------+-----------+
+      | Log_name         | File_size  | Encrypted |
+      +------------------+------------+-----------+
+      {{#each i in range(binlog_first, 421)}}
+      | mysql-bin.000{{i}} | {{1073741824 + i * 37 % 4096}} | No        |
+      {{/each}}
+      | mysql-bin.000421 |  431122318 | No        |
+      +------------------+------------+-----------+
+      {{422 - binlog_first}} rows in set (0.00 sec)
+
+  - name: SHOW MASTER STATUS
+    aliases: [SHOW BINARY LOG STATUS]
+    context: mysql
+    output: |
+      +------------------+-----------+--------------+------------------+-------------------+
+      | File             | Position  | Binlog_Do_DB | Binlog_Ignore_DB | Executed_Gtid_Set |
+      +------------------+-----------+--------------+------------------+-------------------+
+      | mysql-bin.000421 | 431122318 |              |                  |                   |
+      +------------------+-----------+--------------+------------------+-------------------+
+      1 row in set (0.00 sec)
+
+  - name: SHOW PROCESSLIST
+    aliases: [SHOW FULL PROCESSLIST, "SELECT * FROM information_schema.processlist **"]
+    context: mysql
+    output: |
+      +-------+-----------------+-----------------+---------+-------------+---------+-----------------------------------------------------------------+------------------------------------+
+      | Id    | User            | Host            | db      | Command     | Time    | State                                                           | Info                               |
+      +-------+-----------------+-----------------+---------+-------------+---------+-----------------------------------------------------------------+------------------------------------+
+      |     5 | event_scheduler | localhost       | NULL    | Daemon      | 4729081 | Waiting on empty queue                                          | NULL                               |
+      |   812 | canal           | 10.0.6.31:51022 | NULL    | Binlog Dump | 4231877 | {{canal_broken ? 'Sending binlog event to replica' : 'Sending binlog event to replica'}}                                 | NULL                               |
+      {{#each i in range(6)}}
+      | {{88100 + i * 7}} | waybill         | localhost:{{41822 + i * 3}} | waybill | Query       | {{pad(str(disk_full ? 400 + i * 31 : i), 7)}} | {{disk_full ? 'waiting for handler commit                     ' : 'executing                                                      '}} | insert into scan_event (waybill_no |
+      {{/each}}
+      +-------+-----------------+-----------------+---------+-------------+---------+-----------------------------------------------------------------+------------------------------------+
+      {{#if disk_full}}
+      （写入都卡在 commit 上——binlog 和 redo 写不进磁盘。）
+      {{/if}}
+
+  - name: SHOW REPLICAS
+    aliases: [SHOW SLAVE HOSTS]
+    context: mysql
+    output: |
+      +-----------+------+------+-----------+--------------------------------------+
+      | Server_Id | Host | Port | Source_Id | Replica_UUID                         |
+      +-----------+------+------+-----------+--------------------------------------+
+      |      1201 |      | 3306 |         1 |                                      |
+      +-----------+------+------+-----------+--------------------------------------+
+      （server_id 1201 是 canal-01。它从哪个 binlog 读到哪了，得去 canal 那边看。）
+
+  - name: SHOW VARIABLES LIKE 'binlog_expire_logs_seconds'
+    aliases: ["SHOW VARIABLES LIKE **", "SHOW GLOBAL VARIABLES LIKE **", "SELECT @@binlog_expire_logs_seconds"]
+    context: mysql
+    output: |
+      +----------------------------+--------------------------------------+
+      | Variable_name              | Value                                |
+      +----------------------------+--------------------------------------+
+      | binlog_expire_logs_seconds | 604800                               |
+      | log_bin_basename           | /data/mysql/binlog/mysql-bin         |
+      | max_binlog_size            | 1073741824                           |
+      +----------------------------+--------------------------------------+
+
+  - name: PURGE BINARY LOGS TO mysql-bin.{n}
+    aliases: ["PURGE MASTER LOGS TO mysql-bin.{n}"]
+    context: mysql
+    args: { n: { type: int } }
+    variants:
+      - when: disk_full
+        output: "ERROR 3 (HY000): Error writing file '/data/mysql/binlog/mysql-bin.~rec~' (OS errno 28 - No space left on device)"
+      - when: n <= binlog_first
+        output: "Query OK, 0 rows affected (0.00 sec)"
+      - when: n > 421
+        output: "ERROR 1373 (HY000): Target log not found in binlog index"
+      - when: n > 417
+        tag: break_canal
+        output: "Query OK, 0 rows affected (0.21 sec)"
+        do:
+          - set: { binlog_first: n, canal_broken: true }
+    tag: purge_safe
+    output: "Query OK, 0 rows affected (0.19 sec)"
+    do: [{ set: { binlog_first: n } }]
+
+  - name: PURGE BINARY LOGS BEFORE ** INTERVAL {d} DAY
+    aliases: ["PURGE MASTER LOGS BEFORE ** INTERVAL {d} DAY", "PURGE BINARY LOGS BEFORE ** INTERVAL {d} DAY **"]
+    context: mysql
+    args: { d: { type: int } }
+    variants:
+      - when: disk_full
+        output: "ERROR 3 (HY000): Error writing file '/data/mysql/binlog/mysql-bin.~rec~' (OS errno 28 - No space left on device)"
+    output: "Query OK, 0 rows affected (0.20 sec)"
+    do:
+      - set: { purge_to: "clamp(floor(398 + (10332 + minute - d * 1440 - 360) / 440) + 1, binlog_first, 421)" }
+      - when: purge_to > 417 && !canal_broken
+        tag: break_canal
+        set: { canal_broken: true }
+      - when: purge_to <= 417 && purge_to > binlog_first
+        tag: purge_safe
+      - set: { binlog_first: purge_to }
+
+  - name: PURGE BINARY LOGS BEFORE 2026-11-{dd} **
+    aliases: ["PURGE MASTER LOGS BEFORE 2026-11-{dd} **", "PURGE BINARY LOGS BEFORE 2026-11-{dd}"]
+    context: mysql
+    args: { dd: { type: int } }
+    variants:
+      - when: disk_full
+        output: "ERROR 3 (HY000): Error writing file '/data/mysql/binlog/mysql-bin.~rec~' (OS errno 28 - No space left on device)"
+    output: "Query OK, 0 rows affected (0.20 sec)"
+    do:
+      - set: { purge_to: "clamp(floor(398 + ((dd - 19) * 1440 - 360) / 440) + 1, binlog_first, 421)" }
+      - when: purge_to > 417 && !canal_broken
+        tag: break_canal
+        set: { canal_broken: true }
+      - when: purge_to <= 417 && purge_to > binlog_first
+        tag: purge_safe
+      - set: { binlog_first: purge_to }
+
+  - name: PURGE **
+    context: mysql
+    hidden: true
+    output: "ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{{input}}' at line 1\n（PURGE BINARY LOGS TO 'mysql-bin.000xxx' 或 PURGE BINARY LOGS BEFORE NOW() - INTERVAL n DAY）"
+
+  - name: SHOW DATABASES
+    context: mysql
+    output: |
+      +--------------------+
+      | Database           |
+      +--------------------+
+      | information_schema |
+      | mysql              |
+      | performance_schema |
+      | sys                |
+      | waybill            |
+      +--------------------+
+
+  - name: USE {db}
+    context: mysql
+    args: { db: {} }
+    output: "Database changed"
+
+  - name: SELECT 1
+    context: mysql
+    output: "+---+\n| 1 |\n+---+\n| 1 |\n+---+\n1 row in set (0.00 sec)"
+
+  - name: SELECT
+    aliases: ["SELECT **"]
+    context: mysql
+    output: |
+      {{#if disk_full}}
+      （读请求还能返回，但等了好几秒。）
+      {{/if}}
+      Empty set ({{disk_full ? '3.41' : '0.00'}} sec)
+
+  - name: INSERT
+    aliases: ["INSERT **", "UPDATE **", "DELETE **", "CREATE **", "ALTER **"]
+    context: mysql
+    output: |
+      {{#if disk_full}}
+      （回车之后光标一直在闪……写入卡在等磁盘空间上。你按了 Ctrl+C。）
+      ^C -- sending "KILL QUERY" to server ...
+      ERROR 1317 (70100): Query execution was interrupted
+      {{else}}
+      ERROR 1142 (42000): 生产库，值班账号不允许改数据。
+      {{/if}}
+
+  - name: "**"
+    context: mysql
+    hidden: true
+    output: "ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{{input}}' at line 1"
+
+  # ======================================================== canal-01
+  - name: cat /home/admin/canal/conf/waybill/meta.dat
+    aliases: ["cat ** meta.dat", "less ** meta.dat"]
+    context: canal
+    help: 看 canal 消费位点
+    clue: canal
+    output: |
+      {"clientDatas":[{"clientIdentity":{"clientId":1001,"destination":"waybill","filter":""},"cursor":{"identity":{"slaveId":-1,"sourceAddress":{"address":"10.0.12.37","port":3306}},"postion":{"gtid":"","included":false,"journalName":"mysql-bin.000417","position":{{688213412 + minute * 91711}},"serverId":1,"timestamp":{{1795540000000 + minute * 9000}}}}}],"destination":"waybill"}
+      （canal 还在读 mysql-bin.000417——那是 11 月 25 日凌晨的 binlog。它落后了一天多。）
+
+  - name: tail -f /home/admin/canal/logs/waybill/waybill.log
+    aliases: ["tail ** waybill.log", "tail ** /home/admin/canal/logs/waybill/waybill.log", "cat /home/admin/canal/logs/waybill/waybill.log"]
+    context: canal
+    clue: canal
+    output: |
+      {{#if canal_broken}}
+      2026-11-26 {{clock}}:03.112 [destination = waybill , address = /10.0.12.37:3306 , EventParser] ERROR c.a.o.c.p.inbound.mysql.dbsync.DirectLogFetcher - I/O error while reading from client socket
+      java.io.IOException: Received error packet: errno = 1236, sqlstate = HY000 errmsg = Could not find first log file name in binary log index file
+      2026-11-26 {{clock}}:03.115 [destination = waybill , address = /10.0.12.37:3306 , EventParser] ERROR c.a.otter.canal.common.alarm.LogAlarmHandler - destination:waybill[java.io.IOException: Received error packet: errno = 1236 ... Could not find first log file name in binary log index file]
+      {{else}}
+      2026-11-26 {{clock}}:01.882 [destination = waybill , address = /10.0.12.37:3306 , EventParser] INFO  c.a.o.c.p.inbound.mysql.MysqlEventParser - batch sink to es slow: 1830ms, position mysql-bin.000417:{{688213412 + minute * 91711}}, delay 27h41m
+      {{/if}}
+
+  - name: ls
+    aliases: [ls -l, ls -la, ll]
+    context: canal
+    output: "canal.deployer-1.1.7  canal.adapter-1.1.7"
+
+  - name: df -h
+    aliases: [df, "df **"]
+    context: canal
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/vda1        50G   21G   30G  42% /
+      （canal 这台好好的。）
+
+  - name: top
+    aliases: ["htop", "top **"]
+    context: canal
+    output: |
+      top - {{clock}}:41 up 88 days,  1 user,  load average: 1.82, 1.77, 1.80
+      %Cpu(s): 21.3 us,  3.1 sy,  0.0 ni, 75.1 id
+      （canal 在拼命往 ES 写，但 ES 那边慢。）
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  full:
+    title: /data 写满了：No space left on device
+    detail: prod-waybill-07 的数据盘 /data 100%，扫描事件落盘失败（HTTP 500），本机 MySQL 也卡在 "Disk is full"。
+  du_mismatch:
+    title: df 和 du 对不上
+    detail: du 把 /data 下面的文件加起来不到 90G，df 却说 200G 全用满了。少掉的一百多 G 不属于任何一个还有名字的文件。
+  rotate_mystery:
+    title: waybill.log 是 0 字节
+    detail: 应用日志 waybill.log 从 03:31 起就是空的，waybill.log.1 也不见了——但 java 进程一直在处理请求。
+  deleted_fd:
+    title: 被删除但仍被打开的文件
+    detail: lsof +L1 / /proc/<pid>/fd 显示 java 的 fd 117 还开着 /data/logs/waybill/waybill.log.1 (deleted)，一百多 G。rm 只删掉了文件名，进程不关 fd，空间就不会释放。
+  who_rm:
+    title: 03:52 有人 rm 了 waybill.log.1
+    detail: 夜间巡检的实习生看到 /data 告警，以为 waybill.log.1 是轮转下来的旧日志，sudo rm -f 了它。
+  rotate:
+    title: logrotate 用的是 create，不是 copytruncate
+    detail: 03:31 logrotate 把 waybill.log 改名成 waybill.log.1，又建了个空的 waybill.log。java 手里的 fd 还指着老文件，于是继续往 .1 里写。
+  debug:
+    title: 日志级别被开成了 DEBUG
+    detail: 昨天 14:19 运单组改了 application.yml，把 com.lanxing.waybill 和 JdbcTemplate 设成 DEBUG，每次扫描约 4KB 日志，高峰期每秒 10MB。
+  canal:
+    title: canal 落后了一天多
+    detail: canal-01 还在读 mysql-bin.000417。在它之后的 binlog 一个都不能删。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 飞行模式·睡神
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上醒来，手机里有 {{boss_calls + 21}} 个未接来电，你已经被移出了值班群。
+      05:30 那班干线车只装了一半就开走了。阿强 20 分钟就找到了那个被删掉的日志文件，复盘会上他讲得很耐心。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 被拉进小黑屋
+    badge: "🚪"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了。他把阿强叫了起来。
+      阿强连上去敲了一行 lsof +L1，又敲了一行 : > /proc/{{java_pid}}/fd/117，前后不到三分钟。
+      你在旁边看着那 {{h_deleted}} 一下子回来了。
+
+  - id: spool_wiped
+    when: did('rm_spool')
+    title: 丢件制造机
+    badge: "📦"
+    rank: -3
+    comment: |
+      /data/spool 里是还没发到 Kafka 的扫描事件，runbook 里写了两个感叹号。
+      你删掉了 {{commas(lost_scans)}} 条到件记录：这些包裹在系统里「没到过」转运中心，早上的路由全错了，
+      有一车本该去杭州的件，开到了合肥。
+
+  - id: binlog_shredder
+    when: canal_broken
+    title: binlog 粉碎机
+    badge: "🧨"
+    rank: -2
+    comment: |
+      {{#if did('rm_binlog')}}
+      你直接 rm 了 binlog。MySQL 的 mysql-bin.index 里还记着它们，
+      而 canal 还在读 11 月 25 日的 mysql-bin.000417——它再也找不到下一个文件了。
+      {{else}}
+      你用了 PURGE，姿势是对的，但清过头了：canal 还在读 mysql-bin.000417，它落后了一天多。
+      {{/if}}
+      轨迹查询要从全量重新同步，大半天里客户看到的物流信息都停在昨天。
+      而真正占着空间的那 {{fixed(peak_deleted, 0)}}G，跟 binlog 一点关系都没有。
+
+  - id: wrong_restart
+    when: did('restart_mysql_full')
+    title: 重启了个寂寞
+    badge: "🔄"
+    rank: -2
+    comment: |
+      磁盘满着的时候重启 mysqld：InnoDB 启动要写 redo 和临时文件，写不进去，直接 Aborting。
+      本来只是写入卡住，这下连读也没了。MySQL 自己会每 60 秒重试一次——它本来只需要你腾出空间。
+
+  - id: fake_resolve
+    when: did('declare') && error_rate > 0.05
+    title: 口头释放空间
+    badge: "🗣️"
+    rank: -2
+    comment: |
+      你在群里宣布「已恢复」的时候，扫描上传失败率是 {{fixed(error_rate * 100, 1)}}%，/data 是 {{disk_pct_i}}%。
+      {{#if app_stopped}}
+      而且 waybill-svc 根本没在跑——kill 发的是 SIGTERM，退出码 143 在 SuccessExitStatus 里，systemd 觉得一切正常。
+      {{/if}}
+      张姐在群里回了一张巴枪屏幕的照片，上面写着「上传失败(500)」。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 天亮了，车走了
+    badge: "🌅"
+    rank: -2
+    comment: |
+      {{#if error_rate < 0.05}}
+      窗外天亮了。监控其实早就绿了，可你一直没在群里说一句「恢复了」。
+      张姐、老周和王总在群里等了一夜，没人知道现在到底能不能放心。
+      {{else}}
+      窗外天亮了，早班揽收的扫描涌了进来，事故还没结束。
+      {{/if}}
+      线上滞留的包裹最多时有 {{commas(round(peak_backlog))}} 件。
+      {{#if did('trucks_late')}}
+      05:30 那班干线车只装了一半就走了。
+      {{/if}}
+
+  - id: kill9
+    when: did('kill9')
+    title: kill -9 一把梭
+    badge: "🔪"
+    rank: -1
+    comment: |
+      kill -9 之后 fd 确实关了，空间确实回来了。
+      但 java 内存里那批还没落盘的扫描也跟着没了：{{commas(lost_scans)}} 件包裹巴枪显示「上传成功」，系统里却没有记录。
+      其实一行 : > /proc/21877/fd/117 就能把空间要回来，进程一秒都不用停。
+
+  - id: time_bomb
+    when: runtime_debug
+    title: 定时炸弹
+    badge: "💣"
+    rank: -1
+    comment: |
+      空间腾出来了，巴枪能传了。但 DEBUG 日志还在以每秒 {{fixed(log_mb_s, 1)}}MB 的速度写，
+      照这个速度，/data 会在 {{hhmm(252 + minute + fill_min)}} 左右再满一次。
+      {{#if !writing_deleted}}
+      这一次至少 du 看得见它了。
+      {{else}}
+      而且这一次，du 还是看不见它。
+      {{/if}}
+
+  - id: ghost
+    when: deleted_gb > 50 && !did('truncate')
+    title: 挤牙膏
+    badge: "🪥"
+    rank: -1
+    comment: |
+      你东删一点西删一点，凑出了 {{fixed(free_gb, 0)}}G 的空间，服务恢复了。
+      可真正占着磁盘的那个文件你一直没碰：java 手里还开着 {{h_deleted}} 的 waybill.log.1 (deleted)。
+      下次谁再看 df 和 du，还会对着那 {{h_deleted}} 发呆。
+
+  - id: fd_hunter
+    when: did('truncate') && !did('restart_peak') && !config_debug && logrotate_fixed && !did('wipe_varlog')
+    title: 句柄猎人
+    badge: "🏆"
+    rank: 1
+    good: true
+    comment: |
+      df 和 du 对不上的那一刻，你就知道该找谁了：lsof +L1，fd 117，{{fixed(peak_deleted, 0)}}G，(deleted)。
+      一行 : > /proc/21877/fd/117 把空间要了回来，分拣高峰里进程一秒都没停；
+      actuator 把日志级别改回 INFO，配置文件也改了，logrotate 换成了 copytruncate。
+      复盘文档的第一句是：「rm 删掉的是文件名，不是文件。」
+
+  - id: tourniquet
+    title: 止血大师
+    badge: "🩹"
+    rank: 0
+    good: true
+    comment: |
+      磁盘空了，巴枪能传了，DEBUG 也关了。
+      {{#if did('restart_peak')}}
+      不过你是在分拣高峰重启的服务，所有线停了一分钟——其实截断那个 fd 就行，进程不用停。
+      {{/if}}
+      {{#if config_debug}}
+      但 application.yml 里还写着 DEBUG：下次发布一重启，它就回来了。
+      {{/if}}
+      {{#if !logrotate_fixed}}
+      logrotate 还是 create 模式：只要 java 不重启，日志永远写在改了名的那个 .1 里，等下一个人把它当成「旧日志」删掉。
+      {{/if}}
+      {{#if did('wipe_varlog')}}
+      还有，/var/log 被你清空了。安全组下周约你喝茶。
+      {{/if}}
+
+report:
+  loss: loss
+  stats:
+    - { label: 磁盘 100% 持续, value: "{{full_minutes}} 分钟" }
+    - { label: 「已删除」文件峰值, value: "{{fixed(peak_deleted, 1)}} G" }
+    - { label: 线上滞留包裹峰值, value: "{{commas(round(peak_backlog))}} 件" }
+    - { label: 上传失败的扫描, value: "{{commas(round(failed_scans))}} 次" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+
+fallback:
+  - "-bash: {{cmd}}: command not found（你在慌乱中敲错了命令。）"
+  - "{{cmd}}: command not found（手在抖。深呼吸。）"
+  - "-bash: {{cmd}}: 未找到命令。凌晨四点的你，和白天的你不是同一个人。"
+  - "-bash: {{cmd}}: command not found（要不先看看 help？）"

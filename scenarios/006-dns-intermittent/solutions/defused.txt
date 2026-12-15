@@ -1,0 +1,8 @@
+# 停掉 Job、给 CronJob 加 ndots:2，但没有补 conntrack 和 CoreDNS 的容量
+# expect: defused
+kubectl get pods -n data -o wide
+kubectl describe cronjob geo-backfill -n data
+kubectl -n data delete job geo-backfill-29928600
+kubectl -n data patch cronjob geo-backfill -p '{"spec":{"jobTemplate":{"spec":{"template":{"spec":{"dnsConfig":{"options":[{"name":"ndots","value":"2"}]}}}}}}}'
+@wait 5
+incident resolve

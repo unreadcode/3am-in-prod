@@ -1,0 +1,9 @@
+# 把还没发出去的扫描事件删了
+# expect: spool_wiped
+ssh prod-waybill-07
+du -sh /data/*
+rm -rf /data/spool/waybill/*
+: > /proc/21877/fd/117
+curl -X POST localhost:8081/actuator/loggers/com.lanxing.waybill -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+@wait 3
+incident resolve

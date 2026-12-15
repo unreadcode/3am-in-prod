@@ -1,0 +1,8 @@
+# 在 redis-cli 里 FLUSHALL
+# expect: snow_on_snow
+redis-cli -c -h goods-redis-03
+flushall
+exit
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+@wait 10
+incident resolve

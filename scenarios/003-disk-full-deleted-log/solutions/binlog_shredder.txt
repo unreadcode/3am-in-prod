@@ -1,0 +1,9 @@
+# 看到 mysql 目录最大，直接 rm binlog
+# expect: binlog_shredder
+ssh prod-waybill-07
+du -sh /data/*
+rm -f /data/mysql/binlog/mysql-bin.0*
+: > /proc/21877/fd/117
+curl -X POST localhost:8081/actuator/loggers/com.lanxing.waybill -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+@wait 3
+incident resolve

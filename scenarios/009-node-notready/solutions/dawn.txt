@@ -1,0 +1,25 @@
+# 回滚了 fluent-bit（盘不再涨），一直在群里汇报，可始终没去清节点上已经堆下的缓冲
+# expect: dawn
+kubectl rollout undo ds/fluent-bit -n logging
+incident update 已回滚日志组件，观察中
+@wait 20
+incident update 还在排查 node-01 / node-02 的 DiskPressure
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位，有进展会同步
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20
+incident update 还在定位
+@wait 20

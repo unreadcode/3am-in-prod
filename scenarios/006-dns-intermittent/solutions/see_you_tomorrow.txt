@@ -1,0 +1,6 @@
+# 只删了正在跑的 Job，CronJob 原封不动
+# expect: see_you_tomorrow
+kubectl get pods -n data
+kubectl delete job geo-backfill-29928600 -n data
+@wait 5
+incident resolve

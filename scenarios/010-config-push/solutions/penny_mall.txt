@@ -1,0 +1,10 @@
+# 只发了一行 enabled 上去，rate 被整份覆盖没了 → 缺省 0 → 0.01 元购
+# expect: penny_mall
+kubectl logs deploy/promo-service -n prod
+curl -s 'http://nacos.prod.internal:8848/nacos/v1/cs/configs?dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod'
+curl -X POST 'http://nacos.prod.internal:8848/nacos/v1/cs/configs' -d 'dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod&content=promo.discount.enabled=true'
+@wait 3
+curl -s 'http://nacos.prod.internal:8848/nacos/v1/cs/configs?dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod'
+curl -X POST 'http://nacos.prod.internal:8848/nacos/v1/cs/configs' -d 'dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod&content=promo.discount.rate=0.9'
+@wait 3
+incident resolve

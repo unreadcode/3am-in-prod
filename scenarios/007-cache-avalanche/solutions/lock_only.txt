@@ -1,0 +1,7 @@
+# 只打开了互斥锁
+# expect: lock_only
+kubectl logs deploy/goods-api -n prod
+cfgctl get goods-api
+cfgctl set goods-api cache.rebuild.mutex.enabled true
+@wait 8
+incident resolve

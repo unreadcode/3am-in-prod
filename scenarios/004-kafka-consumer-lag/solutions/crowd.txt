@@ -1,0 +1,13 @@
+# 听实习生的扩到 50 个，然后才找到毒消息
+# expect: crowd
+kubectl scale deploy/order-sync --replicas=50 -n prod
+@wait 5
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync --members
+kubectl logs deploy/order-sync -n prod
+kafka-console-consumer.sh --bootstrap-server prod-kafka-01:9092 --topic order-events --partition 7 --offset 18961207 --max-messages 1
+kubectl rollout undo deploy/payment-service -n prod
+kubectl set env deploy/order-sync ORDER_SYNC_DLQ_ENABLED=true -n prod
+kubectl scale deploy/order-sync --replicas=12 -n prod
+incident update 打开了 DLQ，积压在消化
+@wait 15
+incident resolve

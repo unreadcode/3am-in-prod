@@ -1,0 +1,10 @@
+# 实习生说重启 CoreDNS，于是把 Pod 全删了
+# expect: dns_blackout
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl delete pod -n kube-system -l k8s-app=kube-dns
+@wait 3
+kubectl get pods -n data -o wide
+kubectl -n data delete job geo-backfill-29928600
+kubectl -n data edit cronjob geo-backfill
+@wait 5
+incident resolve

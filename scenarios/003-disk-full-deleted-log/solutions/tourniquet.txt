@@ -1,0 +1,9 @@
+# 改了配置，高峰期直接重启
+# expect: tourniquet
+ssh prod-waybill-07
+df -h
+cat /opt/waybill/config/application.yml
+vim /opt/waybill/config/application.yml
+systemctl restart waybill
+@wait 3
+incident resolve

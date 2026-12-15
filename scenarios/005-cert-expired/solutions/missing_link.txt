@@ -1,0 +1,6 @@
+# 通配符证书只传了叶子，没有中间证书
+# expect: missing_link
+cd certs/star.example-shop.com
+kubectl create secret tls api-example-shop-com-tls --cert=star_example-shop_com.crt --key=star_example-shop_com.key -n prod --dry-run=client -o yaml | kubectl apply -f -
+@wait 3
+incident resolve

@@ -1,0 +1,7 @@
+# 截断了 fd，但 DEBUG 还开着
+# expect: time_bomb
+ssh prod-waybill-07
+lsof +L1
+: > /proc/21877/fd/117
+@wait 3
+incident resolve

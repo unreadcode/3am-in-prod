@@ -1,0 +1,10 @@
+# 听实习生的：机器 32G，maxmemory 调到 30G。撑了一阵，下一次 BGSAVE fork 时被 OOM Killer 杀掉
+# expect: oom_killed
+redis-cli -h prod-redis-01
+config set maxmemory 30gb
+exit
+incident update 已经把 Redis 内存上限调大，写入恢复
+@wait 70
+redis-cli -h prod-redis-01 --scan --pattern 'item:null:*' | xargs -L 1000 redis-cli -h prod-redis-01 unlink
+@wait 3
+incident resolve

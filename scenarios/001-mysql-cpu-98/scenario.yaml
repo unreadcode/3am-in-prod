@@ -1,0 +1,1411 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 第一关：03:17 MySQL CPU 98%
+#
+# 隐藏根因：上周五（03-13）DBA 跑了一个「清理冗余索引」的迁移，误删了 orders.idx_created_at。
+# 每天 03:00 的报表任务 daily_report.sh 按 9 个大区并行统计昨日订单，没了索引变成全表扫描（4800 万行）。
+# 脚本用 `timeout 300 mysql ...` 跑 SQL，5 分钟没跑完就重试（最多 10 次）——
+# 但客户端超时并不会取消服务端的查询，于是每 5 分钟就多 9 条慢查询，CPU 和连接越堆越满。
+#
+# 正确姿势：找到慢查询 → 找到报表任务并停掉重试 → KILL 残留查询 → 服务恢复 →
+#           EXPLAIN 发现全表扫描 → 确认索引被删 → 等慢查询清空后在线补索引。
+# 主要的坑：重启 MySQL（任务重试后复发、丢事务）、扩容 API（连接数打满甚至 OOM）、
+#           慢查询还在跑就 ALTER TABLE（元数据锁把全站卡死）、ALGORITHM=COPY（锁表）。
+
+schema_version: 1
+id: mysql-cpu-98
+title: "03:17 MySQL CPU 98%"
+summary: 凌晨三点，订单库 CPU 打满，接口全部超时。客服群炸了，老板在打电话。
+authors: [unreadcode]
+difficulty: 2
+domain: database
+tags: [MySQL, cron, 慢查询, 索引]
+
+teaser:
+  date: 3月17日 星期二
+  notifications:
+    - { app: 告警中心, time: "03:05", title: "[P0] prod-mysql-01", text: CPU 98%，已持续 12 分钟 }
+    - { app: 告警中心, time: "03:09", title: "[P0] order-api", text: 平均响应 32s，错误率 73% }
+    - { app: 【P0】订单服务故障应急群, time: "03:14", title: Lily, text: "@值班 下单页面一直转圈圈，已经有 60 多个用户进线了" }
+    - { app: 电话, time: "03:16", title: 王总, text: 未接来电（3） }
+
+clock:
+  start: "03:17"
+  already_elapsed: 12      # 03:05 开始告警，你 03:17 才醒
+  max_minutes: 240
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P0] prod-mysql-01  CPU {{fixed(db_cpu, 1)}}%  已持续 12 分钟
+  [P0] order-api      平均响应 {{fixed(latency_ms / 1000, 1)}}s  错误率 {{fixed(error_rate * 100, 1)}}%
+
+  手机在床头疯狂震动。你眯着眼看了一下时间：03:17。
+  你是本周的值班工程师。你摸黑打开电脑，连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】订单服务故障应急群"
+  me: 值班工程师（你）
+  # 头像不写就用名字生成文字头像（和钉钉、飞书一样）。
+  # 也可以写外链 avatar: https://...，或者把图片放进本目录的 assets/，写 avatar: assets/boss.png
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: Lily, title: 客服主管 }
+    pm:     { name: Kevin, title: 产品经理 }
+    intern: { name: 小李, title: 实习生 }
+    dba:    { name: 老张, title: DBA }
+    sre:    { name: 阿强, title: SRE }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  report_queries:    { init: 36, min: 0, doc: 正在 MySQL 里跑的报表慢查询条数 }
+  qid_lo:            { init: 9100, doc: 慢查询线程 id 下界（KILL 用） }
+  done_now:          { init: 0, doc: 本分钟自然跑完的慢查询数（临时变量） }
+  job_attempts:      { init: 4, doc: 报表任务已经尝试了几次（03:00 起每 5 分钟一次） }
+  next_attempt:      { init: 3, doc: 下一次重试在第几分钟 }
+  api_instances:     { init: 4, min: 0, max: 50 }
+  app_conns:         { init: 160, min: 0, doc: order-api 占用的数据库连接 }
+  max_connections:   { init: 300, min: 50, max: 5000 }
+  qps:               { init: 340, min: 0 }
+  conn_full_minutes: { init: 0 }
+  mdl_minutes:       { init: 0, doc: 元数据锁把全站卡住的累计分钟 }
+  healthy_minutes:   { init: 0 }
+  ost_progress:      { init: 0, min: 0, max: 100 }
+  kills:             { init: 0, doc: 累计 KILL 掉的慢查询 }
+  peak_queries:      { init: 36 }
+  boss_patience:     { init: 100, min: 0, max: 100 }
+  cs_anger:          { init: 50, min: 0, max: 100 }
+  boss_calls:        { init: 0 }
+  loss:              { init: 58000, doc: 你醒来之前的 12 分钟已经损失了这么多 }
+
+flags:
+  job_running: true      # daily_report.sh 的重试循环还活着
+  cron_enabled: true     # 明天 03:00 还会再跑
+  index_missing: true
+  index_building: false
+  mysql_down: false
+  mdl_blocked: false     # ALTER 在等元数据锁，orders 表的读写全部排队
+  table_locked: false    # ALGORITHM=COPY 锁表
+  ost_running: false     # gh-ost / pt-osc 在跑
+  wrong_index: false
+
+derived:
+  rq: round(report_queries)
+  base_qps: "320 + max(0, hour - 6) * 900"
+  app_cap: api_instances * 40
+  conn_demand: "mysql_down ? 0 : rq + app_conns + 18"
+  conn_full: "!mysql_down && conn_demand > max_connections"
+  db_conns: min(conn_demand, max_connections)
+  db_load: >-
+    mysql_down ? 0 :
+    4 + report_queries * 2.4 + app_conns * 0.05 + qps / 80
+    + (index_building ? 18 : 0) + (ost_running && rq == 0 ? 10 : 0)
+  db_cpu: "mysql_down ? 0 : clamp(db_load + noise(1.2), 1, 99.7)"
+  latency_ms: >-
+    mysql_down ? 800 :
+    (mdl_blocked || table_locked) ? 50000 :
+    clamp(35 + 32000 * pow(max(0, db_load - 50) / 52, 3), 30, 60000)
+  error_rate: >-
+    mysql_down ? 1 :
+    (mdl_blocked || table_locked) ? 0.97 :
+    clamp(max(0, latency_ms - 4000) / 40000 + (conn_full ? 0.45 : 0), 0, 1)
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  - id: report-job-retry
+    when: job_running && minute >= next_attempt
+    do:
+      - when: job_attempts >= 10
+        set: { job_running: false }
+        alert: { level: p2, text: "[report-worker-01] daily_report.sh FAILED after 10 attempts" }
+      - when: job_running
+        add: { job_attempts: 1 }
+        set: { next_attempt: minute + 5 }
+        tag: job_retry
+      - when: job_running && !mysql_down && index_missing
+        add: { report_queries: 9 }
+      - when: job_running && !mysql_down && !index_missing
+        set: { job_running: false }
+        chat: { from: system, text: "[report-worker-01] daily_report.sh 第 {{job_attempts}} 次尝试：SUCCESS，耗时 41s" }
+
+  - id: slow-queries-finish
+    when: "!mysql_down && report_queries >= 1"
+    do:
+      - set: { done_now: "floor(report_queries / 45 + rand(0, 1))" }
+      - add: { report_queries: -done_now, qid_lo: done_now }
+
+  - id: traffic
+    do:
+      - set:
+          app_conns: "mysql_down ? 0 : min(app_cap, qps * latency_ms / 1000 * 0.6 + 8)"
+          qps: "base_qps * (1 + error_rate * 0.5) + noise(12)"
+          peak_queries: max(peak_queries, rq)
+      - set:
+          conn_full_minutes: "conn_full ? conn_full_minutes + 1 : 0"
+          healthy_minutes: "error_rate < 0.01 ? healthy_minutes + 1 : 0"
+          mdl_minutes: "mdl_blocked || table_locked ? mdl_minutes + 1 : mdl_minutes"
+
+  - id: oom
+    when: conn_full_minutes >= 5 && !mysql_down
+    do:
+      - set:
+          mysql_down: true
+          mdl_blocked: false
+          index_building: false
+          conn_full_minutes: 0
+          qid_lo: qid_lo + rq
+          report_queries: 0
+        add: { loss: 45000 }
+        tag: oom_crash
+        alert: { level: p0, text: "[prod-mysql-01] mysqld 被 OOM Killer 杀掉了（Out of memory: Killed process 2231）" }
+      - after: 5
+        do:
+          - set: { mysql_down: false }
+            alert: { level: resolved, text: "[prod-mysql-01] mysqld 崩溃恢复完成，重新接受连接" }
+
+  - id: online-schema-change
+    when: ost_running
+    do:
+      - when: rq == 0
+        add: { ost_progress: 7 }
+      - when: ost_progress >= 100
+        set: { ost_running: false, index_missing: false }
+        alert: { level: resolved, text: "[gh-ost] orders 表迁移完成，idx_created_at 已创建" }
+
+  - id: bleeding
+    do:
+      - add:
+          loss: base_qps * error_rate * 22
+          boss_patience: -error_rate * 0.6
+          cs_anger: error_rate * 2.2 - 0.8
+      # 老板最受不了的不是故障，是没有消息
+      - when: minute > 20 && since('status_update') > 25 && error_rate > 0.05
+        add: { boss_patience: -0.8 }
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p0, text: "[prod-mysql-01] CPU {{fixed(db_cpu, 1)}}% 已持续 12 分钟" }
+  - at: 0
+    alert: { level: p0, text: "[order-api] 平均响应 {{fixed(latency_ms / 1000, 1)}}s，错误率 {{fixed(error_rate * 100, 0)}}%" }
+  - at: 0
+    chat: { from: cs, text: "@值班 下单页面一直转圈圈，已经有 60 多个用户进线了 😭" }
+  - at: 1
+    chat: { from: pm, text: "App 首页也打不开了，能不能先挂个维护公告？" }
+  - at: 3
+    chat: { from: boss, text: "@值班 什么情况？多久能好？" }
+  - at: 5
+    chat: { from: intern, text: "哥，要不重启一下数据库试试？我上次本地就是这么好的 😂" }
+  - at: 8
+    when: error_rate > 0.2
+    chat: { from: cs, text: "工单已经 300+ 了，有用户说要去 12315 投诉" }
+  - at: 11
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 14
+    when: error_rate > 0.2 && !did('scale_up')
+    chat: { from: intern, text: "我看 order-api 的 Pod CPU 才 15%，要不扩几台？人多力量大嘛" }
+  - at: 18
+    when: error_rate > 0.2
+    chat: { from: pm, text: "竞品群里已经有人截图我们挂了……" }
+  - at: 22
+    when: error_rate > 0.2
+    chat: { from: boss, text: "给我一个 ETA。现在、立刻。" }
+    do: [{ add: { boss_patience: -5 } }]
+  - at: 26
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 32
+    when: "!found('migration') && index_missing"
+    chat:
+      from: dba
+      text: "刚下高铁看到消息……慢查询的话看看 processlist？对了，上周五我们跑过一次清理冗余索引的迁移，不知道有没有关系"
+  - at: 45
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && error_rate > 0.05
+    chat: { from: boss, text: "半个小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我现在就把阿强叫起来。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "我已经把 CEO 拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: restart-false-hope
+    when: did('restart_mysql') && !mysql_down && error_rate < 0.05 && since('restart_mysql') <= 6
+    chat: { from: cs, text: "好了好了！用户说能下单了 🎉" }
+  - id: restart-relapse
+    when: did('restart_mysql') && error_rate > 0.3 && since('restart_mysql') > 6
+    chat: { from: cs, text: "？？？怎么又不行了，刚才不是好了吗" }
+  - id: restart-dup-charge
+    when: since('restart_mysql') == 4
+    chat: { from: cs, text: "有用户说付款成功了订单却显示未支付……是不是刚才那下有事务丢了？" }
+  - id: scale-worse
+    when: since('scale_up') == 2 && conn_full
+    chat: { from: intern, text: "哥扩容了吗？我这边怎么感觉更慢了…… 日志里全是 Too many connections" }
+  - id: oom-boss
+    when: did('oom_crash')
+    chat: { from: boss, text: "数据库直接挂了？？？谁动的？" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: mdl-panic
+    when: mdl_blocked && mdl_minutes >= 1
+    chat: { from: cs, text: "现在是 100% 失败了！！刚才好歹还能偶尔成功一单！！" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: mdl-boss
+    when: (mdl_blocked || table_locked) && mdl_minutes >= 3
+    chat: { from: boss, text: "你刚才到底干了什么？？" }
+  - id: recovered-alert
+    when: healthy_minutes == 2
+    once: false
+    cooldown: 20
+    alert: { level: resolved, text: "[order-api] 错误率 {{fixed(error_rate * 100, 2)}}%，平均响应 {{fixed(latency_ms, 0)}}ms，告警已恢复" }
+  - id: relapse-alert
+    when: did('job_retry') && !mysql_down && error_rate > 0.3 && minute > 5
+    once: false
+    cooldown: 15
+    alert: { level: p0, text: "[order-api] 错误率 {{fixed(error_rate * 100, 0)}}%，平均响应 {{fixed(latency_ms / 1000, 1)}}s" }
+  - id: recovered-hint
+    when: healthy_minutes >= 3 && !did('declare')
+    chat: { from: boss, text: "监控看着好了？好了就在群里发个通报（incident resolve），然后写复盘。" }
+  - id: morning
+    when: hour >= 7 && error_rate > 0.1
+    alert: { level: p1, text: "[order-api] 早高峰流量上涨：{{fixed(qps, 0)}} QPS" }
+  - id: job-success-cron
+    when: "!job_running && !index_missing && cron_enabled"
+    chat: { from: dba, text: "索引补回来了的话，明天的报表任务应该就正常了，crontab 可以不动。" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: cpu, label: MySQL CPU, value: db_cpu, unit: "%", max: 100, warn: 70, crit: 90, decimals: 1 }
+  - { id: latency, label: 接口平均响应, value: latency_ms / 1000, unit: s, warn: 1, crit: 5, decimals: 2 }
+  - { id: errors, label: 接口错误率, value: error_rate * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: conns, label: MySQL 连接数, value: db_conns, max: 400, warn: 240, crit: 300 }
+  - { id: qps, label: 订单接口 QPS, value: qps }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 客服群怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  db:
+    prompt: "oncall@prod-mysql-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-mysql-01 closed."
+  worker:
+    prompt: "oncall@report-worker-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to report-worker-01 closed."
+  mysql:
+    prompt: "mysql> "
+    sql: true
+    exit_to: jump
+  mysql_blocked:
+    prompt: ""
+    sql: true
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: |
+      你在群里发了一条消息：【已恢复】订单服务已恢复正常，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和客服
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 8
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧修。" }
+            add: { boss_patience: -3 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 8, cs_anger: -6 }
+      - when: rq > 0 && found('processlist')
+        chat: { from: boss, text: "好，有进展就行。抓紧。" }
+
+  - name: incident
+    context: "*"
+    usage: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: "你打开了飞行模式，把手机扣在床头，翻身睡了过去。世界清静了。"
+    do:
+      - skip: 163
+      - after: 163
+        do: [{ finish: airplane }]
+
+  - name: date
+    context: "*"
+    output: "Tue Mar 17 {{clock}}:{{zpad(minute * 7 % 60, 2)}} CST 2026"
+
+  - name: whoami
+    context: "*"
+    output: oncall
+
+  # ======================================================== 跳板机
+  - name: ls
+    aliases: [ls -l, ls -la, ls -al, ll, ls ~]
+    output: "runbook.md  scripts/  .bash_history"
+
+  - name: cat runbook.md
+    aliases: ["cat ~/runbook.md", "less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*"]
+    help: 值班手册
+    output: |
+      # 订单服务值班手册（最后更新：2024-11，作者已离职）
+
+      ## 机器
+      - prod-mysql-01      订单主库（MySQL 8.0，64C 256G）
+      - report-worker-01   离线任务机（报表、对账，crontab 调度）
+      - order-api          K8s 上的订单服务，namespace=prod
+
+      ## 常用操作
+      - 看库：mysql -h prod-mysql-01 -uroot -p    （密码在 1Password，你已经配好了 ~/.my.cnf）
+      - 登机器：ssh <host>
+      - 看服务：kubectl get pods -n prod / kubectl logs deploy/order-api -n prod
+      - 批量杀查询：pt-kill（慎用）
+      - 改表结构：白天找 DBA，高峰期禁止 DDL
+
+      ## 事故沟通
+      - 每 10~15 分钟在群里同步一次进展：incident update <消息>
+      - 恢复后宣布：incident resolve
+
+  - name: cat /etc/hosts
+    output: |
+      127.0.0.1   localhost
+      10.0.3.21   prod-mysql-01
+      10.0.3.22   prod-mysql-02   # 从库，已下线
+      10.0.5.40   report-worker-01
+
+  - name: cat .bash_history
+    aliases: [cat ~/.bash_history]
+    output: |
+      ssh report-worker-01
+      crontab -l
+      mysql -h prod-mysql-01 -uroot -p
+      kubectl get pods -n prod
+      git push -f origin master
+      rm -rf /tmp/*
+
+  - name: ssh prod-mysql-01
+    aliases: ["ssh * prod-mysql-01", "ssh *@prod-mysql-01", "ssh 10.0.3.21"]
+    enter: db
+    help: 登录数据库机器
+    output: "Last login: Fri Mar 13 22:38:51 2026 from jump-01"
+
+  - name: ssh report-worker-01
+    aliases: ["ssh * report-worker-01", "ssh *@report-worker-01", "ssh 10.0.5.40"]
+    enter: worker
+    output: "Last login: Wed Jan  7 15:02:11 2026 from 10.0.1.88"
+
+  - name: ssh {host}
+    args: { host: {} }
+    output: "ssh: Could not resolve hostname {{host}}: nodename nor servname provided, or not known"
+
+  - name: ping prod-mysql-01
+    aliases: ["ping ** prod-mysql-01", "ping 10.0.3.21"]
+    output: |
+      PING prod-mysql-01 (10.0.3.21): 56 data bytes
+      64 bytes from 10.0.3.21: icmp_seq=0 ttl=63 time=0.412 ms
+      64 bytes from 10.0.3.21: icmp_seq=1 ttl=63 time=0.388 ms
+      ^C
+      （网络是通的。）
+
+  - name: mysql -h prod-mysql-01 -uroot -p
+    aliases:
+      - mysql
+      - mysql ** prod-mysql-01 **
+      - mysql ** 10.0.3.21 **
+      - mysql -h prod-mysql-01
+      - mysql -uroot -p
+    help: 连接订单主库
+    variants:
+      - when: mysql_down
+        output: "ERROR 2003 (HY000): Can't connect to MySQL server on 'prod-mysql-01:3306' (111)"
+      - when: conn_full
+        output: |
+          ERROR 1040 (HY000): Too many connections
+          （root 本来有一个保留连接，但被监控 agent 用 root 占着。）
+    enter: mysql
+    output: |
+      Welcome to the MySQL monitor.  Commands end with ; or \g.
+      Your MySQL connection id is {{qid_lo + rq + 3021}}
+      Server version: 8.0.36 MySQL Community Server - GPL
+
+      mysql> use trade;
+      Database changed
+
+  - name: kubectl get pods -n prod
+    aliases: ["kubectl get pods", "kubectl get po **", "kubectl get pods **", "kubectl get pod **"]
+    help: 查看订单服务的 Pod
+    output: |
+      NAME                          READY   STATUS    RESTARTS   AGE
+      {{#each i in range(api_instances)}}
+      order-api-7d9f8b6c4d-{{str(10007 + i * 7919 % 89989)}}   1/1     Running   0          {{i < 4 ? '13d' : '2m'}}
+      {{/each}}
+      payment-api-5b7c9d8f6-x2k9p   1/1     Running   0          13d
+      user-api-6c8d7e9f5-m3n7q      1/1     Running   0          13d
+
+  - name: kubectl logs deploy/order-api -n prod
+    aliases: ["kubectl logs **", "kubectl logs"]
+    help: 看订单服务日志
+    variants:
+      - when: mysql_down
+        output: |
+          {{clock}}:12.103 ERROR [http-nio-8080-exec-87] c.z.h.p.HikariPool : HikariPool-1 - Exception during pool initialization.
+          com.mysql.cj.jdbc.exceptions.CommunicationsException: Communications link failure
+          {{clock}}:12.441 ERROR [http-nio-8080-exec-91] o.a.c.c.C.[dispatcherServlet] : Servlet.service() threw exception
+      - when: conn_full
+        output: |
+          {{clock}}:31.512 ERROR [http-nio-8080-exec-203] c.z.h.p.HikariPool : HikariPool-1 - Exception during pool initialization.
+          java.sql.SQLNonTransientConnectionException: Data source rejected establishment of connection,  message from server: "Too many connections"
+          {{clock}}:31.517 ERROR [http-nio-8080-exec-199] c.z.h.p.HikariPool : HikariPool-1 - Exception during pool initialization.
+          java.sql.SQLNonTransientConnectionException: Data source rejected establishment of connection,  message from server: "Too many connections"
+      - when: mdl_blocked || table_locked
+        output: |
+          {{clock}}:44.020 WARN  [http-nio-8080-exec-12] c.o.order.OrderService : createOrder took 50001ms
+          {{clock}}:44.021 ERROR [http-nio-8080-exec-12] c.o.order.OrderController : java.net.SocketTimeoutException: Read timed out
+          （所有涉及 orders 表的请求都卡住了。）
+      - when: error_rate > 0.05
+        output: |
+          {{clock}}:08.771 WARN  [http-nio-8080-exec-41] c.z.h.p.HikariPool : HikariPool-1 - Connection is not available, request timed out after 30000ms.
+          {{clock}}:08.772 ERROR [http-nio-8080-exec-41] c.o.order.OrderController : createOrder failed: CannotGetJdbcConnectionException
+          {{clock}}:09.104 WARN  [http-nio-8080-exec-17] c.o.order.OrderService : SELECT ... FROM orders WHERE user_id=? took {{fixed(latency_ms, 0)}}ms
+          （连接池全在等数据库。应用本身没问题，问题在库上。）
+    output: |
+      {{clock}}:02.118 INFO  [http-nio-8080-exec-3] c.o.order.OrderController : POST /api/orders 200 {{fixed(latency_ms, 0)}}ms
+      {{clock}}:02.390 INFO  [http-nio-8080-exec-9] c.o.order.OrderController : GET /api/orders/7731023 200 {{fixed(latency_ms * 0.6, 0)}}ms
+
+  - name: kubectl scale deploy/order-api --replicas={n}
+    aliases:
+      - kubectl scale ** --replicas={n} **
+      - kubectl scale ** --replicas {n} **
+    help: 扩缩容订单服务
+    usage: "用法：kubectl scale deploy/order-api --replicas=<数量> -n prod"
+    args: { n: { type: int } }
+    requires:
+      when: contains(input, 'order-api') && n >= 0 && n <= 50
+      else: 'Error from server (NotFound): deployments.apps "{{input}}" not found（或者副本数不合理）'
+    variants:
+      - when: n > api_instances
+        tag: scale_up
+        output: "deployment.apps/order-api scaled（{{api_instances}} → {{n}}）"
+        do: [{ set: { api_instances: n } }]
+      - when: n == 0
+        tag: scale_zero
+        output: "deployment.apps/order-api scaled（{{api_instances}} → 0）\n（这下数据库确实没压力了。用户也没法下单了。）"
+        do: [{ set: { api_instances: 0 } }]
+    output: "deployment.apps/order-api scaled（{{api_instances}} → {{n}}）"
+    do: [{ set: { api_instances: n } }]
+
+  - name: kubectl rollout restart deploy/order-api -n prod
+    aliases: ["kubectl rollout restart **"]
+    tag: restart_app
+    output: |
+      deployment.apps/order-api restarted
+      （Pod 一个个重建，连接池重新建立……然后又被数据库拖住了。）
+    do:
+      - set: { app_conns: 0 }
+        add: { loss: 8000 }
+
+  - name: pt-kill
+    aliases: ["pt-kill **"]
+    help: 批量杀 MySQL 查询（Percona Toolkit）
+    variants:
+      - when: "!contains(input, '--match') && !contains(input, '--busy-time')"
+        output: "pt-kill: No --match or --ignore options specified, refusing to kill everything. 至少指定一个 --match-* 条件。"
+      - when: mysql_down
+        output: "DBI connect failed: Can't connect to MySQL server on 'prod-mysql-01' (111)"
+      - when: contains(input, '--kill') && (contains(input, 'report') || contains(input, '--busy-time')) && rq > 0
+        tag: kill_batch
+        output: |
+          {{#each i in range(min(rq, 6))}}
+          # {{clock}} KILL {{qid_lo + i}} (Query {{(rq - i) * 31 + 40}} sec) SELECT DATE(o.created_at) AS d, o.region_id, COUNT(*) ...
+          {{/each}}
+          {{#if rq > 6}}
+          # ... 共 {{rq}} 条
+          {{/if}}
+        do:
+          - add: { kills: rq }
+          - set: { qid_lo: qid_lo + rq, report_queries: 0 }
+      - when: contains(input, '--kill') && contains(input, '--match-user') && !contains(input, 'report')
+        tag: kill_app
+        output: |
+          # {{clock}} KILL {{qid_lo + rq + 1201}} (Query 2 sec) SELECT * FROM orders WHERE user_id = ...
+          # {{clock}} KILL {{qid_lo + rq + 1207}} (Query 1 sec) UPDATE orders SET status = ...
+          （你杀掉了一批正常的业务查询，有几笔订单因此失败了。）
+        do: [{ add: { loss: 3500 } }]
+      - when: contains(input, '--kill')
+        output: "（没有匹配到任何查询）"
+    output: |
+      {{#each i in range(min(rq, 6))}}
+      # {{clock}} KILL {{qid_lo + i}} (Query {{(rq - i) * 31 + 40}} sec) SELECT DATE(o.created_at) AS d, o.region_id, COUNT(*) ...
+      {{/each}}
+      （只是 --print 预览，没有真的 kill。要执行请加 --kill。）
+
+  - name: gh-ost
+    aliases: ["gh-ost **", "pt-online-schema-change **"]
+    help: 在线改表结构
+    variants:
+      - when: "!contains(input, 'created_at')"
+        output: "（你构造了一个 gh-ost 命令，但它看起来跟这次的问题没关系。）"
+      - when: "!index_missing"
+        output: "2026/03/17 {{clock}}:03 FATAL Index idx_created_at already exists on trade.orders"
+      - when: ost_running
+        output: "2026/03/17 {{clock}}:03 FATAL Another migration is already running on trade.orders"
+    tag: ost
+    output: |
+      # Migrating `trade`.`orders`; Ghost table is `trade`.`_orders_gho`
+      # Migration started at {{clock}}
+      {{#if rq > 0}}
+      Copy: 0/48213775 0.0%; Applied: 0; Backlog: 0/1000; Time: 3s; State: throttled, max-load Threads_running={{rq + 14}}>=25
+      （库太忙了，gh-ost 自动限流，一行都没拷。）
+      {{else}}
+      Copy: 412000/48213775 0.9%; Applied: 31; Backlog: 0/1000; Time: 8s; State: migrating; ETA: 14m
+      {{/if}}
+    do: [{ set: { ost_running: true } }]
+
+  - name: top
+    aliases: ["htop", "top **"]
+    output: |
+      top - {{clock}}:41 up 87 days,  load average: 1.12, 0.98, 0.95
+      Tasks: 142 total,   1 running, 141 sleeping
+      %Cpu(s):  3.1 us,  1.2 sy,  0.0 ni, 95.5 id
+      （这是跳板机，它很闲。数据库在 prod-mysql-01 上。）
+
+  # ======================================================== 数据库机器
+  - name: top
+    aliases: ["htop", "top **"]
+    context: db
+    help: 看 CPU 和进程
+    variants:
+      - when: mysql_down
+        output: |
+          top - {{clock}}:41 up 87 days,  load average: 2.31, 18.77, 41.02
+          %Cpu(s):  1.8 us,  2.1 sy,  0.0 ni, 96.1 id
+            PID USER      PR  NI    VIRT    RES  %CPU %MEM     TIME+ COMMAND
+          41733 mysql     20   0  198.2g   3.1g  58.3  1.2   0:07.12 mysqld
+          （mysqld 正在启动，做崩溃恢复。）
+    output: |
+      top - {{clock}}:41 up 87 days,  load average: {{fixed(db_cpu * 0.62, 2)}}, {{fixed(db_cpu * 0.6, 2)}}, {{fixed(db_cpu * 0.51, 2)}}
+      Tasks: 318 total,  {{rq + 3}} running, 315 sleeping
+      %Cpu(s): {{fixed(db_cpu * 0.93, 1)}} us,  {{fixed(db_cpu * 0.05, 1)}} sy,  0.0 ni, {{fixed(100 - db_cpu, 1)}} id,  0.3 wa
+      MiB Mem : 257612.4 total,  11208.3 free, 214837.1 used,  31567.0 buff/cache
+
+        PID USER      PR  NI    VIRT    RES  %CPU %MEM     TIME+ COMMAND
+       2231 mysql     20   0  198.2g 182.4g {{pad(fixed(db_cpu * 63.8, 1), 6)}}  70.8  8813:41 mysqld
+        981 root      20   0 1284.6m  92.1m   0.7   0.0  41:07.33 node_exporter
+       1342 root      20   0  712.3m  48.0m   0.3   0.0  12:51.02 mysqld_exporter
+
+  - name: uptime
+    context: db
+    output: " {{clock}}:41 up 87 days,  3 users,  load average: {{fixed(db_cpu * 0.62, 2)}}, {{fixed(db_cpu * 0.6, 2)}}, {{fixed(db_cpu * 0.51, 2)}}"
+
+  - name: free -m
+    aliases: ["free", "free **"]
+    context: db
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:         257612      214837       11208          12       31567       40211
+      Swap:             0           0           0
+      （innodb_buffer_pool_size = 180G，内存看起来没问题。）
+
+  - name: df -h
+    aliases: ["df", "df **"]
+    context: db
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/nvme0n1p1   99G   31G   64G  33% /
+      /dev/nvme1n1    3.5T  1.9T  1.6T  55% /data
+      （磁盘很健康。）
+
+  - name: iostat -x 1
+    aliases: ["iostat", "iostat **", "vmstat", "vmstat **"]
+    context: db
+    output: |
+      avg-cpu:  %user   %nice %system %iowait  %steal   %idle
+                {{fixed(db_cpu * 0.93, 2)}}    0.00    {{fixed(db_cpu * 0.05, 2)}}    0.31    0.00   {{fixed(100 - db_cpu, 2)}}
+      Device   r/s     w/s     rMB/s   wMB/s  await  %util
+      nvme1n1  {{fixed(rq * 12.4 + 80, 1)}}  412.0   {{fixed(rq * 0.9 + 3, 1)}}    18.4   0.21   {{fixed(min(40, rq * 0.7 + 4), 1)}}
+      （IO 不高，数据都在 buffer pool 里，是纯 CPU 计算打满了。）
+
+  - name: dmesg
+    aliases: ["dmesg **", "journalctl **"]
+    context: db
+    variants:
+      - when: did('oom_crash')
+        output: |
+          [7516032.118] Out of memory: Killed process 2231 (mysqld) total-vm:207812608kB, anon-rss:196213440kB
+          [7516032.402] oom_reaper: reaped process 2231 (mysqld), now anon-rss:0kB
+    output: "[7105211.902] EXT4-fs (nvme1n1): re-mounted. Opts: (null)\n（内核日志里没什么异常。）"
+
+  - name: tail -f /var/log/mysql/slow.log
+    aliases:
+      - tail ** /var/log/mysql/slow.log
+      - tail /var/log/mysql/slow.log
+      - less /var/log/mysql/slow.log
+      - cat /var/log/mysql/slow.log
+      - tail ** slow.log
+    context: db
+    help: 看慢查询日志
+    clue: fullscan
+    output: |
+      # Time: 2026-03-17T{{clock}}:02.114503+08:00
+      # User@Host: report[report] @ report-worker-01 [10.0.5.40]  Id:  {{qid_lo}}
+      # Query_time: 1284.331902  Lock_time: 0.000141 Rows_sent: 1  Rows_examined: 48213775
+      SET timestamp=1773688802;
+      SELECT DATE(o.created_at) AS d, o.region_id, COUNT(*) AS cnt, SUM(o.pay_amount) AS gmv FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.created_at >= '2026-03-16 00:00:00' AND o.created_at < '2026-03-17 00:00:00' AND o.region_id = 3 GROUP BY d, o.region_id;
+      # Time: 2026-03-17T{{clock}}:02.551920+08:00
+      # User@Host: app[app] @ 10.0.8.17 [10.0.8.17]  Id: 881202
+      # Query_time: {{fixed(latency_ms / 1000, 6)}}  Lock_time: 0.000052 Rows_sent: 1  Rows_examined: 12
+      SELECT * FROM orders WHERE order_no = 'O20260317031702881';
+      （一条报表 SQL 扫了 4821 万行，跑了 21 分钟。）
+
+  - name: pt-query-digest /var/log/mysql/slow.log
+    aliases: ["pt-query-digest **"]
+    context: db
+    clue: fullscan
+    output: |
+      # Profile
+      # Rank Query ID                      Response time      Calls R/Call   V/M   Item
+      # ==== ============================= ================== ===== ======== ===== ==========
+      #    1 0x8F3A2C1D9E7B6A54F0C3E2D1... 46215.3302  93.1%    36 1283.759  0.02 SELECT orders order_items
+      #    2 0x1B4C7D2E9F0A3B5C6D8E7F91...  3102.1182   6.2% 18233   0.1701 23.71 SELECT orders
+      #
+      # Query 1: user=report  host=report-worker-01  Rows_examined avg 48.21M
+      #    EXPLAIN /*!50100 PARTITIONS*/
+      #    SELECT DATE(o.created_at) AS d, o.region_id, COUNT(*) ... WHERE o.created_at >= ? AND o.created_at < ? ...
+
+  - name: tail -f /var/log/mysql/error.log
+    aliases: ["tail ** /var/log/mysql/error.log", "tail ** error.log", "cat /var/log/mysql/error.log"]
+    context: db
+    variants:
+      - when: did('oom_crash') || did('restart_mysql')
+        output: |
+          2026-03-17T{{clock}}:10.211Z 0 [System] [MY-010116] [Server] /usr/sbin/mysqld (mysqld 8.0.36) starting as process 41733
+          2026-03-17T{{clock}}:13.902Z 1 [System] [MY-013576] [InnoDB] InnoDB initialization has started.
+          2026-03-17T{{clock}}:41.335Z 0 [Note] [MY-012532] [InnoDB] Applying a batch of 18213 redo log records ...
+          2026-03-17T{{clock}}:52.004Z 0 [Note] [MY-013083] [InnoDB] Rolled back 1137 uncommitted transactions
+    output: |
+      2026-03-17T{{clock}}:01.882Z {{qid_lo + 2}} [Warning] [MY-010055] [Server] IP address '10.0.8.21' could not be resolved
+      （错误日志里没有什么有用的东西。）
+
+  - name: systemctl restart mysqld
+    aliases: [systemctl restart mysql, service mysql restart, service mysqld restart, /etc/init.d/mysql restart]
+    context: db
+    help: 重启 MySQL
+    duration: 2
+    variants:
+      - when: mysql_down
+        output: "Job for mysqld.service canceled.（它已经在重启了，你着什么急。）"
+    tag: restart_mysql
+    output: |
+      [sudo] password for oncall: ********
+      （漫长的等待……mysqld 关闭、启动、做崩溃恢复，回滚未提交的事务……）
+    do:
+      - set:
+          mysql_down: true
+          mdl_blocked: false
+          index_building: false
+          app_conns: 0
+          qid_lo: qid_lo + rq
+          report_queries: 0
+        add: { loss: 30000 }
+      - after: 3
+        do:
+          - set: { mysql_down: false }
+            alert: { level: resolved, text: "[prod-mysql-01] mysqld 已重启，CPU 回落" }
+
+  - name: systemctl status mysqld
+    aliases: [systemctl status mysql, service mysql status]
+    context: db
+    output: |
+      ● mysqld.service - MySQL Server
+           Loaded: loaded (/usr/lib/systemd/system/mysqld.service; enabled)
+           Active: {{mysql_down ? 'activating (start)' : 'active (running)'}} since Tue 2026-03-17 …
+         Main PID: 2231 (mysqld)
+
+  - name: systemctl stop mysqld
+    aliases: [systemctl stop mysql, service mysql stop, kill -9 2231, pkill mysqld, killall mysqld]
+    context: db
+    hidden: true
+    output: "（你的手指悬在回车键上，停了三秒。把主库停掉不会让任何事变好。你删掉了这行命令。）"
+
+  - name: mysql
+    aliases: ["mysql **"]
+    context: db
+    output: "ERROR 1045 (28000): Access denied for user 'oncall'@'localhost' (using password: NO)\n（DBA 只给跳板机开了权限。回跳板机去连吧。）"
+
+  # ======================================================== 离线任务机
+  - name: crontab -l
+    aliases: ["cat /etc/crontab", "cat /var/spool/cron/*", "crontab -l **"]
+    context: worker
+    help: 看定时任务
+    clue: job
+    output: |
+      # m h dom mon dow   command
+      30 1 * * *   /opt/jobs/reconcile.sh >> /opt/jobs/logs/reconcile.log 2>&1
+      {{#if cron_enabled}}
+      0  3 * * *   /opt/jobs/daily_report.sh --retry 10 >> /opt/jobs/logs/daily_report.log 2>&1   # 临时加的，@zhangsan 2023-08
+      {{else}}
+      # 0  3 * * *   /opt/jobs/daily_report.sh --retry 10 >> /opt/jobs/logs/daily_report.log 2>&1   # 临时加的，@zhangsan 2023-08  [disabled by oncall {{clock}}]
+      {{/if}}
+      */10 * * * * /opt/jobs/heartbeat.sh
+
+  - name: crontab -e
+    aliases: [vim /etc/crontab, vi /etc/crontab]
+    context: worker
+    help: 编辑定时任务
+    variants:
+      - when: "!cron_enabled"
+        output: "（那一行已经被你注释掉了。）"
+    tag: disable_cron
+    output: |
+      （你在 vim 里找到 daily_report.sh 那一行，在行首加了个 #，熟练地敲下 :wq）
+      crontab: installing new crontab
+      {{#if job_running}}
+      （注意：这只影响明天 03:00。已经在跑的那个进程还活着。）
+      {{/if}}
+    do: [{ set: { cron_enabled: false } }]
+
+  - name: systemctl stop crond
+    aliases: [systemctl stop cron, service cron stop, service crond stop]
+    context: worker
+    tag: stop_crond
+    output: |
+      （crond 停了。对账任务和心跳也一起停了，明天财务会来找你。）
+      {{#if job_running}}
+      （而且已经在跑的 daily_report.sh 不归 crond 管了，它还活着。）
+      {{/if}}
+    do: [{ set: { cron_enabled: false } }]
+
+  - name: ps aux
+    aliases: ["ps **", "ps"]
+    context: worker
+    help: 看进程
+    clue: job
+    output: |
+      USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      root         1  0.0  0.0 169360 13240 ?        Ss   Jan07   1:02 /sbin/init
+      root       812  0.0  0.0  12932  3020 ?        Ss   Jan07   0:11 /usr/sbin/crond -n
+      {{#if job_running}}
+      report   28714  0.0  0.0  15412  3388 ?        S    03:00   0:00 /bin/bash /opt/jobs/daily_report.sh --retry 10
+      {{#each r in range(1, 10)}}
+      report   {{31000 + job_attempts * 20 + r}}  0.1  0.0 271340 21012 ?        S    {{hhmm(180 + (job_attempts - 1) * 5)}}   0:00 timeout 300 mysql -h prod-mysql-01 -u report trade -e SELECT ... region_id = {{r}} ...
+      {{/each}}
+      {{/if}}
+      oncall   {{41000 + minute}}  0.0  0.0  11704  3300 pts/0    R+   {{clock}}   0:00 ps aux
+
+  - name: kill {pid}
+    aliases: ["kill -9 {pid}", "kill -15 {pid}", "kill -TERM {pid}", "kill -KILL {pid}", "kill -s * {pid}"]
+    context: worker
+    args: { pid: { type: int } }
+    usage: "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid"
+    variants:
+      - when: pid == 28714 && job_running
+        tag: stop_job
+        output: "[1]+  Terminated              /opt/jobs/daily_report.sh --retry 10"
+        do: [{ set: { job_running: false } }]
+      - when: pid > 31000 && pid < 31300 && job_running
+        output: |
+          （你杀掉了一个 timeout mysql 子进程。脚本发现它失败了……然后立刻发起了下一次重试。）
+        do:
+          - add: { job_attempts: 1 }
+            set: { next_attempt: minute + 1 }
+      - when: pid == 1
+        output: "bash: kill: (1) - Operation not permitted（还好你不是 root。）"
+    output: "bash: kill: ({{pid}}) - No such process"
+
+  - name: pkill -f daily_report
+    aliases: ["pkill -f **", "pkill -9 -f **", "killall -f **"]
+    context: worker
+    help: 按命令行匹配杀进程
+    variants:
+      - when: contains(input, 'daily_report') && job_running
+        tag: stop_job
+        output: ""
+        do: [{ set: { job_running: false } }]
+      - when: contains(input, 'mysql') && job_running
+        output: "（你杀掉了这一轮的 mysql 子进程。脚本发现失败……立刻开始了下一次重试。服务端的查询也没有停。）"
+        do:
+          - add: { job_attempts: 1 }
+            set: { next_attempt: minute + 1 }
+    output: ""
+
+  - name: pkill {name}
+    aliases: ["killall {name}"]
+    context: worker
+    args: { name: {} }
+    output: "（什么都没发生。pkill 默认只匹配进程名，而脚本的进程名是 bash。试试 -f？）"
+
+  - name: cat /opt/jobs/daily_report.sh
+    aliases: ["cat ** daily_report.sh", "less ** daily_report.sh", "vim ** daily_report.sh", "vi ** daily_report.sh"]
+    context: worker
+    clue: retry
+    output: |
+      #!/bin/bash
+      # 每日报表：按 9 个大区并行统计昨日 GMV
+      # TODO: 改成走从库（从库 2025 年下线了，先这样吧）  -- zhangsan
+      RETRY=${2:-3}
+      for attempt in $(seq 1 $RETRY); do
+        echo "[$(date +%T)] attempt $attempt/$RETRY"
+        for region in $(seq 1 9); do
+          timeout 300 mysql -h prod-mysql-01 -u report trade -e "$(sed "s/{region}/$region/" /opt/jobs/sql/daily_gmv.sql)" &
+        done
+        wait && exit 0
+        echo "[$(date +%T)] failed, retrying..."
+      done
+      exit 1
+      （timeout 300 只会杀掉本机的 mysql 客户端，服务端的查询并不会被取消。）
+
+  - name: tail -f /opt/jobs/logs/daily_report.log
+    aliases: ["tail ** daily_report.log", "cat ** daily_report.log", "less ** daily_report.log", "tail ** /opt/jobs/logs/daily_report.log"]
+    context: worker
+    help: 看报表任务日志
+    clue: retry
+    output: |
+      {{#each k in range(1, job_attempts + 1)}}
+      [{{hhmm(180 + (k - 1) * 5)}}:00] attempt {{k}}/10
+      {{#if k < job_attempts || !job_running}}
+      [{{hhmm(180 + k * 5)}}:00] ERROR 2013 (HY000): Lost connection to MySQL server during query (timeout after 300s)
+      [{{hhmm(180 + k * 5)}}:00] failed, retrying...
+      {{/if}}
+      {{/each}}
+      {{#if !job_running && did('stop_job')}}
+      Terminated
+      {{/if}}
+
+  - name: ls /opt/jobs
+    aliases: [ls, ls -l, ls -la, ll, ls /opt/jobs/, ls -l /opt/jobs]
+    context: worker
+    output: "daily_report.sh  heartbeat.sh  logs/  reconcile.sh  sql/"
+
+  - name: top
+    aliases: ["htop", "top **"]
+    context: worker
+    output: |
+      top - {{clock}}:41 up 69 days,  load average: 0.08, 0.06, 0.05
+      %Cpu(s):  0.4 us,  0.2 sy,  0.0 ni, 99.4 id
+      （这台机器很闲。它只是不停地往数据库发查询而已。）
+
+  # ======================================================== MySQL 客户端
+  - name: SHOW FULL PROCESSLIST
+    aliases:
+      - SHOW PROCESSLIST
+      - SELECT * FROM information_schema.processlist **
+      - SELECT * FROM information_schema.processlist
+    context: mysql
+    help: 查看正在执行的查询
+    clue: processlist
+    output: |
+      +-------+------------------+-------------------------+-------+---------+------+----------------------------------+------------------------------------------------------------------------+
+      | Id    | User             | Host                    | db    | Command | Time | State                            | Info                                                                   |
+      +-------+------------------+-------------------------+-------+---------+------+----------------------------------+------------------------------------------------------------------------+
+      | 5     | event_scheduler  | localhost               | NULL  | Daemon  | 7516 | Waiting on empty queue           | NULL                                                                   |
+      {{#each i in range(rq)}}
+      | {{qid_lo + i}}  | report           | report-worker-01:{{41200 + (qid_lo + i) % 997}}  | trade | Query   | {{pad(str(max(1, (rq - i) * 33 + 17 - minute % 33)), 4)}} | Sending data                     | SELECT DATE(o.created_at) AS d, o.region_id, COUNT(*) AS cnt, SUM(o.pay_amount) ... region_id = {{(qid_lo + i) % 9 + 1}} |
+      {{/each}}
+      {{#if mdl_blocked}}
+      | {{qid_lo + rq + 3021}} | root             | jump-01:52144           | trade | Query   | {{pad(str(mdl_minutes * 60 + 12), 4)}} | Waiting for table metadata lock  | ALTER TABLE orders ADD INDEX idx_created_at (created_at)               |
+      {{#each i in range(8)}}
+      | {{qid_lo + rq + 1200 + i * 3}} | app              | 10.0.8.{{17 + i}}:{{40000 + i * 77}}         | trade | Query   | {{pad(str(mdl_minutes * 60 - i * 7 + 50), 4)}} | Waiting for table metadata lock  | SELECT * FROM orders WHERE order_no = ...                              |
+      {{/each}}
+      {{else}}
+      {{#each i in range(min(6, round(app_conns / 25) + 1))}}
+      | {{qid_lo + rq + 1200 + i * 3}} | app              | 10.0.8.{{17 + i}}:{{40000 + i * 77}}         | trade | Query   | {{pad(str(round(latency_ms / 1000 * (0.3 + i * 0.1))), 4)}} | {{latency_ms > 3000 ? 'Sending data' : 'executing'}}                     | SELECT * FROM orders WHERE user_id = ... ORDER BY created_at DESC LIMIT 20 |
+      {{/each}}
+      {{/if}}
+      +-------+------------------+-------------------------+-------+---------+------+----------------------------------+------------------------------------------------------------------------+
+      {{round(db_conns) + 1}} rows in set (0.00 sec)
+      {{#if rq > 5}}
+      （{{rq}} 条来自 report 账号的同类查询，最老的已经跑了 {{round(rq * 33 / 60)}} 分钟。）
+      {{/if}}
+
+  - name: SELECT user, count(*) FROM information_schema.processlist GROUP BY user
+    aliases: ["SELECT ** information_schema.processlist ** GROUP BY **"]
+    context: mysql
+    clue: processlist
+    output: |
+      +-----------------+----------+
+      | user            | count(*) |
+      +-----------------+----------+
+      | app             | {{pad(str(round(app_conns)), 8)}} |
+      | report          | {{pad(str(rq), 8)}} |
+      | monitor         |       12 |
+      | root            |        2 |
+      | event_scheduler |        1 |
+      +-----------------+----------+
+
+  - name: SELECT CONCAT('KILL ', id, ';') FROM information_schema.processlist WHERE user = 'report'
+    aliases:
+      - SELECT CONCAT** ** information_schema.processlist **
+      - SELECT GROUP_CONCAT** ** information_schema.processlist **
+    context: mysql
+    output: |
+      +-------------------------+
+      | CONCAT('KILL ',id,';')  |
+      +-------------------------+
+      {{#each i in range(rq)}}
+      | KILL {{qid_lo + i}};             |
+      {{/each}}
+      +-------------------------+
+      {{rq}} rows in set (0.01 sec)
+      {{#if rq > 0}}
+      （可以把这些 KILL 语句复制下来粘贴执行。）
+      {{/if}}
+
+  - name: KILL {id}
+    aliases: ["KILL QUERY {id}", "KILL CONNECTION {id}"]
+    context: mysql
+    help: 杀掉一个查询
+    usage: "ERROR 1064 (42000): You have an error in your SQL syntax; 用法：KILL <线程 id>"
+    args:
+      id:
+        type: int
+        complete: range(qid_lo, qid_lo + rq)
+    variants:
+      - when: id >= qid_lo && id < qid_lo + rq
+        tag: kill_query
+        output: "Query OK, 0 rows affected (0.00 sec)"
+        do:
+          - add: { report_queries: -1, qid_lo: 1, kills: 1 }
+      - when: id == 5
+        output: "ERROR 1094 (HY000): Unknown thread id: 5（event_scheduler 不是你想杀的东西。）"
+      - when: id >= qid_lo + rq + 1200 && id < qid_lo + rq + 1300
+        tag: kill_app
+        output: "Query OK, 0 rows affected (0.00 sec)\n（你杀掉了一个正常用户的下单查询。它马上就会被新的请求补上。）"
+    output: "ERROR 1094 (HY000): Unknown thread id: {{id}}"
+
+  - name: EXPLAIN
+    aliases: ["EXPLAIN **", "DESC SELECT **", "EXPLAIN FORMAT=** **"]
+    context: mysql
+    help: 查看 SQL 执行计划
+    variants:
+      - when: "!contains(input, 'orders')"
+        output: "ERROR 1064 (42000): You have an error in your SQL syntax（EXPLAIN 后面要跟一条完整的 SQL。从 processlist 里抄一条？）"
+      - when: index_missing
+        clue: fullscan
+        output: |
+          +----+-------------+-------+------------+------+---------------+--------------+---------+------------+----------+----------+----------------------------------------------+
+          | id | select_type | table | partitions | type | possible_keys | key          | key_len | ref        | rows     | filtered | Extra                                        |
+          +----+-------------+-------+------------+------+---------------+--------------+---------+------------+----------+----------+----------------------------------------------+
+          |  1 | SIMPLE      | o     | NULL       | ALL  | PRIMARY       | NULL         | NULL    | NULL       | 48213775 |     1.11 | Using where; Using temporary                 |
+          |  1 | SIMPLE      | i     | NULL       | ref  | idx_order_id  | idx_order_id | 8       | trade.o.id |        3 |   100.00 | NULL                                         |
+          +----+-------------+-------+------------+------+---------------+--------------+---------+------------+----------+----------+----------------------------------------------+
+          2 rows in set, 1 warning (0.00 sec)
+          （type=ALL，key=NULL：orders 表 4821 万行全表扫描。按 created_at 过滤，却没有用上任何索引。）
+    output: |
+      +----+-------------+-------+------------+-------+----------------+----------------+---------+------------+--------+----------+-------------------------------------+
+      | id | select_type | table | partitions | type  | possible_keys  | key            | key_len | ref        | rows   | filtered | Extra                               |
+      +----+-------------+-------+------------+-------+----------------+----------------+---------+------------+--------+----------+-------------------------------------+
+      |  1 | SIMPLE      | o     | NULL       | range | idx_created_at | idx_created_at | 5       | NULL       | 531204 |    11.11 | Using index condition; Using where  |
+      |  1 | SIMPLE      | i     | NULL       | ref   | idx_order_id   | idx_order_id   | 8       | trade.o.id |      3 |   100.00 | NULL                                |
+      +----+-------------+-------+------------+-------+----------------+----------------+---------+------------+--------+----------+-------------------------------------+
+      （现在走索引了，只扫 53 万行。）
+
+  - name: SHOW INDEX FROM orders
+    aliases: [SHOW INDEXES FROM orders, SHOW KEYS FROM orders, SHOW INDEX FROM trade.orders, SHOW INDEX IN orders]
+    context: mysql
+    help: 查看表的索引
+    clue: fullscan
+    output: |
+      +--------+------------+--------------------+--------------+-------------+-------------+
+      | Table  | Non_unique | Key_name           | Seq_in_index | Column_name | Cardinality |
+      +--------+------------+--------------------+--------------+-------------+-------------+
+      | orders |          0 | PRIMARY            |            1 | id          |    48213775 |
+      | orders |          0 | uk_order_no        |            1 | order_no    |    48213775 |
+      | orders |          1 | idx_user_id        |            1 | user_id     |     9120334 |
+      | orders |          1 | idx_status_updated |            1 | status      |           9 |
+      | orders |          1 | idx_status_updated |            2 | updated_at  |    41022871 |
+      {{#if !index_missing}}
+      | orders |          1 | idx_created_at     |            1 | created_at  |    44871102 |
+      {{/if}}
+      {{#if wrong_index}}
+      | orders |          1 | idx_oncall_tmp     |            1 | region_id   |          12 |
+      {{/if}}
+      +--------+------------+--------------------+--------------+-------------+-------------+
+
+  - name: SHOW CREATE TABLE orders
+    aliases: [SHOW CREATE TABLE trade.orders, DESC orders, DESCRIBE orders]
+    context: mysql
+    output: |
+      CREATE TABLE `orders` (
+        `id` bigint NOT NULL AUTO_INCREMENT,
+        `order_no` varchar(32) NOT NULL,
+        `user_id` bigint NOT NULL,
+        `region_id` int NOT NULL,
+        `status` tinyint NOT NULL,
+        `pay_amount` decimal(12,2) NOT NULL,
+        `created_at` datetime NOT NULL,
+        `updated_at` datetime NOT NULL,
+        PRIMARY KEY (`id`),
+        UNIQUE KEY `uk_order_no` (`order_no`),
+        KEY `idx_user_id` (`user_id`),
+        KEY `idx_status_updated` (`status`,`updated_at`){{#if !index_missing}},
+        KEY `idx_created_at` (`created_at`){{/if}}
+      ) ENGINE=InnoDB AUTO_INCREMENT=48213776 DEFAULT CHARSET=utf8mb4
+
+  - name: SHOW TABLES
+    context: mysql
+    output: |
+      +------------------------+
+      | Tables_in_trade        |
+      +------------------------+
+      | flyway_schema_history  |
+      | order_items            |
+      | orders                 |
+      | payments               |
+      | refunds                |
+      | users                  |
+      +------------------------+
+
+  - name: SHOW DATABASES
+    context: mysql
+    output: "information_schema\nmysql\nperformance_schema\nsys\ntrade"
+
+  - name: USE {db}
+    context: mysql
+    args: { db: {} }
+    output: "Database changed"
+
+  - name: SELECT * FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 5
+    aliases: ["SELECT ** flyway_schema_history **"]
+    context: mysql
+    help: 查看数据库迁移历史
+    clue: migration
+    output: |
+      +----------------+--------------+----------------------------------+-------------+---------------------+---------+
+      | installed_rank | version      | description                      | installed_by| installed_on        | success |
+      +----------------+--------------+----------------------------------+-------------+---------------------+---------+
+      |            213 | 2026.03.13.1 | drop redundant indexes on orders | dba_zhang   | 2026-03-13 22:41:07 |       1 |
+      |            212 | 2026.03.10.2 | add refund reason column         | ci_bot      | 2026-03-10 14:02:55 |       1 |
+      |            211 | 2026.03.06.1 | create payments idx              | ci_bot      | 2026-03-06 11:20:13 |       1 |
+      +----------------+--------------+----------------------------------+-------------+---------------------+---------+
+      -- V2026.03.13.1__drop_redundant_indexes_on_orders.sql:
+      --   ALTER TABLE orders DROP INDEX idx_created_at;   -- 业务代码里没用到（报表脚本不在业务仓库里）
+      --   ALTER TABLE orders DROP INDEX idx_region_id;
+
+  - name: SHOW VARIABLES LIKE 'max_connections'
+    aliases: ["SHOW VARIABLES LIKE **", "SELECT @@max_connections", "SHOW GLOBAL VARIABLES LIKE **"]
+    context: mysql
+    output: |
+      +-----------------+-------+
+      | Variable_name   | Value |
+      +-----------------+-------+
+      | max_connections | {{pad(str(max_connections), 5)}} |
+      +-----------------+-------+
+
+  - name: SHOW GLOBAL STATUS LIKE 'Threads%'
+    aliases: ["SHOW STATUS LIKE **", "SHOW GLOBAL STATUS LIKE **", "SHOW GLOBAL STATUS"]
+    context: mysql
+    output: |
+      +-------------------+-------+
+      | Variable_name     | Value |
+      +-------------------+-------+
+      | Threads_cached    | 0     |
+      | Threads_connected | {{pad(str(round(db_conns)), 5)}} |
+      | Threads_running   | {{pad(str(rq + round(min(app_conns, 40) / 2) + 1), 5)}} |
+      +-------------------+-------+
+
+  - name: SET GLOBAL max_connections = {n}
+    aliases: ["SET GLOBAL max_connections={n}", "SET @@GLOBAL.max_connections = {n}", "SET @@global.max_connections={n}"]
+    context: mysql
+    args: { n: { type: int } }
+    tag: raise_max_conn
+    output: "Query OK, 0 rows affected (0.00 sec)"
+    do: [{ set: { max_connections: n } }]
+
+  - name: SHOW ENGINE INNODB STATUS
+    context: mysql
+    output: |
+      =====================================
+      2026-03-17 {{clock}}:21 INNODB MONITOR OUTPUT
+      =====================================
+      ----------
+      SEMAPHORES
+      ----------
+      OS WAIT ARRAY INFO: reservation count 9127734
+      --------------
+      ROW OPERATIONS
+      --------------
+      {{rq + 2}} queries inside InnoDB, {{max(0, rq - 16)}} queries in queue
+      Number of rows read {{commas(48213775 * (rq + 3))}}
+      （InnoDB 在疯狂读行，没有锁等待。）
+
+  - name: ALTER TABLE orders ADD INDEX idx_created_at (created_at)
+    aliases:
+      - ALTER TABLE orders ADD **
+      - ALTER TABLE trade.orders ADD **
+      - CREATE INDEX ** ON orders** **
+      - CREATE INDEX ** ON trade.orders** **
+    context: mysql
+    help: 给 orders 表加索引
+    variants:
+      - when: mysql_down
+        output: "ERROR 2006 (HY000): MySQL server has gone away"
+      - when: "!contains(input, 'created_at')"
+        tag: wrong_index
+        duration: 3
+        output: "Query OK, 0 rows affected (2 min 51.20 sec)\n（索引建好了，但它跟慢查询的过滤条件没什么关系。）"
+        do: [{ set: { wrong_index: true } }]
+      - when: "!index_missing || index_building"
+        output: "ERROR 1061 (42000): Duplicate key name 'idx_created_at'"
+      - when: contains(input, 'COPY') || contains(input, 'LOCK=EXCLUSIVE') || contains(input, 'LOCK = EXCLUSIVE') || contains(input, 'LOCK=SHARED')
+        tag: lock_table
+        duration: 1
+        output: |
+          （ALGORITHM=COPY / LOCK=EXCLUSIVE：MySQL 开始把 4821 万行拷到一张新表，期间整张表禁止写入……）
+          （预计 25 分钟。你的手开始出汗。）
+        do:
+          - set: { table_locked: true }
+          - after: 25
+            do:
+              - set: { table_locked: false, index_missing: false }
+                alert: { level: resolved, text: "[prod-mysql-01] ALTER TABLE orders 完成（COPY，耗时 25 分钟）" }
+      - when: rq > 0
+        tag: mdl_trap
+        enter: mysql_blocked
+        output: |
+          （回车之后，光标一直在闪……）
+        do: [{ set: { mdl_blocked: true } }]
+    tag: add_index
+    duration: 8
+    output: |
+      （ALGORITHM=INPLACE, LOCK=NONE：在线构建索引中，不阻塞读写。4821 万行，预计 8 分钟……）
+    do:
+      - set: { index_building: true }
+      - after: 8
+        do:
+          - when: index_building
+            set: { index_building: false, index_missing: false }
+            alert: { level: resolved, text: "[prod-mysql-01] ALTER TABLE orders ADD INDEX idx_created_at 完成（7 min 52 sec）" }
+
+  - name: SELECT 1
+    context: mysql
+    output: "+---+\n| 1 |\n+---+\n| 1 |\n+---+\n1 row in set (0.00 sec)"
+
+  - name: SELECT
+    aliases: ["SELECT **"]
+    context: mysql
+    output: |
+      Empty set ({{fixed(latency_ms / 1000, 2)}} sec)
+      {{#if latency_ms > 3000}}
+      （一条普通查询等了 {{fixed(latency_ms / 1000, 0)}} 秒才返回。数据库太忙了。）
+      {{/if}}
+
+  - name: "**"
+    context: mysql
+    hidden: true
+    output: "ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{{input}}' at line 1"
+
+  # ======================================================== 卡在 ALTER 上的 mysql 会话
+  - name: ^C
+    aliases: [ctrl+c, ctrl-c]
+    context: mysql_blocked
+    enter: mysql
+    variants:
+      - when: "!mdl_blocked"
+        output: "^C\nERROR 2013 (HY000): Lost connection to MySQL server during query"
+    tag: abort_alter
+    output: |
+      ^C^C -- sending "KILL QUERY {{qid_lo + rq + 3021}}" to server ...
+      ^C^C -- query aborted
+      ERROR 1317 (70100): Query execution was interrupted
+      （ALTER 放弃了等锁，排在它后面的查询瞬间涌了进来。）
+    do: [{ set: { mdl_blocked: false } }]
+
+  - name: "**"
+    context: mysql_blocked
+    hidden: true
+    output: |
+      （mysql 客户端卡住了——ALTER TABLE 在等元数据锁，什么也输不进去。按 Ctrl+C 中断它。）
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  processlist:
+    title: 大量 report 账号的慢查询
+    detail: SHOW PROCESSLIST 里几十条来自 report-worker-01 的同类报表 SQL，每条都跑了十几分钟以上。
+  job:
+    title: 03:00 的报表定时任务
+    detail: report-worker-01 的 crontab 里有一个 03:00 跑的 daily_report.sh，带 --retry 10。
+  retry:
+    title: 客户端超时 ≠ 服务端取消
+    detail: 脚本用 timeout 300 包住 mysql 客户端，超时就重试；但服务端的查询还在跑，于是每 5 分钟叠加 9 条。
+  fullscan:
+    title: 全表扫描 4821 万行
+    detail: EXPLAIN / 慢日志显示 orders 表 type=ALL、key=NULL，按 created_at 过滤却没有索引可用。
+  migration:
+    title: 上周五的「清理冗余索引」迁移
+    detail: 03-13 的迁移删掉了 idx_created_at，因为业务代码里没用到——报表脚本不在业务仓库里。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 飞行模式·睡神
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上 6 点醒来，手机里有 {{boss_calls + 17}} 个未接来电，你已经被移出了值班群。
+      阿强替你处理到天亮。复盘会上，你的名字出现了 {{round(loss / 10000)}} 次。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 被拉进小黑屋
+    badge: "🚪"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了。他把阿强叫了起来，阿强接手后 20 分钟搞定。
+      第二天的复盘会，你坐在会议室角落，听阿强讲解什么叫 SHOW PROCESSLIST。
+
+  - id: fake_resolve
+    when: did('declare') && error_rate > 0.05
+    title: 薛定谔的恢复
+    badge: "🐱"
+    rank: -2
+    comment: |
+      你在群里宣布「已恢复」的时候，接口错误率是 {{fixed(error_rate * 100, 1)}}%。
+      客服 Lily 在下面回了一张监控截图，什么也没说。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 天亮了
+    badge: "🌅"
+    rank: -2
+    comment: |
+      窗外天亮了，早高峰的流量涌了进来，事故还没结束。
+      你看着监控上的折线，第一次觉得「事故持续时间」这个指标如此具体。
+
+  - id: mdl_assassin
+    when: mdl_minutes >= 3
+    title: 锁表刺客
+    badge: "🔒"
+    rank: -2
+    comment: |
+      {{#if did('lock_table')}}
+      你想补索引，方向是对的。但 ALGORITHM=COPY 会把 4821 万行拷到新表，期间整张表禁止写入——
+      全站下单 100% 失败了 {{mdl_minutes}} 分钟。MySQL 8 加普通索引本来就支持 INPLACE + LOCK=NONE。
+      {{else}}
+      你想补索引，方向是对的。但慢查询还在跑的时候执行 ALTER TABLE，它会等元数据锁，
+      而排在它后面的所有读写都会一起等——全站下单 100% 失败了 {{mdl_minutes}} 分钟。
+      顺便一提：lock_wait_timeout 的默认值是 31536000 秒，也就是一年。
+      {{/if}}
+
+  - id: scale_warrior
+    when: did('scale_up') && (did('oom_crash') || conn_full_minutes > 0)
+    title: 加机器战神
+    badge: "🚀"
+    rank: -2
+    comment: |
+      瓶颈在数据库，你却给应用扩了容。每个实例自带一个 40 连接的连接池，
+      于是 MySQL 连接数从 {{300 - 86}} 一路涨到打满{{did('oom_crash') ? '，最后 mysqld 被 OOM Killer 带走了' : ''}}。
+      机器加了，钱花了，事故更大了。
+
+  - id: restart_hero
+    when: count('restart_mysql') >= 2
+    title: 重启侠
+    badge: "🔁"
+    rank: -2
+    comment: |
+      你重启了 {{count('restart_mysql')}} 次 MySQL。每次都好了几分钟，然后报表任务的下一次重试又把它打满。
+      每次重启还会回滚进行中的事务——有 {{count('restart_mysql') * 1137}} 笔订单需要人工核对。
+
+  - id: root_cause_hunter
+    when: "!index_missing && !job_running && rq == 0"
+    title: 根因猎手
+    badge: "🏆"
+    rank: 1
+    good: true
+    comment: |
+      止血、定位、根治，一气呵成：停掉重试、清理残留查询、等库空闲后在线补回索引。
+      复盘文档里，你写下了那句话：「客户端超时不等于服务端取消，删索引前请全局搜索 SQL」。
+      {{count('restart_mysql') > 0 ? '（唯一的瑕疵是中途重启了一次 MySQL。）' : ''}}
+
+  - id: whack_a_mole
+    when: kills >= 60 && index_missing
+    title: 打地鼠冠军
+    badge: "🔨"
+    rank: -1
+    comment: |
+      你一共 KILL 了 {{kills}} 条慢查询。它们每 5 分钟就会重新长出来一批。
+      服务是恢复了，但你始终没去看它们是从哪来的。
+
+  - id: tourniquet
+    when: index_missing && !cron_enabled
+    title: 止血大师
+    badge: "🩹"
+    rank: 0
+    good: true
+    comment: |
+      服务恢复了，明天的报表任务也被你停了，不会再炸。
+      但被删掉的索引还没补回来——这是留给白天的你和 DBA 的作业。
+
+  - id: see_you_tomorrow
+    when: index_missing
+    title: 明晚 03:00 见
+    badge: "⏰"
+    rank: -1
+    comment: |
+      服务恢复了。你松了一口气，合上电脑。
+      你没有注意到，那个报表任务明天 03:00 还会准时启动，而索引仍然不在。
+
+  - id: survivor
+    title: 凌晨的幸存者
+    badge: "☕"
+    rank: 0
+    comment: |
+      事故结束了。不算漂亮，但你活下来了。
+
+report:
+  loss: loss
+  stats:
+    - { label: 慢查询峰值, value: "{{peak_queries}} 条" }
+    - { label: KILL 掉的查询, value: "{{kills}} 条" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+    - { label: 客服群怒气, value: "{{round(cs_anger)}}%" }
+
+fallback:
+  - "zsh: command not found: {{cmd}}（你在慌乱中敲错了命令。）"
+  - "{{cmd}}: command not found（手在抖。深呼吸。）"
+  - "bash: {{cmd}}: 未找到命令。凌晨三点的你，和白天的你不是同一个人。"
+  - "{{cmd}}: command not found（要不先看看 help？）"

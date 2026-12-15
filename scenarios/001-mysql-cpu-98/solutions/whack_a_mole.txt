@@ -1,0 +1,17 @@
+# 一直杀查询，从不看它们从哪来
+# expect: whack_a_mole
+pt-kill --match-user report --kill --victims all
+@wait 5
+pt-kill --match-user report --kill --victims all
+@wait 5
+pt-kill --match-user report --kill --victims all
+@wait 5
+pt-kill --match-user report --kill --victims all
+@wait 5
+pt-kill --match-user report --kill --victims all
+@wait 5
+pt-kill --match-user report --kill --victims all
+@wait 5
+pt-kill --match-user report --kill --victims all
+@wait 3
+incident resolve

@@ -1,0 +1,12 @@
+# 磁盘满着重启 mysqld
+# expect: wrong_restart
+ssh prod-waybill-07
+tail -f /var/log/mysql/mysqld.log
+systemctl restart mysqld
+systemctl status mysqld
+lsof +L1
+: > /proc/21877/fd/117
+systemctl start mysqld
+curl -X POST localhost:8081/actuator/loggers/com.lanxing.waybill -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+@wait 3
+incident resolve

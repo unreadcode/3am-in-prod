@@ -1,0 +1,19 @@
+# 最优解（值班模式：命令会占住终端，时间照常流逝）
+# expect: null_hunter
+# mode: oncall
+cat runbook.md
+kubectl logs deploy/user-api -n prod
+redis-cli -h prod-redis-01
+info memory
+info keyspace
+scan 0 count 10
+ttl item:null:98231771
+get item:null:98231771
+exit
+kubectl logs deploy/item-service -n prod
+kubectl rollout history deploy/item-service -n prod
+kubectl rollout undo deploy/item-service -n prod
+incident update Redis 被 item-service 昨晚上线的空值缓存写满了（没有 TTL），已回滚，正在清理垃圾 key
+redis-cli -h prod-redis-01 --scan --pattern 'item:null:*' | xargs -L 1000 redis-cli -h prod-redis-01 unlink
+@wait 3
+incident resolve

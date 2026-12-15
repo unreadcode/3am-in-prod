@@ -1,0 +1,6 @@
+# 把服务器时间改回前天
+# expect: clock_master
+ssh prod-k8s-ingress-01
+date -s "2026-11-18 01:15:00"
+@wait 5
+incident resolve

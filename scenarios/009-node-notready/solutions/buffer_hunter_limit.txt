@@ -1,0 +1,21 @@
+# 另一条正确路线：不回滚，给文件缓冲加上 total_limit_size 再重启 DaemonSet；ES 自己按名字删最老的索引
+# expect: buffer_hunter
+ssh k8s-node-05
+du -sh /var/lib/*
+exit
+kubectl get cm -n logging
+kubectl get cm fluent-bit-config-9h7d6g2m5k -n logging -o yaml
+kubectl edit cm fluent-bit-config-9h7d6g2m5k -n logging
+kubectl rollout restart ds/fluent-bit -n logging
+kubectl logs ds/fluent-bit -n logging
+curl http://es-logging.internal:9200/_cat/allocation?v
+curl http://es-logging.internal:9200/_cat/indices?v
+curl -X DELETE 'http://es-logging.internal:9200/k8s-logs-2026.01.*'
+curl -X DELETE http://es-logging.internal:9200/k8s-logs-2026.01.04
+curl -X DELETE http://es-logging.internal:9200/k8s-logs-2026.01.05
+incident update fluent-bit 的磁盘缓冲加了 5G 上限，ES 删了两个最老的索引恢复写入，等节点 DiskPressure 解除
+@wait 8
+kubectl get nodes
+kubectl describe node k8s-node-02
+@wait 3
+incident resolve

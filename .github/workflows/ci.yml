@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  engine:
+    name: 引擎与关卡
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 格式
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy -p engine-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: 单元测试与关卡回放
+        run: cargo test --workspace
+
+      - name: JSON Schema 与代码一致
+        run: |
+          cargo run -q -p engine-cli -- schema > /tmp/schema.json
+          diff -u schema/scenario.schema.json /tmp/schema.json || {
+            echo "::error::schema/scenario.schema.json 过期了，请运行：cargo run -p engine-cli -- schema > schema/scenario.schema.json"
+            exit 1
+          }
+      - name: 用 JSON Schema 校验所有关卡
+        run: pipx run check-jsonschema --schemafile schema/scenario.schema.json scenarios/*/scenario.yaml
+      - name: 语义校验与空跑
+        run: cargo run -q -p engine-cli -- check scenarios/*/scenario.yaml
+      - name: 回放通关录像
+        run: |
+          for dir in scenarios/*/; do
+            if ls "$dir"solutions/*.txt >/dev/null 2>&1; then
+              cargo run -q -p engine-cli -- replay "$dir"scenario.yaml "$dir"solutions/*.txt
+            fi
+          done
+
+  web:
+    name: WASM 与前端
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 构建 WASM 并检查体积（gzip ≤ 300KB）
+        run: scripts/build-wasm.sh
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+        working-directory: web
+      - name: 类型检查与打包
+        run: pnpm build
+        working-directory: web

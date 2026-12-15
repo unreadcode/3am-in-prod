@@ -1,0 +1,24 @@
+name: 💡 建议
+description: 玩法、界面、引擎、翻译方面的想法
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你的想法
+      description: 想解决什么问题，大概怎么做。
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及哪一块
+      multiple: true
+      options:
+        - 玩法
+        - 界面和动效
+        - 终端（命令、补全、快捷键）
+        - 引擎
+        - 关卡格式 / 写关卡的工具
+        - 翻译
+        - 其他

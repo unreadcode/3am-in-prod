@@ -1,0 +1,8 @@
+# 扩容 goods-api，然后才找到互斥锁
+# expect: crowd
+kubectl scale deploy/goods-api --replicas=30 -n prod
+@wait 3
+kubectl logs deploy/order-api -n prod
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+@wait 8
+incident resolve

@@ -1,0 +1,4 @@
+# 看了一眼告警就睡了
+# expect: airplane
+cat runbook.md
+airplane-mode

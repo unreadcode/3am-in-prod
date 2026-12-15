@@ -1,0 +1,38 @@
+# 驱逐阈值太保守？调到 5%
+# expect: threshold
+ssh k8s-node-01
+cat /var/lib/kubelet/config.yaml
+sudo sed -i 's/nodefs.available: 10%/nodefs.available: 5%/' /var/lib/kubelet/config.yaml
+sudo systemctl restart kubelet
+exit
+ssh k8s-node-05
+sudo vim /var/lib/kubelet/config.yaml
+sudo systemctl restart kubelet
+exit
+@wait 20
+kubectl get nodes
+ssh k8s-node-01
+du -sh /var/lib/*
+exit
+kubectl rollout undo ds/fluent-bit -n logging
+page logging
+ssh k8s-node-01
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-02
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-03
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-06
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+@wait 12
+incident resolve

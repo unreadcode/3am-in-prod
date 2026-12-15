@@ -1,0 +1,2770 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 02:18 DNS 偶尔解析失败
+#
+# 隐藏根因（三层叠在一起）：
+#   1. 数据组昨天 18:47 上了一个 CronJob `data/geo-backfill`（02:00 跑，24 个 Pod，每个 Pod 64 个线程），
+#      每条订单调一次外部地理编码 API api.geo-provider.example.net。Python requests 每次新建连接、不缓存 DNS，
+#      每个 Pod 每秒 ~40 次 getaddrinfo。
+#   2. Pod 默认 ndots:5，这个域名只有 3 个点，于是先依次拼上 4 个搜索域（data.svc.cluster.local、
+#      svc.cluster.local、cluster.local、节点自带的 idc-sh.internal），每个名字 A + AAAA 两个查询：
+#      一次解析 = 10 个 UDP 查询，其中 8 个 NXDOMAIN。
+#   3. Job 用 nodeSelector 只跑在 batch 池的 3 台 4 核小机器上（k8s-node-07/11/12）。kube-proxy 按
+#      maxPerCore 32768 × 4 核给它们设的 nf_conntrack_max 只有 131072。每个 UDP 查询占一条 conntrack，
+#      存活 30 秒——表满了，内核直接丢新连接的包（DNS 和 TCP 建连都丢）：dmesg 里 table full, dropping packet。
+#      glibc 同一个 socket 并发发 A/AAAA 还会撞上 conntrack 的插入竞争（insert_failed），再丢一点。
+#      而 batch 池没有打 taint，在线服务的 Pod 也会被调度上来——它们就是那 ~25% 出错的调用。
+#   另外：CoreDNS 只有 2 个副本，上个月「资源治理」给它加了 200m 的 CPU limit，查询量一高就被节流；
+#   dns-autoscaler（cluster-proportional-autoscaler）会把手动扩的副本数改回 2。
+#   Job 按批拉数据，一批猛一批缓，所以错误率在 0.5% ~ 18% 之间来回跳：告警会自己恢复，然后又响。
+#
+# 正确姿势：应用日志（EAI_AGAIN / i/o timeout）→ 出错的 Pod 都在 07/11/12 → 节点 dmesg 看到 conntrack 满 →
+#   conntrack -S / sysctl 看到 count == max → 节点上全是 geo-backfill 的 Pod → CronJob 是昨晚新上的 →
+#   Pod 里 resolv.conf 是 ndots:5 → 一次解析 10 个查询。
+#   止血：暂停 / 删除正在跑的 Job（暂停 CronJob 只影响下一次调度！）；
+#   兜底：3 台 batch 节点 sysctl 调大 nf_conntrack_max；CoreDNS 扩容（要同时改 dns-autoscaler 的 min）
+#         或去掉 CPU 限制；或者直接上 NodeLocal DNSCache（DNS 走 NOTRACK，不进 conntrack）；
+#   根治：CronJob 加 dnsConfig ndots:2（或用带尾点的 FQDN），以后再跑也不会放大 5 倍。
+#
+# 主要的坑：
+#   - 重启 CoreDNS（rollout restart 会让本来就不够的容量再减半；delete pod 直接全集群 DNS 断一分多钟）
+#   - 把上游重试从 2 次调到 5 次（每次失败要等 5 秒，重试把 DNS 和 conntrack 压得更狠：重试风暴）
+#   - conntrack -F（清掉节点上所有活跃连接，数据库连接池全断；表在 30 秒内又被写满）
+#   - 改 Pod 里的 /etc/hosts（只改了一个 Pod、kubelet 管的文件重启就没；而且 conntrack 满了 TCP 建连照样丢）
+#   - drain / 删掉「有问题」的节点（Job 的 Pod 挤到剩下的 batch 节点上，问题更集中；在线 Pod 被驱逐又是一波报错）
+#   - 只暂停 CronJob（已经在跑的 Job 不受影响）、只扩 CoreDNS（被 autoscaler 改回去）、只调 conntrack
+#     （以前在节点上被丢掉的包现在全打到 CoreDNS 上，瓶颈转移）
+#   - 在两分钟的低谷里宣布恢复
+
+schema_version: 1
+id: dns-intermittent
+title: "02:18 DNS 偶尔解析失败"
+summary: 黑五大促的凌晨，结算服务每二十次调用就有一次报 DNS 错误。CoreDNS 好好的，dig 也是好的……大部分时候。
+authors: [unreadcode]
+difficulty: 4
+domain: network
+tags: [Kubernetes, CoreDNS, conntrack, ndots, CronJob]
+
+teaser:
+  date: 11月27日 星期五
+  notifications:
+    - { app: 告警中心, time: "02:02", title: "[P1] checkout-api", text: "错误率 4.7%：getaddrinfo EAI_AGAIN" }
+    - { app: 告警中心, time: "02:09", title: "[P2] CPUThrottlingHigh", text: "kube-system/coredns CPU 节流 87%" }
+    - { app: 【P0】黑五结算故障群, time: "02:14", title: 小雨, text: "@值班 用户反馈下单时不时报「网络开小差」，点两次又好了……" }
+    - { app: 电话, time: "02:17", title: 王总, text: 未接来电（2） }
+
+clock:
+  start: "02:18"
+  already_elapsed: 16      # 02:02 第一条告警
+  max_minutes: 240
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P1] checkout-api  错误率 {{fixed(error_rate * 100, 1)}}%  getaddrinfo EAI_AGAIN inventory-svc
+  [P2] CPUThrottlingHigh  kube-system/coredns CPU 节流 {{fixed(throttle_pct, 0)}}%
+
+  02:18。今天是黑五，零点开闸，美西用户正是吃完晚饭下单的时候。
+  告警从 02:02 开始响，响一会儿恢复，恢复一会儿又响。你是本周的 K8s 值班。
+  你揉了揉眼睛，连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】黑五结算故障群"
+  me: 值班工程师（你）
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: 小雨, title: 客服主管 }
+    ops:    { name: Jason, title: 大促运营负责人 }
+    intern: { name: 小李, title: 实习生 }
+    dev:    { name: 阿杰, title: 结算组后端 }
+    data:   { name: 小陈, title: 数据组 }
+    sre:    { name: 阿强, title: SRE }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  job_par:        { init: 24, min: 0, max: 96, doc: 正在跑的 geo-backfill Job 的并行 Pod 数 }
+  job_gen:        { init: 0, doc: "0 = 02:00 那个 Job；1 = 手动重跑的 Job" }
+  job_done:       { init: 1.08, doc: 已处理的订单（百万条） }
+  job_total:      { init: 9.6 }
+  p_last:         { init: 0.03, doc: 上一分钟在线服务单次 DNS 解析失败的概率 }
+  p_last_hot:     { init: 0.12, doc: 上一分钟 batch 节点上的失败概率（Job 失败会立刻重试） }
+  ctmax07:        { init: 131072, min: 1024, max: 16777216 }
+  ctmax11:        { init: 131072, min: 1024, max: 16777216 }
+  ctmax12:        { init: 131072, min: 1024, max: 16777216 }
+  udpto07:        { init: 30, min: 1, max: 600, doc: nf_conntrack_udp_timeout（秒） }
+  udpto11:        { init: 30, min: 1, max: 600 }
+  udpto12:        { init: 30, min: 1, max: 600 }
+  ds07:           { init: 318842, doc: 累计被 conntrack 丢掉的包 }
+  ds11:           { init: 297115 }
+  ds12:           { init: 341207 }
+  last07:         { init: 0, doc: 最近一次丢包发生在第几分钟 }
+  last11:         { init: 0 }
+  last12:         { init: 0 }
+  dns_replicas:   { init: 2, min: 0, max: 30 }
+  dns_limit:      { init: 200, min: 50, max: 8000, doc: CoreDNS 的 CPU limit（毫核） }
+  as_min:         { init: 2, doc: dns-autoscaler 的 min }
+  dns_down_left:  { init: 0, min: 0, doc: CoreDNS 全挂还要几分钟 }
+  dns_rolling:    { init: 0, min: 0, doc: CoreDNS 滚动重建还要几分钟（期间少一个副本） }
+  app_retries:    { init: 2, min: 0, max: 20, doc: checkout-api 的 UPSTREAM_RETRIES }
+  max_retries:    { init: 2 }
+  app_gen:        { init: 0, doc: checkout-api 发生过几次滚动 }
+  app_roll:       { init: 0, min: 0 }
+  hosts_pods:     { init: 0, doc: 手改过 /etc/hosts 的 Pod 数 }
+  flush_pen:      { init: 0, min: 0 }
+  drain_pen:      { init: 0, min: 0 }
+  nodelocal_left: { init: 0, min: 0 }
+  cur:            { init: 7, doc: 当前 ssh 在哪台节点 }
+  failed_reqs:    { init: 41380 }
+  peak_qps:       { init: 14820 }
+  peak_ct:        { init: 100 }
+  recent_peak:    { init: 0.12, doc: 最近几分钟错误率的峰值（衰减） }
+  healthy_minutes: { init: 0 }
+  boss_patience:  { init: 100, min: 0, max: 100 }
+  cs_anger:       { init: 40, min: 0, max: 100 }
+  boss_calls:     { init: 0 }
+  loss:           { init: 96000, doc: 你醒来之前 16 分钟的损失 }
+
+flags:
+  job_fixed: false        # 正在跑的 Job 用的是 ndots:2
+  cron_fixed: false       # CronJob 模板加了 dnsConfig ndots:2 / 用了 FQDN
+  cron_suspended: false
+  cron_deleted: false
+  job_suspended: false
+  as_on: true             # dns-autoscaler 还在工作
+  nodelocal: false
+  nodelocal_bad: false    # 直接 apply 了没渲染的模板
+  rendered: false
+  sro: false              # checkout-api 加了 single-request-reopen
+  dr07: false             # 节点被 drain / 删除（Job 的 Pod 不在上面了）
+  dr11: false
+  dr12: false
+
+derived:
+  rush: "1 + max(0, hour - 6.5) * 1.2"
+  wave: "minute % 6 < 2 ? 1.2 : minute % 6 < 4 ? 1.0 : 0.8"
+  wv: "wave * (1 + noise(0.05))"
+  alive: "(dr07 ? 0 : 1) + (dr11 ? 0 : 1) + (dr12 ? 0 : 1)"
+  jpn: "alive > 0 ? job_par / alive : 0"
+  qpl: "job_fixed ? 2 : 10"
+  job_lps: "40 * wv * (1 + p_last_hot * 0.6)"
+  jq: jpn * job_lps * qpl
+  svc_q: "260 * rush * (1 + p_last * app_retries * 0.5)"
+  dem07: "dr07 ? 0 : 36000 + (nodelocal ? 0 : (jq + svc_q) * udpto07)"
+  dem11: "dr11 ? 0 : 36000 + (nodelocal ? 0 : (jq + svc_q) * udpto11)"
+  dem12: "dr12 ? 0 : 36000 + (nodelocal ? 0 : (jq + svc_q) * udpto12)"
+  dem_cold: "36000 + (nodelocal ? 0 : svc_q * 30)"
+  drop07: "dem07 > ctmax07 ? (dem07 - ctmax07) / dem07 : 0"
+  drop11: "dem11 > ctmax11 ? (dem11 - ctmax11) / dem11 : 0"
+  drop12: "dem12 > ctmax12 ? (dem12 - ctmax12) / dem12 : 0"
+  drop_avg: "alive > 0 ? (drop07 + drop11 + drop12) / alive : 0"
+  drops_ps: "(drop07 + drop11 + drop12) * (jq + svc_q)"
+  ct_pct: "max(min(100, dem07 / ctmax07 * 100), min(100, dem11 / ctmax11 * 100), min(100, dem12 / ctmax12 * 100))"
+  job_pass: "(dr07 ? 0 : jq * (1 - drop07)) + (dr11 ? 0 : jq * (1 - drop11)) + (dr12 ? 0 : jq * (1 - drop12))"
+  dns_q_total: "jq * alive + 12 * svc_q"
+  dns_in: "(job_pass + 12 * svc_q) * (nodelocal ? 0.1 : 1)"
+  dns_ready: "dns_down_left > 0 ? 0 : dns_rolling > 0 ? max(1, dns_replicas - 1) : dns_replicas"
+  dns_cap: dns_ready * dns_limit * 36
+  dns_util: "dns_cap > 0 ? dns_in / dns_cap : 9"
+  dns_pod_m: "dns_ready > 0 ? min(dns_limit - 1, dns_in / dns_ready / 36) : 0"
+  throttle_pct: "dns_ready > 0 ? clamp((dns_util - 0.5) * 250 + noise(2), 0, 96) : 0"
+  dns_fail: "dns_down_left > 0 ? 1 : clamp((dns_util - 0.85) * 0.35, 0, 0.7)"
+  race_hot: "nodelocal ? 0 : (0.001 + 0.004 * clamp(jq / 3200, 0, 2)) * (sro ? 0.3 : 1)"
+  p_hot: "clamp(drop_avg * 0.7 + dns_fail + race_hot, 0, 1)"
+  p_cold: "clamp(dns_fail + (nodelocal ? 0 : 0.001), 0, 1)"
+  share: 0.25 * alive / 3
+  p_lookup: share * p_hot + (1 - share) * p_cold
+  req_fail: 1 - pow(1 - p_lookup, 3)
+  rr: max(0, app_retries - 2)
+  pen: "(flush_pen > 0 ? 0.12 : 0) + (drain_pen > 0 ? 0.05 : 0) + (app_roll > 0 ? 0.015 : 0)"
+  error_rate: "clamp(req_fail * (1 + rr * 0.5) * (1 - min(hosts_pods, 12) / 120) + pen, 0, 1)"
+  p99_ms: "clamp(180 + min(1, req_fail * 12) * 9800 * (1 + rr * 0.3) + noise(30), 120, 30000)"
+  stable: "error_rate < 0.01 && recent_peak <= 0.02"
+  job_ctrl: "job_par == 0 || job_fixed || alive == 0"
+  prevent: cron_fixed || cron_suspended || cron_deleted
+  ct_ok: "(dr07 || ctmax07 * 30 / udpto07 >= 262144) && (dr11 || ctmax11 * 30 / udpto11 >= 262144) && (dr12 || ctmax12 * 30 / udpto12 >= 262144)"
+  dns_ok: "dns_limit >= 500 || dns_replicas >= 4"
+  capacity_ok: nodelocal || (ct_ok && dns_ok)
+  # ---- 当前 ssh 所在节点
+  node_s: "cur < 10 ? '0' + str(cur) : str(cur)"
+  here_hot: cur == 7 || cur == 11 || cur == 12
+  here_dr: "cur == 7 ? dr07 : cur == 11 ? dr11 : cur == 12 ? dr12 : false"
+  here_dem: "cur == 7 ? dem07 : cur == 11 ? dem11 : cur == 12 ? dem12 : dem_cold"
+  here_max: "cur == 7 ? ctmax07 : cur == 11 ? ctmax11 : cur == 12 ? ctmax12 : 262144"
+  here_udpto: "cur == 7 ? udpto07 : cur == 11 ? udpto11 : cur == 12 ? udpto12 : 30"
+  here_drop: "cur == 7 ? drop07 : cur == 11 ? drop11 : cur == 12 ? drop12 : 0"
+  here_ds: "cur == 7 ? ds07 : cur == 11 ? ds11 : cur == 12 ? ds12 : 0"
+  here_last: "cur == 7 ? last07 : cur == 11 ? last11 : cur == 12 ? last12 : 0"
+  here_count: "here_dem >= here_max ? here_max - rand_int(0, 9) : round(here_dem * (1 + noise(0.01)))"
+  here_dns: "nodelocal ? rand_int(0, 3) : round(max(0, min(here_dem, here_max) - 36000) * (here_hot ? 0.97 : 0.9))"
+  here_pods: "here_hot && !here_dr ? round(jpn) : 0"
+  here_cores: "here_hot ? 4 : 8"
+  here_cpu: "here_hot && !here_dr ? clamp(18 + here_pods * 9.5 * wv, 5, 97) : 27 + noise(3)"
+  # ---- 名字
+  dns_rs: "dns_limit != 200 ? '7c9b8f6d54' : '5d78c9869d'"
+  dns_age: "did('dns_change') ? str(max(1, since('dns_change'))) + 'm' : '41d'"
+  app_rs: "app_gen == 0 ? '6f7d9c8b5' : app_gen % 2 == 1 ? '84b6c7d9f' : '5c9d8e7f6'"
+  app_age: "app_gen == 0 ? '21d' : str(max(1, since('app_rollout'))) + 'm'"
+  job_name: "job_gen == 0 ? 'geo-backfill-29928600' : 'geo-backfill-manual'"
+  job_age: "job_gen == 0 ? str(18 + minute) + 'm' : str(max(1, since('rerun'))) + 'm'"
+  p_dbg: "clamp((drop11 * 0.7 + dns_fail + race_hot) * 2.5, 0, 0.95)"
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  - id: timers
+    do:
+      - when: dns_down_left > 0
+        add: { dns_down_left: -1 }
+      - when: dns_rolling > 0
+        add: { dns_rolling: -1 }
+      - when: flush_pen > 0
+        add: { flush_pen: -1 }
+      - when: drain_pen > 0
+        add: { drain_pen: -1 }
+      - when: app_roll > 0
+        add: { app_roll: -1 }
+      - when: nodelocal_left == 1
+        set: { nodelocal: true, nodelocal_left: 0 }
+        alert: { level: resolved, text: "[kube-system] node-local-dns 已在 12/12 个节点就绪，DNS 查询改走 169.254.20.10 本地缓存" }
+      - when: nodelocal_left > 1
+        add: { nodelocal_left: -1 }
+
+  # cluster-proportional-autoscaler：每 10 秒对一次账，手动扩的副本会被改回去
+  - id: dns-autoscaler
+    when: as_on && dns_replicas != max(as_min, 1) && since('scale_dns') >= 2
+    do:
+      - set: { dns_replicas: "max(as_min, 1)" }
+        tag: as_revert
+
+  - id: job
+    when: job_par > 0 && alive > 0
+    do:
+      - add: { job_done: job_par * 40 * 60 * (1 - p_hot) / 1000000 }
+      - when: job_done >= job_total
+        set: { job_par: 0 }
+        chat: { from: system, text: "[data] Job {{job_name}} Complete（{{fixed(job_total, 1)}}M 条订单回填完毕）" }
+
+  - id: traffic
+    do:
+      - set:
+          p_last: p_lookup
+          p_last_hot: p_hot
+          recent_peak: "max(error_rate, recent_peak * 0.6)"
+          healthy_minutes: "error_rate < 0.01 ? healthy_minutes + 1 : 0"
+          peak_qps: max(peak_qps, dns_q_total)
+          peak_ct: max(peak_ct, ct_pct)
+          last07: "drop07 > 0 ? minute : last07"
+          last11: "drop11 > 0 ? minute : last11"
+          last12: "drop12 > 0 ? minute : last12"
+      - add:
+          ds07: drop07 * (jq + svc_q) * 60
+          ds11: drop11 * (jq + svc_q) * 60
+          ds12: drop12 * (jq + svc_q) * 60
+          failed_reqs: error_rate * 2600 * rush
+          loss: error_rate * 2600 * rush * 30
+          boss_patience: -error_rate * 4
+          cs_anger: error_rate * 9 - 0.6
+      # 老板最受不了的不是故障，是没有消息
+      - when: minute > 20 && since('status_update') > 25 && error_rate > 0.02
+        add: { boss_patience: -0.8 }
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p1, text: "[checkout-api] 错误率 {{fixed(error_rate * 100, 1)}}%：getaddrinfo EAI_AGAIN inventory-svc" }
+  - at: 0
+    alert: { level: p2, text: "[CPUThrottlingHigh] {{fixed(throttle_pct, 0)}}% throttling of CPU in namespace kube-system for container coredns" }
+  - at: 0
+    chat: { from: cs, text: "@值班 用户反馈下单时不时报「网络开小差」，点两次又好了。黑五第一晚啊……" }
+  - at: 1
+    chat: { from: ops, text: "大促看板上支付转化率掉了 {{fixed(min(error_rate * 60 + 2, 15), 0)}} 个点，美西现在是晚饭后的下单高峰 🙏" }
+  - at: 3
+    chat: { from: boss, text: "@值班 什么情况？多久能好？" }
+  - at: 5
+    when: "!did('raise_retry')"
+    chat: { from: dev, text: "结算服务三周没发过版了。日志里全是 getaddrinfo EAI_AGAIN，偶尔还有 i/o timeout，是 DNS 挂了吗？要不我把上游重试从 2 次改成 5 次先顶一下？改环境变量 UPSTREAM_RETRIES 就行" }
+  - at: 7
+    when: "!did('restart_dns') && !did('kill_dns')"
+    chat: { from: intern, text: "DNS 的问题？重启一下 CoreDNS 呗，我本地 minikube 每次都是这么好的 😂" }
+  - at: 10
+    when: error_rate > 0.02 || recent_peak > 0.05
+    chat: { from: cs, text: "进线 200+ 了，有用户说点了三次「提交订单」才成功，怕重复扣款" }
+  - at: 12
+    when: recent_peak > 0.03
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 14
+    when: "recent_peak > 0.03 && !did('etc_hosts')"
+    chat: { from: intern, text: "要不在 Pod 的 /etc/hosts 里把服务地址写死？Service 的 ClusterIP 又不会变，绕开 DNS 不就完了" }
+  - at: 17
+    when: "recent_peak > 0.03 && !did('drain_node')"
+    chat: { from: dev, text: "我统计了一下报错的 Pod，好像都集中在 k8s-node-07、11、12 这三台上。要不把这三台踢了？" }
+  - at: 20
+    when: recent_peak > 0.03
+    chat: { from: ops, text: "竞品的黑五页面丝滑得很……我们这边每 20 单就有 1 单卡住" }
+  - at: 23
+    when: recent_peak > 0.03
+    chat: { from: boss, text: "给我一个 ETA。现在、立刻。" }
+    do: [{ add: { boss_patience: -5 } }]
+  - at: 28
+    when: recent_peak > 0.03
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 34
+    when: "!found('conntrack') && recent_peak > 0.03"
+    chat: { from: sre, text: "被吵醒了……「偶尔超时」「集中在几台节点」，先上节点看看 dmesg？那几台 batch 机器是 4 核的小规格，以前被 conntrack 坑过" }
+  - at: 42
+    when: "!found('cronjob') && job_par > 0"
+    chat: { from: data, text: "刚看到群……我们组昨天傍晚上了个 geo-backfill 的 CronJob，凌晨 2 点开始跑，给历史订单补经纬度，会不会有关系？它只是调一个外部 API 啊" }
+  - at: 48
+    when: recent_peak > 0.03
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - id: data-confess
+    when: found('ndots') && (found('cronjob') || found('jobpods'))
+    chat: { from: data, text: "我看了下代码……每条订单 requests.get 一次，没用 Session，也没有 DNS 缓存。api.geo-provider.example.net 只有 3 个点，ndots:5 的话要先拼 4 个搜索域，一次解析变成 10 个查询？？我真不知道这个 😭" }
+  - id: lull-fake
+    when: minute >= 3 && error_rate < 0.01 && recent_peak > 0.03 && job_par > 0 && !job_fixed && alive > 0
+    chat: { from: cs, text: "诶？好像好了？用户说又能下单了 🎉" }
+  - id: lull-relapse
+    when: since('lull_seen') < 999 && error_rate > 0.05
+    chat: { from: cs, text: "？？？又不行了，刚才不是好了吗" }
+  - id: lull-mark
+    when: minute >= 3 && error_rate < 0.01 && recent_peak > 0.03 && job_par > 0 && !job_fixed && alive > 0
+    do: [{ tag: lull_seen }]
+  - id: flap-alert
+    when: error_rate > 0.05 && minute > 1
+    once: false
+    cooldown: 6
+    alert: { level: p1, text: "[checkout-api] 错误率 {{fixed(error_rate * 100, 1)}}%，P99 {{fixed(p99_ms / 1000, 1)}}s" }
+  - id: flap-resolved
+    when: healthy_minutes == 2
+    once: false
+    cooldown: 10
+    alert: { level: resolved, text: "[checkout-api] 错误率 {{fixed(error_rate * 100, 2)}}%，告警已恢复" }
+  - id: conntrack-alert
+    when: ct_pct >= 100 && minute > 2
+    once: false
+    cooldown: 20
+    alert: { level: p2, text: "[node-exporter] NodeConntrackTableFull：batch 节点 conntrack 使用率 100%" }
+  - id: as-revert-1
+    when: count('as_revert') == 1
+    chat: { from: intern, text: "哥，coredns 怎么又变回 2 个 Pod 了？你刚才不是扩容了吗 🤔" }
+  - id: as-revert-2
+    when: count('as_revert') == 3
+    chat: { from: dev, text: "coredns 的副本数一直在 2 和你扩的数之间跳，是不是有什么东西在跟你抢？" }
+  - id: retry-worse
+    when: since('raise_retry') == 3 && error_rate > 0.05
+    chat: { from: dev, text: "怎么改了重试更糟了……每次 DNS 超时要等 5 秒，重试 5 次请求直接被网关 504 了，inventory-svc 那边 QPS 也翻倍了" }
+  - id: retry-boss
+    when: since('raise_retry') == 6 && error_rate > 0.1
+    chat: { from: boss, text: "错误率怎么还在往上走？？谁改了什么？" }
+    do: [{ add: { boss_patience: -8 } }]
+  - id: kill-dns-cs
+    when: since('kill_dns') == 1
+    chat: { from: cs, text: "现在全挂了！！！App 首页都打不开了！！刚才好歹还能下单！！" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: kill-dns-boss
+    when: since('kill_dns') == 2
+    chat: { from: boss, text: "你刚才到底干了什么？？整个站都断了一分多钟！" }
+  - id: restart-dns-worse
+    when: since('restart_dns') == 1 && error_rate > 0.1
+    chat: { from: cs, text: "刚才那一下更厉害了，十单里有一两单失败……" }
+    do: [{ add: { boss_patience: -4 } }]
+  - id: flush-dev
+    when: since('flush_ct') == 1
+    chat: { from: dev, text: "刚才那台节点上所有 Pod 的连接全断了一遍？数据库连接池重连，日志里一片 ECONNRESET" }
+    do: [{ add: { boss_patience: -5 } }]
+  - id: drain-dev
+    when: since('drain_node') == 1
+    chat: { from: dev, text: "节点上的结算 Pod 被驱逐了，新 Pod 起来要拉镜像、过就绪探针，这两分钟又是一波报错。而且 geo-backfill 的 Pod 全挤到剩下那几台上去了？" }
+    do: [{ add: { boss_patience: -5 } }]
+  - id: hosts-dev
+    when: since('etc_hosts') == 2
+    chat: { from: dev, text: "你改了 Pod 里的 /etc/hosts？那个文件是 kubelet 管的，Pod 一重建就没了。我们有 12 个 Pod 呢" }
+  - id: wrong-rollback
+    when: since('wrong_rollback') == 3
+    chat: { from: dev, text: "pricing-svc 回滚了也没用啊，报错的是所有服务的 DNS，跟昨天那个版本没关系" }
+  - id: nodelocal-bad
+    when: nodelocal_bad
+    alert: { level: p2, text: "[kube-system] node-local-dns-* CrashLoopBackOff：invalid -localip __PILLAR__LOCAL__DNS__" }
+  - id: job-stopped-data
+    when: since('stop_job') == 4 && !did('rerun')
+    chat: { from: data, text: "Job 停了的话……回填明天白天再跑也行，风控模型早上 9 点才要用。我先把 ndots 改了 🙇" }
+  - id: cron-only
+    when: since('suspend_cron') == 3 && job_par > 0 && !job_fixed && error_rate > 0.02
+    chat: { from: intern, text: "CronJob 已经 suspend 了，为什么那些 geo-backfill 的 Pod 还在跑？" }
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && recent_peak > 0.02
+    chat: { from: boss, text: "快半小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我自己上了。把 kubeconfig 发我。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "我已经把 CEO 拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: recovered-hint
+    when: healthy_minutes >= 5 && !did('declare')
+    chat: { from: boss, text: "监控看着稳了？稳了就在群里发个通报（incident resolve），然后写复盘。" }
+  - id: morning
+    when: hour >= 7 && error_rate > 0.03
+    alert: { level: p1, text: "[checkout-api] 早高峰流量上涨，错误率 {{fixed(error_rate * 100, 1)}}%" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: errors, label: 结算接口错误率, value: error_rate * 100, unit: "%", max: 30, warn: 1, crit: 5, decimals: 1 }
+  - { id: p99, label: 结算接口 P99, value: p99_ms / 1000, unit: s, warn: 1, crit: 3, decimals: 2 }
+  - { id: dnsq, label: 集群 DNS 查询量, value: dns_q_total / 1000, unit: k/s, warn: 8, crit: 12, decimals: 1 }
+  - { id: dnscpu, label: CoreDNS CPU 节流, value: throttle_pct, unit: "%", max: 100, warn: 25, crit: 50, decimals: 0 }
+  - { id: ct, label: batch 节点 conntrack 使用率, value: ct_pct, unit: "%", max: 100, warn: 80, crit: 95, decimals: 0 }
+  - { id: drops, label: conntrack 丢包, value: drops_ps, unit: "/s", warn: 1, crit: 100, decimals: 0 }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 客服群怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  node:
+    prompt: "oncall@k8s-node-{{node_s}}:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to k8s-node-{{node_s}} closed."
+  dbg:
+    prompt: "root@dnsutils:/# "
+    exit_to: jump
+    exit_output: "exit\npod \"dnsutils\" deleted"
+  app:
+    prompt: "/app $ "
+    exit_to: jump
+    exit_output: "exit"
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: |
+      你在群里发了一条消息：【已恢复】结算服务 DNS 解析异常已恢复，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和客服
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 8
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧修。" }
+            add: { boss_patience: -3 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 8, cs_anger: -6 }
+      - when: found('conntrack') || found('ndots')
+        chat: { from: boss, text: "好，有方向就行。抓紧。" }
+
+  - name: incident
+    context: "*"
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: "你打开了飞行模式，把手机扣在床头，翻身睡了过去。黑五？关我什么事。"
+    do:
+      - skip: 163
+      - after: 163
+        do: [{ finish: airplane }]
+
+  - name: date
+    context: "*"
+    output: "Fri Nov 27 {{clock}}:{{(minute * 7 + 10) % 50 + 10}} CST 2026"
+
+  # ======================================================== 跳板机
+  - name: ls
+    aliases: [ls -l, ls -la, ls -al, ls -alF, ls ~]
+    output: "addons/  runbook.md  .bash_history  .kube/"
+
+  - name: ls addons
+    aliases: [ls addons/, ls ~/addons, ls ~/addons/, "ls ** addons", "ls ** addons/", ls addons/nodelocaldns, ls ~/addons/nodelocaldns, "ls ** /home/oncall/addons/nodelocaldns", ls /home/oncall/addons/nodelocaldns]
+    output: |
+      {{contains(input, 'nodelocaldns') ? '' : 'nodelocaldns/'}}{{contains(input, 'nodelocaldns') ? 'README.md  nodelocaldns.yaml  render.sh' + (rendered ? '  nodelocaldns.rendered.yaml' : '') : ''}}
+
+  - name: cat runbook.md
+    aliases: ["cat ~/runbook.md", "less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*"]
+    help: 值班手册
+    output: |
+      # K8s 集群值班手册（prod-sh，最后更新：2026-09）
+
+      ## 集群
+      - 3 个 master + 12 个 worker（k8s-node-01 ~ 12），v1.29，Calico，kube-proxy iptables 模式
+      - k8s-node-01 ~ 09：8C32G，在线服务
+      - k8s-node-07 / 11 / 12：4C16G，batch 池（label node-pool=batch），给离线任务用
+        ⚠ 07 原来是在线池的，扩 batch 池时改了 label，规格没换
+      - 集群 DNS：kube-system/coredns（Service 10.96.0.10），dns-autoscaler 按节点数自动调副本
+
+      ## 常用操作
+      - 登节点：ssh k8s-node-XX（oncall 有 sudo）
+      - 起调试 Pod：kubectl run -it --rm dnsutils --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 --restart=Never -- bash
+      - 业务：namespace=prod（checkout-api / inventory-svc / pricing-svc / coupon-svc）
+      - 离线任务：namespace=data（数据组自己维护）
+
+      ## 待办
+      - [ ] NodeLocal DNSCache（清单在 ~/addons/nodelocaldns/，排期被黑五占了）
+
+      ## 事故沟通
+      - 每 10~15 分钟在群里同步一次进展：incident update <消息>
+      - 恢复后宣布：incident resolve
+
+  - name: cat .bash_history
+    aliases: [cat ~/.bash_history]
+    output: |
+      kubectl get nodes -L node-pool
+      kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide
+      kubectl top pods -n kube-system
+      ssh k8s-node-03
+      kubectl get cm dns-autoscaler -n kube-system -o yaml
+      kubectl -n kube-system set resources deploy/coredns --limits=cpu=200m,memory=170Mi
+      kubectl get pods -A | grep -v Running
+
+  - name: cat ~/addons/nodelocaldns/README.md
+    aliases:
+      - cat addons/nodelocaldns/README.md
+      - cat /home/oncall/addons/nodelocaldns/README.md
+      - less ** /home/oncall/addons/nodelocaldns/README.md
+      - "cat ** README.md"
+    help: NodeLocal DNSCache 的上线说明
+    output: |
+      # NodeLocal DNSCache
+
+      每个节点跑一个 node-local-dns（DaemonSet，hostNetwork），监听 169.254.20.10 和 10.96.0.10。
+      - Pod 的 DNS 查询在本机就被缓存应答，cluster.local 的 NXDOMAIN 也缓存
+      - 给 DNS 流量加 iptables NOTRACK：不再占 conntrack，也没有 A/AAAA 并发插入竞争
+      - 缓存不命中时用 TCP 去问 CoreDNS
+      - iptables 模式下同时拦截 10.96.0.10，**不需要改 kubelet 的 clusterDNS**，已有 Pod 不用重建
+
+      ## 部署
+      nodelocaldns.yaml 是上游模板，里面有 __PILLAR__ 占位符，不能直接 apply！
+        ./render.sh            # 生成 nodelocaldns.rendered.yaml
+        kubectl apply -f nodelocaldns.rendered.yaml
+
+      预发验证过（2026-10-14），生产排期：黑五之后。—— 阿强
+
+  - name: cat ~/addons/nodelocaldns/render.sh
+    aliases: [cat addons/nodelocaldns/render.sh, cat /home/oncall/addons/nodelocaldns/render.sh, "cat ** render.sh"]
+    output: |
+      #!/bin/bash
+      set -euo pipefail
+      cd "$(dirname "$0")"
+      kubedns=$(kubectl get svc kube-dns -n kube-system -o jsonpath={.spec.clusterIP})
+      domain=cluster.local
+      localdns=169.254.20.10
+      sed "s/__PILLAR__LOCAL__DNS__/$localdns/g; s/__PILLAR__DNS__DOMAIN__/$domain/g; s/__PILLAR__DNS__SERVER__/$kubedns/g" \
+        nodelocaldns.yaml > nodelocaldns.rendered.yaml
+      echo "rendered: localdns=$localdns kubedns=$kubedns"
+
+  - name: cat ~/addons/nodelocaldns/nodelocaldns.yaml
+    aliases: [cat addons/nodelocaldns/nodelocaldns.yaml, cat /home/oncall/addons/nodelocaldns/nodelocaldns.yaml, "cat ** nodelocaldns.yaml", "less ** nodelocaldns.yaml"]
+    output: |
+      ...
+          cluster.local:53 {
+              errors
+              cache {
+                      success 9984 30
+                      denial 9984 5
+              }
+              reload
+              loop
+              bind __PILLAR__LOCAL__DNS__ __PILLAR__DNS__SERVER__
+              forward . __PILLAR__CLUSTER__DNS__ {
+                      force_tcp
+              }
+              prometheus :9253
+              health __PILLAR__LOCAL__DNS__:8080
+              }
+      ...
+            containers:
+            - name: node-cache
+              image: registry.k8s.io/dns/k8s-dns-node-cache:1.23.1
+              args: [ "-localip", "__PILLAR__LOCAL__DNS__,__PILLAR__DNS__SERVER__", "-conf", "/etc/Corefile", "-upstreamsvc", "kube-dns-upstream" ]
+      （一共 230 行，还有一堆 __PILLAR__ 占位符。）
+
+  - name: ./render.sh
+    aliases:
+      - bash render.sh
+      - sh render.sh
+      - "./addons/nodelocaldns/render.sh"
+      - "~/addons/nodelocaldns/render.sh"
+      - "bash ** render.sh"
+      - "/home/oncall/addons/nodelocaldns/render.sh"
+    help: 渲染 NodeLocal DNSCache 清单
+    tag: render
+    output: "rendered: localdns=169.254.20.10 kubedns=10.96.0.10"
+    do: [{ set: { rendered: true } }]
+
+  - name: kubectl apply -f nodelocaldns.rendered.yaml
+    aliases:
+      - "kubectl apply -f ** nodelocaldns.rendered.yaml"
+      - "kubectl apply -f ** nodelocaldns.rendered.yaml **"
+      - "kubectl apply ** -f ** nodelocaldns.rendered.yaml"
+      - "kubectl create -f ** nodelocaldns.rendered.yaml"
+    help: 部署 NodeLocal DNSCache
+    variants:
+      - when: "!rendered"
+        output: "error: the path \"nodelocaldns.rendered.yaml\" does not exist"
+      - when: nodelocal || nodelocal_left > 0
+        output: |
+          serviceaccount/node-local-dns unchanged
+          service/kube-dns-upstream unchanged
+          service/node-local-dns unchanged
+          configmap/node-local-dns unchanged
+          daemonset.apps/node-local-dns unchanged
+    tag: nodelocal
+    output: |
+      serviceaccount/node-local-dns created
+      service/kube-dns-upstream created
+      service/node-local-dns created
+      configmap/node-local-dns {{nodelocal_bad ? 'configured' : 'created'}}
+      daemonset.apps/node-local-dns {{nodelocal_bad ? 'configured' : 'created'}}
+      （DaemonSet 开始在 12 个节点上滚动，每个节点起来以后，那台机器上的 DNS 就改走本地缓存、不再进 conntrack。）
+    do: [{ set: { nodelocal_left: 3, nodelocal_bad: false } }]
+
+  - name: kubectl apply -f nodelocaldns.yaml
+    aliases:
+      - "kubectl apply -f ** nodelocaldns.yaml"
+      - "kubectl apply -f ** nodelocaldns.yaml **"
+      - "kubectl apply ** -f ** nodelocaldns.yaml"
+      - "kubectl create -f ** nodelocaldns.yaml"
+    variants:
+      - when: nodelocal || nodelocal_left > 0
+        output: "daemonset.apps/node-local-dns configured\n（你用没渲染的模板把正常的配置覆盖了……还好 DaemonSet 的滚动更新卡在了第一个 Pod。）"
+    tag: nodelocal_raw
+    output: |
+      serviceaccount/node-local-dns created
+      service/kube-dns-upstream created
+      service/node-local-dns created
+      configmap/node-local-dns created
+      daemonset.apps/node-local-dns created
+    do: [{ set: { nodelocal_bad: true } }]
+
+  - name: kubectl delete -f ** nodelocaldns**
+    aliases: ["kubectl delete ds node-local-dns **", "kubectl delete daemonset node-local-dns **", "kubectl -n kube-system delete ds node-local-dns"]
+    output: |
+      serviceaccount "node-local-dns" deleted
+      service "kube-dns-upstream" deleted
+      service "node-local-dns" deleted
+      configmap "node-local-dns" deleted
+      daemonset.apps "node-local-dns" deleted
+    do: [{ set: { nodelocal_bad: false, nodelocal: false, nodelocal_left: 0 } }]
+
+  - name: cat /etc/resolv.conf
+    output: |
+      # Generated by NetworkManager
+      search idc-sh.internal
+      nameserver 10.20.0.2
+      nameserver 10.20.0.3
+      （跳板机不在集群里，用的是机房 DNS。）
+
+  - name: dig {name}
+    aliases: ["dig ** {name}", "nslookup {name}", "host {name}", "dig +short {name}"]
+    args: { name: {} }
+    variants:
+      - when: contains(name, 'cluster.local') || contains(name, '-svc') || contains(name, 'checkout')
+        output: |
+
+          ; <<>> DiG 9.18.28-0ubuntu0.22.04.1-Ubuntu <<>> {{name}}
+          ;; global options: +cmd
+          ;; Got answer:
+          ;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 52114
+          ;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1
+
+          ;; Query time: 1 msec
+          ;; SERVER: 10.20.0.2#53(10.20.0.2) (UDP)
+          ;; WHEN: Fri Nov 27 {{clock}}:21 CST 2026
+          ;; MSG SIZE  rcvd: 118
+          （跳板机用的是机房 DNS，当然解析不了集群里的域名。要在集群里测：起一个调试 Pod。）
+    output: |
+
+      ; <<>> DiG 9.18.28-0ubuntu0.22.04.1-Ubuntu <<>> {{name}}
+      ;; global options: +cmd
+      ;; Got answer:
+      ;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 8821
+      ;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+      ;; ANSWER SECTION:
+      {{name}}.	60	IN	A	203.0.113.88
+
+      ;; Query time: 23 msec
+      ;; SERVER: 10.20.0.2#53(10.20.0.2) (UDP)
+      ;; WHEN: Fri Nov 27 {{clock}}:21 CST 2026
+      ;; MSG SIZE  rcvd: 71
+
+  - name: ssh k8s-node-{n}
+    aliases: ["ssh *@k8s-node-{n}", "ssh * k8s-node-{n}", "ssh k8s-node-{n} **", "ssh 10.20.1.1{n}"]
+    help: 登录 K8s 节点（k8s-node-01 ~ 12）
+    args: { n: { type: int } }
+    usage: "ssh: Could not resolve hostname: 用法 ssh k8s-node-01 ~ k8s-node-12"
+    requires:
+      when: n >= 1 && n <= 12
+      else: "ssh: Could not resolve hostname k8s-node-{{n}}: Name or service not known"
+    enter: node
+    output: |
+      Welcome to Ubuntu 22.04.5 LTS (GNU/Linux 5.15.0-125-generic x86_64)
+      Last login: {{n == 7 || n == 11 || n == 12 ? 'Tue Nov 10 15:12:44 2026' : 'Mon Nov 23 10:03:19 2026'}} from 10.20.0.31
+    do: [{ set: { cur: n } }]
+
+  - name: kubectl debug node/k8s-node-{n} **
+    args: { n: { type: int } }
+    requires:
+      when: n >= 1 && n <= 12
+      else: "Error from server (NotFound): nodes \"k8s-node-{{n}}\" not found"
+    enter: node
+    output: |
+      Creating debugging pod node-debugger-k8s-node-{{n < 10 ? '0' + str(n) : str(n)}}-x8k2p with container debugger on node k8s-node-{{n < 10 ? '0' + str(n) : str(n)}}.
+      If you don't see a command prompt, try pressing enter.
+      （你 chroot /host 进了节点。）
+    do: [{ set: { cur: n } }]
+
+  - name: ssh {host}
+    args: { host: {} }
+    output: "ssh: Could not resolve hostname {{host}}: Name or service not known"
+
+  # ---------------------------------------------- 节点
+  - name: kubectl get nodes
+    aliases: ["kubectl get nodes **", "kubectl get node **", "kubectl get no **", "kubectl get node", "kubectl get no"]
+    help: 看节点
+    output: |
+      NAME            STATUS                     ROLES           AGE    VERSION{{contains(input, '-L') || contains(input, 'label') ? '   NODE-POOL' : ''}}
+      k8s-master-01   Ready                      control-plane   612d   v1.29.8
+      k8s-master-02   Ready                      control-plane   612d   v1.29.8
+      k8s-master-03   Ready                      control-plane   612d   v1.29.8
+      {{#each i in range(1, 13)}}
+      k8s-node-{{i < 10 ? '0' + str(i) : str(i)}}     {{padr((i == 7 && dr07) || (i == 11 && dr11) || (i == 12 && dr12) ? 'Ready,SchedulingDisabled' : 'Ready', 27)}}<none>          {{i == 11 || i == 12 ? '96d ' : '612d'}}   v1.29.8{{contains(input, '-L') || contains(input, 'label') ? '   ' + (i == 7 || i == 11 || i == 12 ? 'batch' : 'online') : ''}}
+      {{/each}}
+
+  - name: kubectl top nodes
+    aliases: ["kubectl top node", "kubectl top nodes **", "kubectl top node **", "kubectl top no"]
+    help: 看节点 CPU / 内存
+    output: |
+      NAME            CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+      k8s-master-01   412m         10%    5120Mi          65%
+      k8s-master-02   388m         9%     4882Mi          62%
+      k8s-master-03   401m         10%    4931Mi          63%
+      {{#each i in range(1, 13)}}
+      k8s-node-{{i < 10 ? '0' + str(i) : str(i)}}     {{padr(str(round((i == 7 && !dr07) || (i == 11 && !dr11) || (i == 12 && !dr12) ? clamp(18 + jpn * 9.5 * wv, 5, 97) * 40 : 2100 + i * 97)) + 'm', 13)}}{{padr(str(round((i == 7 && !dr07) || (i == 11 && !dr11) || (i == 12 && !dr12) ? clamp(18 + jpn * 9.5 * wv, 5, 97) : (2100 + i * 97) / 80)) + '%', 7)}}{{padr(str(i == 7 || i == 11 || i == 12 ? 9123 + i * 31 : 17211 + i * 113) + 'Mi', 16)}}{{i == 7 || i == 11 || i == 12 ? 58 : 54 + i % 5}}%
+      {{/each}}
+
+  - name: kubectl describe node k8s-node-{n}
+    aliases: ["kubectl describe node k8s-node-{n} **", "kubectl describe nodes k8s-node-{n}", "kubectl describe no k8s-node-{n}"]
+    args: { n: { type: int } }
+    requires:
+      when: n >= 1 && n <= 12
+      else: "Error from server (NotFound): nodes \"k8s-node-{{n}}\" not found"
+    output: |
+      Name:               k8s-node-{{n < 10 ? '0' + str(n) : str(n)}}
+      Roles:              <none>
+      Labels:             kubernetes.io/hostname=k8s-node-{{n < 10 ? '0' + str(n) : str(n)}}
+                          kubernetes.io/os=linux
+                          node-pool={{n == 7 || n == 11 || n == 12 ? 'batch' : 'online'}}
+      Taints:             {{(n == 7 && dr07) || (n == 11 && dr11) || (n == 12 && dr12) ? 'node.kubernetes.io/unschedulable:NoSchedule' : '<none>'}}
+      Unschedulable:      {{(n == 7 && dr07) || (n == 11 && dr11) || (n == 12 && dr12) ? 'true' : 'false'}}
+      Conditions:
+        Type                 Status  Reason                       Message
+        ----                 ------  ------                       -------
+        MemoryPressure       False   KubeletHasSufficientMemory   kubelet has sufficient memory available
+        DiskPressure         False   KubeletHasNoDiskPressure     kubelet has no disk pressure
+        PIDPressure          False   KubeletHasSufficientPID      kubelet has sufficient PID available
+        Ready                True    KubeletReady                 kubelet is posting ready status
+      Addresses:
+        InternalIP:  10.20.1.{{10 + n}}
+      Capacity:
+        cpu:                {{n == 7 || n == 11 || n == 12 ? 4 : 8}}
+        memory:             {{n == 7 || n == 11 || n == 12 ? '16365244Ki' : '32863412Ki'}}
+        pods:               110
+      System Info:
+        Kernel Version:             5.15.0-125-generic
+        OS Image:                   Ubuntu 22.04.5 LTS
+        Container Runtime Version:  containerd://1.7.22
+        Kubelet Version:            v1.29.8
+        Kube-Proxy Version:         v1.29.8
+      PodCIDR:                      10.244.{{n}}.0/24
+      Non-terminated Pods:          ({{(n == 7 || n == 11 || n == 12) && !((n == 7 && dr07) || (n == 11 && dr11) || (n == 12 && dr12)) ? round(jpn) + 5 : 14}} in total)
+      Allocated resources:
+        Resource           Requests      Limits
+        --------           --------      ------
+        cpu                {{(n == 7 || n == 11 || n == 12) && !((n == 7 && dr07) || (n == 11 && dr11) || (n == 12 && dr12)) ? str(round(jpn * 250 + 850)) + 'm (' + str(round((jpn * 250 + 850) / 40)) + '%)' : '5850m (73%)'}}   {{(n == 7 || n == 11 || n == 12) ? '0 (0%)' : '12 (150%)'}}
+      Events:                       <none>
+      {{#if n == 7 || n == 11 || n == 12}}
+      （节点本身很健康：Ready，没有任何 Pressure。batch 池没有 taint，在线服务的 Pod 也会被调度上来。）
+      {{/if}}
+
+  # ---------------------------------------------- Pod 列表
+  - name: kubectl get pods -n kube-system -l k8s-app=kube-dns
+    aliases:
+      - "kubectl get pods ** k8s-app=kube-dns **"
+      - "kubectl get po ** k8s-app=kube-dns **"
+      - "kubectl -n kube-system get pods ** k8s-app=kube-dns **"
+      - "kubectl -n kube-system get po ** k8s-app=kube-dns **"
+      - "kubectl get pods ** *coredns* **"
+      - "kubectl get pods -n kube-system **"
+      - "kubectl get po -n kube-system **"
+      - "kubectl -n kube-system get pods **"
+      - "kubectl -n kube-system get po **"
+      - "kubectl get pods -n kube-system"
+      - "kubectl -n kube-system get pods"
+    help: 看 CoreDNS 的 Pod
+    clue: dnspods
+    output: |
+      {{padr('NAME', (contains(input, 'kube-dns') || contains(input, 'coredns') ? 27 : 42))}}READY   STATUS              RESTARTS   AGE   {{contains(input, 'wide') ? 'IP            NODE          NOMINATED NODE   READINESS GATES' : ''}}
+      {{#each i in range(dns_replicas)}}
+      {{padr('coredns-' + dns_rs + '-' + (i == 0 ? (did('dns_change') ? 'pz6vc' : '7xk2p') : i == 1 ? (did('dns_change') ? 'tw8hn' : 'q9w4z') : i == 2 ? 'h4dcn' : i == 3 ? 'm8r2v' : i == 4 ? 'b7kzx' : i == 5 ? 'c2qlw' : i == 6 ? 'r5n9t' : i == 7 ? 'v3xjd' : 'k' + str(i) + 'f7p'), (contains(input, 'kube-dns') || contains(input, 'coredns') ? 27 : 42))}}{{dns_down_left > 0 || (dns_rolling > 0 && i == 0) ? '0/1     ContainerCreating   ' : '1/1     Running             '}}0          {{padr(i >= 2 ? str(max(1, since('scale_dns'))) + 'm' : dns_age, 6)}}{{contains(input, 'wide') ? padr('10.244.' + str((i == 0 ? 2 : i == 1 ? 5 : (i * 3) % 9 + 1)) + '.' + str(i == 0 ? 13 : i == 1 ? 9 : 13 + i * 4), 14) + 'k8s-node-0' + str((i == 0 ? 2 : i == 1 ? 5 : (i * 3) % 9 + 1)) + '   <none>           <none>' : ''}}
+      {{/each}}
+      {{#if !contains(input, 'kube-dns') && !contains(input, 'coredns')}}
+      calico-kube-controllers-6c7b8d4f9-xq2lm   1/1     Running             0          402d
+      dns-autoscaler-7b9c6d5f8-j2k8n            {{as_on ? '1/1     Running             0          402d' : ''}}
+      etcd-k8s-master-01                        1/1     Running             3          612d
+      kube-apiserver-k8s-master-01              1/1     Running             3          612d
+      kube-proxy-x9z7d                          1/1     Running             0          96d
+      metrics-server-5f8d6c9b7-w4p2r            1/1     Running             0          188d
+      {{#if nodelocal || nodelocal_left > 0 || nodelocal_bad}}
+      node-local-dns-8kd2x                      {{nodelocal_bad ? '0/1     CrashLoopBackOff    4' : nodelocal ? '1/1     Running             0' : '0/1     ContainerCreating   0'}}          {{max(1, since('nodelocal'))}}m
+      {{/if}}
+      （省略了 calico-node / kube-proxy 等 DaemonSet 的另外 30 多个 Pod。）
+      {{/if}}
+
+  - name: kubectl get pods -n data
+    aliases:
+      - "kubectl get pods -n data **"
+      - "kubectl get po -n data **"
+      - "kubectl -n data get pods **"
+      - "kubectl -n data get po **"
+      - "kubectl -n data get pods"
+      - "kubectl get pods ** -n data"
+      - "kubectl get pods ** -n data **"
+      - "kubectl get pods ** job-name=**"
+    help: 看离线任务的 Pod
+    clue: jobpods
+    output: |
+      {{padr('NAME', 30)}}READY   STATUS    RESTARTS   AGE   {{contains(input, 'wide') ? 'IP             NODE          NOMINATED NODE   READINESS GATES' : ''}}
+      {{#each i in range(min(job_par, 24))}}
+      {{padr(job_name + '-' + (i == 0 ? 'x7k2p' : i == 1 ? 'b9q4m' : i == 2 ? 'd2w8z' : i == 3 ? 'f5n7c' : i == 4 ? 'g8r2v' : i == 5 ? 'h3t6x' : i == 6 ? 'j9p4k' : i == 7 ? 'k2m8s' : i == 8 ? 'l6v3q' : i == 9 ? 'm4x9w' : i == 10 ? 'n8c2t' : i == 11 ? 'p5z7d' : i == 12 ? 'q2h6r' : i == 13 ? 'r7b3n' : i == 14 ? 's4k9f' : i == 15 ? 't8w2l' : i == 16 ? 'v3j6m' : i == 17 ? 'w9q4x' : i == 18 ? 'x2n8b' : i == 19 ? 'z6t3c' : i == 20 ? 'c4r7h' : i == 21 ? 'b8m2j' : i == 22 ? 'd5x9v' : 'f9k4q'), 30)}}{{alive > 0 ? '1/1     Running   ' : '0/1     Pending   '}}{{did('drain_node') && alive > 0 ? i % 3 : 0}}          {{padr(job_age, 6)}}{{contains(input, 'wide') ? (alive == 0 ? '<none>         <none>        ' : padr('10.244.' + str(alive == 3 ? (i % 3 == 0 ? 7 : i % 3 == 1 ? 11 : 12) : alive == 2 ? (dr07 ? (i % 2 == 0 ? 11 : 12) : dr11 ? (i % 2 == 0 ? 7 : 12) : (i % 2 == 0 ? 7 : 11)) : (!dr07 ? 7 : !dr11 ? 11 : 12)) + '.' + str(30 + i), 15) + 'k8s-node-' + str(alive == 3 ? (i % 3 == 0 ? '07' : i % 3 == 1 ? '11' : '12') : alive == 2 ? (dr07 ? (i % 2 == 0 ? '11' : '12') : dr11 ? (i % 2 == 0 ? '07' : '12') : (i % 2 == 0 ? '07' : '11')) : (!dr07 ? '07' : !dr11 ? '11' : '12')) + '   ') + '<none>           <none>' : ''}}
+      {{/each}}
+      {{#if job_par > 24}}
+      （……还有 {{job_par - 24}} 个，两个 Job 同时在跑。）
+      {{/if}}
+      {{#if job_par == 0}}
+      {{job_suspended || did('stop_job') ? 'No resources found in data namespace.' : 'No resources found in data namespace.'}}
+      {{/if}}
+
+  - name: kubectl get pods -n prod
+    aliases:
+      - "kubectl get pods -n prod **"
+      - "kubectl get po -n prod **"
+      - "kubectl -n prod get pods **"
+      - "kubectl -n prod get po **"
+      - "kubectl -n prod get pods"
+      - "kubectl get pods"
+      - "kubectl get pods -o wide"
+      - "kubectl get pods ** -n prod"
+      - "kubectl get pods ** -n prod **"
+      - "kubectl get pods ** app=checkout-api **"
+    help: 看业务 Pod
+    clue: podnodes
+    output: |
+      NAME                              READY   STATUS    RESTARTS   AGE   {{contains(input, 'wide') ? 'IP             NODE          NOMINATED NODE   READINESS GATES' : ''}}
+      {{#each i in range(12)}}
+      {{padr('checkout-api-' + app_rs + '-' + (i == 0 ? '2kq9x' : i == 1 ? '7hzpl' : i == 2 ? 'b4m8t' : i == 3 ? 'd9xqv' : i == 4 ? 'f2wnc' : i == 5 ? 'gk7rs' : i == 6 ? 'j5p2d' : i == 7 ? 'lq8vz' : i == 8 ? 'm3t6b' : i == 9 ? 'n7c4k' : i == 10 ? 'r9w2h' : 'x4j8f'), 34)}}1/1     Running   0          {{padr(app_age, 6)}}{{contains(input, 'wide') ? padr('10.244.' + str((i * 5 + 3) % 12 + 1) + '.' + str(20 + i), 15) + 'k8s-node-' + ((i * 5 + 3) % 12 + 1 < 10 ? '0' : '') + str(((i * 5 + 3) % 12 + 1 == 7 && dr07) ? 3 : ((i * 5 + 3) % 12 + 1 == 11 && dr11) ? 10 : ((i * 5 + 3) % 12 + 1 == 12 && dr12) ? 9 : (i * 5 + 3) % 12 + 1) + '   <none>           <none>' : ''}}
+      {{/each}}
+      coupon-svc-7c8d9e6f5-4kx2n        1/1     Running   0          9d    {{contains(input, 'wide') ? '10.244.3.41    k8s-node-03   <none>           <none>' : ''}}
+      coupon-svc-7c8d9e6f5-h8w3m        1/1     Running   0          9d    {{contains(input, 'wide') ? '10.244.12.41   k8s-node-12   <none>           <none>' : ''}}
+      inventory-svc-5b6c7d8e9-2pq7z     1/1     Running   0          16d   {{contains(input, 'wide') ? '10.244.1.52    k8s-node-01   <none>           <none>' : ''}}
+      inventory-svc-5b6c7d8e9-9tk4x     1/1     Running   0          16d   {{contains(input, 'wide') ? '10.244.11.52   k8s-node-11   <none>           <none>' : ''}}
+      inventory-svc-5b6c7d8e9-v6m3r     1/1     Running   0          16d   {{contains(input, 'wide') ? '10.244.6.52    k8s-node-06   <none>           <none>' : ''}}
+      pricing-svc-{{did('wrong_rollback') ? '6d7e8f9a1' : '8f9a1b2c3'}}-c5r8n       1/1     Running   0          {{did('wrong_rollback') ? padr(str(max(1, since('wrong_rollback'))) + 'm', 6) : '4h    '}}{{contains(input, 'wide') ? '10.244.7.61    k8s-node-07   <none>           <none>' : ''}}
+      pricing-svc-{{did('wrong_rollback') ? '6d7e8f9a1' : '8f9a1b2c3'}}-w2j6q       1/1     Running   0          {{did('wrong_rollback') ? padr(str(max(1, since('wrong_rollback'))) + 'm', 6) : '4h    '}}{{contains(input, 'wide') ? '10.244.4.61    k8s-node-04   <none>           <none>' : ''}}
+      {{#if !contains(input, 'wide')}}
+      （加 -o wide 可以看到每个 Pod 在哪台节点上。）
+      {{/if}}
+
+  - name: kubectl get pods -A
+    aliases:
+      - "kubectl get pods -A **"
+      - "kubectl get pods --all-namespaces **"
+      - "kubectl get po -A **"
+      - "kubectl get pods --all-namespaces"
+      - "kubectl get po -A"
+    output: |
+      NAMESPACE     NAME                                       READY   STATUS    RESTARTS   AGE{{contains(input, 'wide') ? '     NODE' : ''}}
+      data          {{job_name}}-x7k2p                {{job_par > 0 ? (alive > 0 ? '1/1     Running ' : '0/1     Pending ') : '0/1     Completed'}}  0          {{padr(job_age, 8)}}{{contains(input, 'wide') ? (dr07 ? 'k8s-node-11' : 'k8s-node-07') : ''}}
+      data          {{job_name}}-b9q4m                {{job_par > 0 ? (alive > 0 ? '1/1     Running ' : '0/1     Pending ') : '0/1     Completed'}}  0          {{padr(job_age, 8)}}{{contains(input, 'wide') ? (dr11 ? 'k8s-node-12' : 'k8s-node-11') : ''}}
+      data          {{job_name}}-d2w8z                {{job_par > 0 ? (alive > 0 ? '1/1     Running ' : '0/1     Pending ') : '0/1     Completed'}}  0          {{padr(job_age, 8)}}{{contains(input, 'wide') ? (dr12 ? 'k8s-node-11' : 'k8s-node-12') : ''}}
+      {{#if job_par > 3}}
+      data          …（geo-backfill 一共 {{job_par}} 个 Pod，全在 k8s-node-07 / 11 / 12 上）
+      {{/if}}
+      kube-system   coredns-{{dns_rs}}-{{did('dns_change') ? 'pz6vc' : '7xk2p'}}                   1/1     Running   0          {{padr(dns_age, 8)}}{{contains(input, 'wide') ? 'k8s-node-02' : ''}}
+      kube-system   coredns-{{dns_rs}}-{{did('dns_change') ? 'tw8hn' : 'q9w4z'}}                   1/1     Running   0          {{padr(dns_age, 8)}}{{contains(input, 'wide') ? 'k8s-node-05' : ''}}
+      kube-system   dns-autoscaler-7b9c6d5f8-j2k8n             1/1     Running   0          402d    {{contains(input, 'wide') ? 'k8s-node-01' : ''}}
+      kube-system   kube-proxy-x9z7d                           1/1     Running   0          96d     {{contains(input, 'wide') ? 'k8s-node-07' : ''}}
+      prod          {{padr('checkout-api-' + app_rs + '-' + '2kq9x', 43)}}1/1     Running   0          {{padr(app_age, 8)}}{{contains(input, 'wide') ? 'k8s-node-04' : ''}}
+      prod          {{padr('checkout-api-' + app_rs + '-' + 'd9xqv', 43)}}1/1     Running   0          {{padr(app_age, 8)}}{{contains(input, 'wide') ? (dr07 ? 'k8s-node-03' : 'k8s-node-07') : ''}}
+      prod          {{padr('checkout-api-' + app_rs + '-' + 'f2wnc', 43)}}1/1     Running   0          {{padr(app_age, 8)}}{{contains(input, 'wide') ? (dr12 ? 'k8s-node-09' : 'k8s-node-12') : ''}}
+      prod          {{padr('checkout-api-' + app_rs + '-' + 'x4j8f', 43)}}1/1     Running   0          {{padr(app_age, 8)}}{{contains(input, 'wide') ? (dr11 ? 'k8s-node-10' : 'k8s-node-11') : ''}}
+      prod          inventory-svc-5b6c7d8e9-9tk4x              1/1     Running   0          16d     {{contains(input, 'wide') ? 'k8s-node-11' : ''}}
+      prod          pricing-svc-8f9a1b2c3-c5r8n                1/1     Running   0          4h      {{contains(input, 'wide') ? 'k8s-node-07' : ''}}
+      （输出太长，这里只摘了一部分。按 namespace 分开看会清楚一点：-n prod / -n data / -n kube-system。）
+
+  - name: kubectl top pods -n kube-system
+    aliases:
+      - "kubectl top pods -n kube-system **"
+      - "kubectl top pod -n kube-system **"
+      - "kubectl top po -n kube-system **"
+      - "kubectl -n kube-system top pods **"
+      - "kubectl -n kube-system top pod **"
+      - "kubectl top pods ** kube-dns **"
+      - "kubectl -n kube-system top pods"
+      - "kubectl top pods -n kube-system"
+    help: 看 CoreDNS 的 CPU
+    clue: throttle
+    output: |
+      NAME                                       CPU(cores)   MEMORY(bytes)
+      {{#each i in range(dns_ready)}}
+      coredns-{{dns_rs}}-{{i == 0 ? (did('dns_change') ? 'pz6vc' : '7xk2p') : i == 1 ? (did('dns_change') ? 'tw8hn' : 'q9w4z') : i == 2 ? 'h4dcn' : i == 3 ? 'm8r2v' : i == 4 ? 'b7kzx' : i == 5 ? 'c2qlw' : i == 6 ? 'r5n9t' : i == 7 ? 'v3xjd' : 'k' + str(i) + 'f7p'}}                   {{padr(str(round(dns_pod_m * (1 + noise(0.02)))) + 'm', 13)}}{{38 + i * 3}}Mi
+      {{/each}}
+      dns-autoscaler-7b9c6d5f8-j2k8n             1m           9Mi
+      metrics-server-5f8d6c9b7-w4p2r             6m           31Mi
+      {{#if dns_pod_m > dns_limit * 0.9}}
+      （CoreDNS 的 CPU 贴着 {{dns_limit}}m 的 limit 一动不动——它被节流了。）
+      {{/if}}
+
+  - name: kubectl top pods -n data
+    aliases: ["kubectl top pods -n data **", "kubectl top pod -n data **", "kubectl -n data top pods **", "kubectl -n data top pods", "kubectl top pods -n data"]
+    output: |
+      NAME                          CPU(cores)   MEMORY(bytes)
+      {{#each i in range(min(job_par, 8))}}
+      {{padr(job_name + '-' + (i == 0 ? 'x7k2p' : i == 1 ? 'b9q4m' : i == 2 ? 'd2w8z' : i == 3 ? 'f5n7c' : i == 4 ? 'g8r2v' : i == 5 ? 'h3t6x' : i == 6 ? 'j9p4k' : 'k2m8s'), 30)}}{{padr(str(round(380 * wv + i * 7)) + 'm', 13)}}{{212 + i * 3}}Mi
+      {{/each}}
+      {{#if job_par > 8}}
+      （……一共 {{job_par}} 个，都差不多。）
+      {{/if}}
+      {{#if job_par == 0}}
+      No resources found in data namespace.
+      {{/if}}
+
+  - name: kubectl top pods
+    aliases: ["kubectl top pods **", "kubectl top pod **", "kubectl top po **", "kubectl -n prod top pods **"]
+    output: |
+      NAME                                CPU(cores)   MEMORY(bytes)
+      {{#each i in range(4)}}
+      {{padr('checkout-api-' + app_rs + '-' + (i == 0 ? '2kq9x' : i == 1 ? '7hzpl' : i == 2 ? 'b4m8t' : 'd9xqv'), 36)}}{{padr(str(round(140 + i * 11 + p_lookup * 900)) + 'm', 13)}}{{301 + i * 9}}Mi
+      {{/each}}
+      （业务 Pod 的 CPU 都不高。它们不是忙，是在等。）
+
+  # ---------------------------------------------- 业务日志
+  - name: kubectl logs ** *checkout-api* **
+    aliases: ["kubectl logs ** app=checkout-api **"]
+    help: 看结算服务日志
+    clue: applog
+    variants:
+      - when: dns_down_left > 0
+        output: |
+          2026-11-27T{{clock}}:04.112Z ERROR [checkout] POST /api/checkout 502 10013ms - upstream inventory-svc: Error: getaddrinfo EAI_AGAIN inventory-svc
+          2026-11-27T{{clock}}:04.119Z ERROR [checkout] POST /api/checkout 502 10008ms - upstream pricing-svc: Error: getaddrinfo EAI_AGAIN pricing-svc
+          2026-11-27T{{clock}}:04.131Z ERROR [checkout] POST /api/checkout 502 10011ms - upstream coupon-svc: Error: getaddrinfo EAI_AGAIN coupon-svc
+          （每一条都失败了。）
+      - when: error_rate < 0.01 && flush_pen == 0
+        output: |
+          2026-11-27T{{clock}}:02.118Z INFO  [checkout] POST /api/checkout 200 {{round(p99_ms * 0.4)}}ms order=O2611270{{rand_int(10000, 99999)}}
+          2026-11-27T{{clock}}:02.302Z INFO  [checkout] POST /api/checkout 200 {{round(p99_ms * 0.3)}}ms order=O2611270{{rand_int(10000, 99999)}}
+          2026-11-27T{{clock}}:02.775Z INFO  [checkout] POST /api/checkout 200 {{round(p99_ms * 0.35)}}ms order=O2611270{{rand_int(10000, 99999)}}
+          2026-11-27T{{clock}}:03.041Z INFO  [checkout] POST /api/checkout 200 {{round(p99_ms * 0.3)}}ms order=O2611270{{rand_int(10000, 99999)}}
+          {{#if recent_peak > 0.02}}
+          （这一分钟挺干净的。）
+          {{/if}}
+    output: |
+      2026-11-27T{{clock}}:02.118Z INFO  [checkout] POST /api/checkout 200 214ms order=O2611270{{rand_int(10000, 99999)}}
+      2026-11-27T{{clock}}:02.390Z WARN  [checkout] upstream inventory-svc attempt 1/{{app_retries + 1}} failed: Error: getaddrinfo EAI_AGAIN inventory-svc (5003ms)
+      2026-11-27T{{clock}}:02.391Z INFO  [checkout] POST /api/checkout 200 188ms order=O2611270{{rand_int(10000, 99999)}}
+      2026-11-27T{{clock}}:07.412Z ERROR [checkout] POST /api/checkout 502 10021ms - upstream inventory-svc: Error: getaddrinfo EAI_AGAIN inventory-svc
+      2026-11-27T{{clock}}:07.966Z INFO  [checkout] POST /api/checkout 200 231ms order=O2611270{{rand_int(10000, 99999)}}
+      2026-11-27T{{clock}}:08.104Z ERROR [checkout] POST /api/checkout 502 5009ms - upstream pricing-svc: connect ETIMEDOUT 10.96.88.203:8080
+      2026-11-27T{{clock}}:09.233Z INFO  [checkout] POST /api/checkout 200 197ms order=O2611270{{rand_int(10000, 99999)}}
+      2026-11-27T{{clock}}:11.871Z ERROR [checkout] POST /api/checkout 502 10017ms - upstream coupon-svc: Error: getaddrinfo EAI_AGAIN coupon-svc
+      {{#if flush_pen > 0}}
+      2026-11-27T{{clock}}:12.002Z ERROR [checkout] db pool: Error: read ECONNRESET
+      2026-11-27T{{clock}}:12.003Z ERROR [checkout] redis: Error: read ECONNRESET
+      {{/if}}
+      （大部分请求是好的，坏的那些：要么解析不了域名，要么连 Service IP 直接超时。日志前缀里没有 Pod 名，看不出是哪个 Pod 打的。）
+
+  - name: kubectl logs ** *pricing-svc* **
+    aliases: ["kubectl logs ** *inventory-svc* **", "kubectl logs ** *coupon-svc* **"]
+    clue: applog
+    output: |
+      2026/11/27 {{clock}}:05 coupon client: Get "http://coupon-svc:8080/v1/coupons/eligible?uid={{rand_int(10000000, 99999999)}}": dial tcp: lookup coupon-svc on 10.96.0.10:53: read udp 10.244.7.61:{{rand_int(30000, 60000)}}->10.96.0.10:53: i/o timeout
+      2026/11/27 {{clock}}:06 inventory client: Get "http://inventory-svc:8080/v2/stock?sku=88213": dial tcp: lookup inventory-svc.prod.svc.cluster.local: no such host
+      2026/11/27 {{clock}}:09 handled 1822 requests in last 10s, errors=31
+      2026/11/27 {{clock}}:11 coupon client: Get "http://coupon-svc:8080/v1/coupons/eligible?uid={{rand_int(10000000, 99999999)}}": dial tcp 10.96.41.7:8080: i/o timeout
+      （Go 服务这边能看到源地址：10.244.7.61——Pod 在 k8s-node-07 上。还有直接连 Service IP 超时的，那就不只是 DNS 了。）
+
+  - name: kubectl logs ** *coredns* **
+    aliases:
+      - "kubectl logs ** k8s-app=kube-dns **"
+      - "kubectl -n kube-system logs **"
+      - "kubectl logs -n kube-system **"
+      - "kubectl logs ** deploy/coredns **"
+      - "kubectl logs ** *dns-autoscaler* **"
+    help: 看 CoreDNS 日志
+    variants:
+      - when: contains(input, 'autoscaler')
+        clue: autoscaler
+        output: |
+          I1127 01:12:13.118203       1 autoscaler_server.go:120] Cluster status: SchedulableNodes[12], TotalNodes[12], SchedulableCores[84], TotalCores[84]
+          {{#if did('scale_dns') || as_min != 2}}
+          I1127 {{clock}}:13.118261       1 autoscaler_server.go:150] Replicas are not as expected : updating replicas from {{did('as_revert') ? 6 : dns_replicas}} to {{max(as_min, 1)}}
+          {{/if}}
+          {{#if !as_on}}
+          （dns-autoscaler 已经被你停了。）
+          {{/if}}
+    output: |
+      .:53
+      [INFO] plugin/reload: Running configuration SHA512 = 591cf328cccc12bc490481273e738df59329c62c0b729d94e8b61db9961c2fa5f046dd37f1cf888b953814040d180f52594972691cd6ff41be96639138a43908
+      CoreDNS-1.11.1
+      linux/amd64, go1.20.7, ae2bbc2
+      [ERROR] plugin/errors: 2 api.geo-provider.example.net.idc-sh.internal. AAAA: read udp 10.244.2.13:48211->10.20.0.2:53: i/o timeout
+      [ERROR] plugin/errors: 2 api.geo-provider.example.net.idc-sh.internal. A: read udp 10.244.2.13:51907->10.20.0.2:53: i/o timeout
+      [ERROR] plugin/errors: 2 api.geo-provider.example.net. AAAA: read udp 10.244.2.13:39112->10.20.0.3:53: i/o timeout
+      [ERROR] plugin/errors: 2 api.geo-provider.example.net.idc-sh.internal. AAAA: read udp 10.244.2.13:60218->10.20.0.2:53: i/o timeout
+      {{#if did('dns_change')}}
+      [INFO] SIGTERM: Shutting down servers then terminating
+      [INFO] plugin/health: Going into lameduck mode for 5s
+      {{/if}}
+      （CoreDNS 默认只记错误，不记查询。错误全是同一个外部域名，而且是拼了 idc-sh.internal 的版本——这个名字根本不该被查。）
+
+  # ---------------------------------------------- CoreDNS
+  - name: kubectl get deploy -n kube-system
+    aliases: ["kubectl get deploy -n kube-system **", "kubectl -n kube-system get deploy **", "kubectl get deployment -n kube-system **", "kubectl get deploy *coredns* **", "kubectl -n kube-system get deploy", "kubectl get deploy -n kube-system", "kubectl -n kube-system get deployments", "kubectl get deployments -n kube-system"]
+    output: |
+      NAME                      READY   UP-TO-DATE   AVAILABLE   AGE
+      calico-kube-controllers   1/1     1            1           612d
+      coredns                   {{dns_ready}}/{{dns_replicas}}     {{dns_replicas}}            {{dns_ready}}           612d
+      dns-autoscaler            {{as_on ? '1/1     1            1' : '0/0     0            0'}}           402d
+      metrics-server            1/1     1            1           188d
+
+  - name: kubectl describe deploy *coredns* -n kube-system
+    aliases: ["kubectl describe deploy** *coredns* **", "kubectl -n kube-system describe deploy** *coredns*", "kubectl describe pod** coredns**", "kubectl describe pod** ** coredns**", "kubectl -n kube-system describe pod** **"]
+    help: 看 CoreDNS 的资源限制
+    clue: throttle
+    output: |
+      Name:                   coredns
+      Namespace:              kube-system
+      Labels:                 k8s-app=kube-dns
+      Annotations:            deployment.kubernetes.io/revision: {{dns_limit != 200 ? 4 : 3}}
+      Replicas:               {{dns_replicas}} desired | {{dns_replicas}} updated | {{dns_replicas}} total | {{dns_ready}} available
+      StrategyType:           RollingUpdate
+      RollingUpdateStrategy:  1 max unavailable, 25% max surge
+      Pod Template:
+        Labels:           k8s-app=kube-dns
+        Service Account:  coredns
+        Containers:
+         coredns:
+          Image:       registry.k8s.io/coredns/coredns:v1.11.1
+          Ports:       53/UDP, 53/TCP, 9153/TCP
+          Args:
+            -conf
+            /etc/coredns/Corefile
+          Limits:
+      {{#if dns_limit < 8000}}
+            cpu:     {{dns_limit >= 1000 && dns_limit % 1000 == 0 ? str(dns_limit / 1000) : str(dns_limit) + 'm'}}
+      {{/if}}
+            memory:  170Mi
+          Requests:
+            cpu:        100m
+            memory:     70Mi
+          Liveness:     http-get http://:8080/health delay=60s timeout=5s period=10s #success=1 #failure=5
+          Readiness:    http-get http://:8181/ready delay=0s timeout=1s period=10s #success=1 #failure=3
+      Events:
+        Type    Reason             Age    From                   Message
+        ----    ------             ----   ----                   -------
+        {{#if did('scale_dns')}}
+        Normal  ScalingReplicaSet  {{max(1, since('scale_dns'))}}m     deployment-controller  Scaled up replica set coredns-{{dns_rs}} to {{max(dns_replicas, 6)}} from 2
+        {{/if}}
+        {{#if did('as_revert')}}
+        Normal  ScalingReplicaSet  {{max(1, since('as_revert'))}}m     deployment-controller  Scaled down replica set coredns-{{dns_rs}} to {{dns_replicas}} from 6
+        {{/if}}
+        {{#if !did('scale_dns') && !did('as_revert')}}
+        <none>
+        {{/if}}
+      （{{dns_limit >= 8000 ? 'cpu limit 已经去掉了' : 'cpu limit 是 ' + str(dns_limit) + 'm'}}。kubeadm 装出来的 CoreDNS 默认只限内存不限 CPU——这个 limit 是后来有人加的。）
+
+  - name: kubectl get cm *coredns* -n kube-system -o yaml
+    aliases: ["kubectl get cm *coredns* **", "kubectl get configmap *coredns* **", "kubectl -n kube-system get cm *coredns* **", "kubectl -n kube-system get configmap *coredns* **", "kubectl describe cm *coredns* **", "kubectl describe configmap *coredns* **"]
+    help: 看 Corefile
+    output: |
+      apiVersion: v1
+      data:
+        Corefile: |
+          .:53 {
+              errors
+              health {
+                 lameduck 5s
+              }
+              ready
+              kubernetes cluster.local in-addr.arpa ip6.arpa {
+                 pods insecure
+                 fallthrough in-addr.arpa ip6.arpa
+                 ttl 30
+              }
+              prometheus :9153
+              forward . /etc/resolv.conf {
+                 max_concurrent 1000
+              }
+              cache 30
+              loop
+              reload
+              loadbalance
+          }
+      kind: ConfigMap
+      metadata:
+        name: coredns
+        namespace: kube-system
+
+  - name: kubectl edit cm *coredns* -n kube-system
+    aliases: ["kubectl edit cm *coredns* **", "kubectl edit configmap *coredns* **", "kubectl -n kube-system edit cm *coredns*", "kubectl -n kube-system edit configmap *coredns*"]
+    output: |
+      （你在 vim 里盯着 Corefile 看了一会儿。autopath？凌晨三点在生产上改 Corefile，reload 出错就是全集群 DNS 一起陪葬。）
+      （你敲下 :q! 退了出来。）
+      Edit cancelled, no changes made.
+
+  - name: kubectl get cm *dns-autoscaler* -n kube-system -o yaml
+    aliases: ["kubectl get cm *dns-autoscaler* **", "kubectl get configmap *dns-autoscaler* **", "kubectl -n kube-system get cm *dns-autoscaler* **", "kubectl describe cm *dns-autoscaler* **", "kubectl -n kube-system get configmap *dns-autoscaler* **"]
+    help: 看 CoreDNS 自动扩缩的配置
+    clue: autoscaler
+    output: |
+      apiVersion: v1
+      data:
+        linear: '{"coresPerReplica":256,"nodesPerReplica":16,"min":{{as_min}},"preventSinglePointFailure":true}'
+      kind: ConfigMap
+      metadata:
+        name: dns-autoscaler
+        namespace: kube-system
+      （84 核 / 256 = 1，12 个节点 / 16 = 1，取 min={{as_min}}。不管你手动扩到多少，它都会改回 {{max(as_min, 1)}}。）
+
+  - name: kubectl edit cm *dns-autoscaler* -n kube-system
+    aliases:
+      - "kubectl edit cm *dns-autoscaler* **"
+      - "kubectl edit configmap *dns-autoscaler* **"
+      - "kubectl -n kube-system edit cm *dns-autoscaler*"
+      - "kubectl -n kube-system edit configmap *dns-autoscaler*"
+      - "kubectl patch cm *dns-autoscaler* **"
+      - "kubectl patch configmap *dns-autoscaler* **"
+      - "kubectl -n kube-system patch cm *dns-autoscaler* **"
+      - "kubectl -n kube-system patch configmap *dns-autoscaler* **"
+    help: 改 dns-autoscaler 的最小副本数
+    tag: as_fix
+    output: |
+      {{#if contains(input, 'edit')}}
+      （你把 "min":{{as_min}} 改成了 "min":6，:wq）
+      configmap/dns-autoscaler edited
+      {{else}}
+      configmap/dns-autoscaler patched
+      {{/if}}
+      （autoscaler 下一轮对账会把 coredns 调到 6 个副本。）
+    do:
+      - set: { as_min: 6 }
+      - when: as_on
+        set: { dns_replicas: 6 }
+        tag: dns_change
+
+  - name: kubectl scale deploy/coredns -n kube-system --replicas={n}
+    aliases:
+      - "kubectl scale ** *coredns* ** --replicas={n} **"
+      - "kubectl scale ** *coredns* ** --replicas {n} **"
+      - "kubectl scale ** --replicas={n} ** *coredns* **"
+      - "kubectl -n kube-system scale ** *coredns* --replicas={n}"
+      - "kubectl -n kube-system scale ** --replicas={n} ** *coredns*"
+      - "kubectl scale ** *coredns* --replicas={n}"
+      - "kubectl scale ** --replicas={n} ** *coredns*"
+    help: 扩缩 CoreDNS
+    args: { n: { type: int } }
+    usage: "用法：kubectl -n kube-system scale deploy/coredns --replicas=<数量>"
+    variants:
+      - when: n < 1
+        tag: kill_dns
+        output: |
+          deployment.apps/coredns scaled
+          （集群里一个 DNS 都没有了。）
+        do:
+          - set: { dns_down_left: 2 }
+            add: { loss: 30000 }
+      - when: n > 30
+        output: "deployment.apps/coredns scaled\n（{{n}} 个 Pod 大部分 Pending 了：集群没那么多空闲 CPU。你又缩回了 10 个。）"
+        tag: scale_dns
+        do: [{ set: { dns_replicas: 10 }, tag: dns_change }]
+    tag: scale_dns
+    output: |
+      deployment.apps/coredns scaled
+    do: [{ set: { dns_replicas: n } }]
+
+  - name: kubectl scale deploy/dns-autoscaler -n kube-system --replicas=0
+    aliases:
+      - "kubectl scale ** *dns-autoscaler* ** --replicas=0 **"
+      - "kubectl scale ** *dns-autoscaler* --replicas=0"
+      - "kubectl -n kube-system scale ** *dns-autoscaler* --replicas=0"
+      - "kubectl scale ** --replicas=0 ** *dns-autoscaler* **"
+      - "kubectl -n kube-system scale ** --replicas=0 ** *dns-autoscaler*"
+      - "kubectl delete deploy** *dns-autoscaler* **"
+      - "kubectl -n kube-system delete deploy** *dns-autoscaler*"
+    help: 停掉 dns-autoscaler
+    tag: as_off
+    output: "deployment.apps/dns-autoscaler scaled"
+    do: [{ set: { as_on: false } }]
+
+  - name: kubectl scale deploy/dns-autoscaler -n kube-system --replicas=1
+    aliases: ["kubectl scale ** *dns-autoscaler* ** --replicas=1 **", "kubectl -n kube-system scale ** *dns-autoscaler* --replicas=1"]
+    output: "deployment.apps/dns-autoscaler scaled"
+    do: [{ set: { as_on: true } }]
+
+  - name: kubectl set resources ** *coredns* **
+    aliases: ["kubectl -n kube-system set resources ** *coredns* **", "kubectl -n kube-system set resources ** *coredns*", "kubectl set resources ** *coredns*"]
+    help: 改 CoreDNS 的 CPU limit
+    usage: "用法：kubectl -n kube-system set resources deploy/coredns --limits=cpu=1"
+    variants:
+      - when: "!contains(input, 'limits') || !contains(input, 'cpu=')"
+        output: "deployment.apps/coredns resource requirements updated\n（CPU limit 没动，还是 {{dns_limit}}m。）"
+      - when: "(contains(input, 'cpu=0,') || contains(input + ' ', 'cpu=0 ') ? 8000 : contains(input, 'cpu=4') ? 4000 : contains(input, 'cpu=2000m') ? 2000 : contains(input, 'cpu=1500m') ? 1500 : contains(input, 'cpu=1000m') ? 1000 : contains(input, 'cpu=800m') ? 800 : contains(input, 'cpu=600m') ? 600 : contains(input, 'cpu=500m') ? 500 : contains(input, 'cpu=400m') ? 400 : contains(input, 'cpu=300m') ? 300 : contains(input, 'cpu=250m') ? 250 : contains(input, 'cpu=200m') ? 200 : contains(input, 'cpu=100m') ? 100 : contains(input, 'cpu=1.5') ? 1500 : contains(input, 'cpu=0.5') ? 500 : contains(input, 'cpu=2') ? 2000 : contains(input, 'cpu=3') ? 3000 : contains(input, 'cpu=1') ? 1000 : -1) <= 0"
+        output: "error: quantities must match the regular expression '^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$'"
+      - when: "(contains(input, 'cpu=0,') || contains(input + ' ', 'cpu=0 ') ? 8000 : contains(input, 'cpu=4') ? 4000 : contains(input, 'cpu=2000m') ? 2000 : contains(input, 'cpu=1500m') ? 1500 : contains(input, 'cpu=1000m') ? 1000 : contains(input, 'cpu=800m') ? 800 : contains(input, 'cpu=600m') ? 600 : contains(input, 'cpu=500m') ? 500 : contains(input, 'cpu=400m') ? 400 : contains(input, 'cpu=300m') ? 300 : contains(input, 'cpu=250m') ? 250 : contains(input, 'cpu=200m') ? 200 : contains(input, 'cpu=100m') ? 100 : contains(input, 'cpu=1.5') ? 1500 : contains(input, 'cpu=0.5') ? 500 : contains(input, 'cpu=2') ? 2000 : contains(input, 'cpu=3') ? 3000 : contains(input, 'cpu=1') ? 1000 : -1) == dns_limit"
+        output: "deployment.apps/coredns resource requirements updated\n（和原来一样，什么也没变。）"
+    tag: dns_limit
+    output: |
+      deployment.apps/coredns resource requirements updated
+      （Pod 模板变了，coredns 开始滚动更新：先停一个旧的、起一个新的。）
+    do:
+      - set: { dns_limit: "(contains(input, 'cpu=0,') || contains(input + ' ', 'cpu=0 ') ? 8000 : contains(input, 'cpu=4') ? 4000 : contains(input, 'cpu=2000m') ? 2000 : contains(input, 'cpu=1500m') ? 1500 : contains(input, 'cpu=1000m') ? 1000 : contains(input, 'cpu=800m') ? 800 : contains(input, 'cpu=600m') ? 600 : contains(input, 'cpu=500m') ? 500 : contains(input, 'cpu=400m') ? 400 : contains(input, 'cpu=300m') ? 300 : contains(input, 'cpu=250m') ? 250 : contains(input, 'cpu=200m') ? 200 : contains(input, 'cpu=100m') ? 100 : contains(input, 'cpu=1.5') ? 1500 : contains(input, 'cpu=0.5') ? 500 : contains(input, 'cpu=2') ? 2000 : contains(input, 'cpu=3') ? 3000 : contains(input, 'cpu=1') ? 1000 : -1)", dns_rolling: 1 }
+        tag: dns_change
+
+  - name: kubectl edit deploy *coredns* -n kube-system
+    aliases: ["kubectl edit deploy** *coredns* **", "kubectl -n kube-system edit deploy** *coredns*", "kubectl edit deploy/coredns **", "kubectl -n kube-system edit deploy/coredns"]
+    tag: dns_limit
+    variants:
+      - when: dns_limit >= 1000
+        output: "Edit cancelled, no changes made."
+    output: |
+      （你在 vim 里找到 resources.limits.cpu: 200m，改成了 1，:wq）
+      deployment.apps/coredns edited
+      （Pod 模板变了，coredns 开始滚动更新。）
+    do:
+      - set: { dns_limit: 1000, dns_rolling: 1 }
+        tag: dns_change
+
+  - name: kubectl rollout restart deploy/coredns -n kube-system
+    aliases: ["kubectl rollout restart ** *coredns* **", "kubectl -n kube-system rollout restart ** *coredns*", "kubectl rollout restart ** *coredns*"]
+    help: 重启 CoreDNS
+    tag: restart_dns
+    output: |
+      deployment.apps/coredns restarted
+    do:
+      - set: { dns_rolling: 2 }
+        tag: dns_change
+        add: { loss: 8000 }
+
+  - name: kubectl delete pod -n kube-system -l k8s-app=kube-dns
+    aliases:
+      - "kubectl delete pod** ** k8s-app=kube-dns **"
+      - "kubectl -n kube-system delete pod** ** k8s-app=kube-dns"
+      - "kubectl delete pod** coredns-* coredns-* **"
+      - "kubectl -n kube-system delete pod** coredns-* coredns-*"
+      - "kubectl delete pod** --all -n kube-system **"
+    tag: kill_dns
+    output: |
+      {{#each i in range(dns_replicas)}}
+      pod "coredns-{{dns_rs}}-{{i == 0 ? (did('dns_change') ? 'pz6vc' : '7xk2p') : i == 1 ? (did('dns_change') ? 'tw8hn' : 'q9w4z') : 'h4dcn'}}" deleted
+      {{/each}}
+    do:
+      - set: { dns_down_left: 2 }
+        tag: dns_change
+        add: { loss: 30000 }
+
+  - name: kubectl delete pod coredns-{x} -n kube-system
+    aliases: ["kubectl delete pod** coredns-{x} **", "kubectl -n kube-system delete pod** coredns-{x}"]
+    args: { x: {} }
+    tag: restart_dns
+    output: "pod \"coredns-{{x}}\" deleted"
+    do:
+      - set: { dns_rolling: 1 }
+        tag: dns_change
+        add: { loss: 4000 }
+
+  - name: kubectl rollout status deploy/coredns -n kube-system
+    aliases: ["kubectl rollout status ** *coredns* **", "kubectl -n kube-system rollout status ** *coredns*"]
+    output: |
+      {{#if dns_rolling > 0 || dns_down_left > 0}}
+      Waiting for deployment "coredns" rollout to finish: {{dns_ready}} of {{dns_replicas}} updated replicas are available...
+      {{/if}}
+      deployment "coredns" successfully rolled out
+
+  - name: kubectl get svc -n kube-system
+    aliases: ["kubectl get svc -n kube-system **", "kubectl -n kube-system get svc **", "kubectl get svc kube-dns **", "kubectl -n kube-system get svc", "kubectl get svc -n kube-system"]
+    output: |
+      NAME             TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)                  AGE
+      kube-dns         ClusterIP   10.96.0.10      <none>        53/UDP,53/TCP,9153/TCP   612d
+      metrics-server   ClusterIP   10.96.211.40    <none>        443/TCP                  188d
+      {{#if nodelocal || nodelocal_left > 0}}
+      kube-dns-upstream ClusterIP  10.96.17.152    <none>        53/UDP,53/TCP            {{max(1, since('nodelocal'))}}m
+      {{/if}}
+
+  - name: kubectl get svc -n prod
+    aliases: ["kubectl get svc **", "kubectl -n prod get svc **", "kubectl get svc", "kubectl -n prod get svc"]
+    output: |
+      NAME            TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
+      checkout-api    ClusterIP   10.96.51.12    <none>        8080/TCP   402d
+      coupon-svc      ClusterIP   10.96.41.7     <none>        8080/TCP   388d
+      inventory-svc   ClusterIP   10.96.142.17   <none>        8080/TCP   402d
+      pricing-svc     ClusterIP   10.96.88.203   <none>        8080/TCP   402d
+
+  - name: kubectl get endpoints kube-dns -n kube-system
+    aliases: ["kubectl get ep kube-dns **", "kubectl get endpoints kube-dns **", "kubectl -n kube-system get ep **", "kubectl -n kube-system get endpoints **"]
+    output: |
+      NAME       ENDPOINTS                                                  AGE
+      kube-dns   {{dns_ready == 0 ? '<none>' : dns_ready == 1 ? '10.244.5.9:53,10.244.5.9:53,10.244.5.9:9153' : '10.244.2.13:53,10.244.5.9:53,10.244.2.13:53 + ' + str(dns_ready * 3 - 3) + ' more...'}}   612d
+
+  - name: curl ** 9153/metrics **
+    aliases: ["curl ** *:9153/metrics*", "curl ** *:9153/metrics* **", "curl *:9153/metrics*", "curl *:9153/metrics* **"]
+    help: 看 CoreDNS 的 Prometheus 指标
+    clue: nxdomain
+    output: |
+      # HELP coredns_dns_requests_total Counter of DNS requests made per zone, protocol and family.
+      # TYPE coredns_dns_requests_total counter
+      coredns_dns_requests_total{family="1",proto="udp",server="dns://:53",type="A",view="",zone="."} {{str(round(912883012 + minute * dns_in * 27))}}
+      coredns_dns_requests_total{family="1",proto="udp",server="dns://:53",type="AAAA",view="",zone="."} {{str(round(901207733 + minute * dns_in * 27))}}
+      coredns_dns_requests_total{family="1",proto="tcp",server="dns://:53",type="A",view="",zone="."} 41207
+      # HELP coredns_dns_responses_total Counter of response status codes.
+      # TYPE coredns_dns_responses_total counter
+      coredns_dns_responses_total{plugin="kubernetes",rcode="NOERROR",server="dns://:53",view="",zone="."} {{str(round(342118201 + minute * 12 * svc_q * 30))}}
+      coredns_dns_responses_total{plugin="kubernetes",rcode="NXDOMAIN",server="dns://:53",view="",zone="."} {{str(round(1288103550 + minute * job_pass * 0.6 * 30))}}
+      coredns_dns_responses_total{plugin="forward",rcode="NOERROR",server="dns://:53",view="",zone="."} {{str(round(80122091 + minute * job_pass * 0.1 * 30))}}
+      coredns_dns_responses_total{plugin="forward",rcode="NXDOMAIN",server="dns://:53",view="",zone="."} {{str(round(171230004 + minute * job_pass * 0.2 * 30))}}
+      coredns_dns_responses_total{plugin="forward",rcode="SERVFAIL",server="dns://:53",view="",zone="."} {{str(round(1182031 + minute * 2100))}}
+      coredns_forward_max_concurrent_rejects_total{} 0
+      coredns_cache_entries{server="dns://:53",type="denial",view="",zone="."} 9984
+      process_cpu_seconds_total {{fixed(81233.12 + minute * dns_pod_m * 0.06, 2)}}
+      {{#if job_par > 0 && !job_fixed}}
+      （NXDOMAIN 的数量是 NOERROR 的好几倍——绝大多数查询问的是不存在的名字。）
+      {{/if}}
+
+  # ---------------------------------------------- 离线任务
+  - name: kubectl get cronjob -A
+    aliases: ["kubectl get cronjob **", "kubectl get cronjobs **", "kubectl get cj **", "kubectl -n data get cronjob **", "kubectl -n data get cj **", "kubectl get cronjob", "kubectl get cronjobs", "kubectl get cj", "kubectl -n data get cronjob", "kubectl -n data get cj"]
+    help: 看定时任务
+    clue: cronjob
+    output: |
+      {{contains(input, '-A') || contains(input, 'all-namespaces') ? 'NAMESPACE   ' : ''}}NAME                   SCHEDULE       TIMEZONE   SUSPEND   ACTIVE   LAST SCHEDULE   AGE
+      {{#if !cron_deleted}}
+      {{contains(input, '-A') || contains(input, 'all-namespaces') ? 'data        ' : ''}}geo-backfill           0 2 * * *      <none>     {{cron_suspended ? 'True ' : 'False'}}     {{job_par > 0 && job_gen == 0 ? 1 : 0}}        {{18 + minute}}m             {{7 + floor((minute + 18) / 60)}}h
+      {{/if}}
+      {{contains(input, '-A') || contains(input, 'all-namespaces') ? 'data        ' : ''}}order-stats-daily      30 4 * * *     <none>     False     0        22h             211d
+      {{contains(input, '-A') || contains(input, 'all-namespaces') ? 'data        ' : ''}}user-tag-refresh       0 */6 * * *    <none>     False     0        {{padr(str(floor((138 + minute) / 60)) + 'h' + str((138 + minute) % 60) + 'm', 16)}}97d
+      {{#if contains(input, '-A') || contains(input, 'all-namespaces')}}
+      kube-system cert-expiry-check      0 9 * * 1      <none>     False     0        4d              311d
+      {{/if}}
+
+  - name: kubectl describe cronjob geo-backfill -n data
+    aliases: ["kubectl describe cronjob** **", "kubectl describe cj **", "kubectl -n data describe cronjob** **", "kubectl -n data describe cj **"]
+    clue: cronjob
+    requires:
+      when: "!cron_deleted"
+      else: "Error from server (NotFound): cronjobs.batch \"geo-backfill\" not found"
+    output: |
+      Name:                          geo-backfill
+      Namespace:                     data
+      Labels:                        team=data
+      Annotations:                   owner: chenxiao
+                                     description: 历史订单补经纬度（风控 v4 特征），预计 3 晚跑完
+      Schedule:                      0 2 * * *
+      Concurrency Policy:            Forbid
+      Suspend:                       {{cron_suspended ? 'True' : 'False'}}
+      Successful Job History Limit:  3
+      Failed Job History Limit:      1
+      Parallelism:                   24
+      Completions:                   6400
+      Completion Mode:               Indexed
+      Pod Template:
+        Labels:  app=geo-backfill
+        Containers:
+         worker:
+          Image:      registry.internal/data/geo-backfill:0.3.1
+          Command:
+            python
+            -m
+            geo_backfill
+          Environment:
+            GEO_API:      https://api.geo-provider.example.net/v2/reverse
+            WORKERS:      64
+            MAX_RETRIES:  5
+          Requests:
+            cpu:     250m
+            memory:  256Mi
+        Node-Selectors:  node-pool=batch
+        DNS Policy:      ClusterFirst
+        {{#if cron_fixed}}
+        DNS Config:      ndots=2
+        {{/if}}
+      Last Schedule Time:  Fri, 27 Nov 2026 02:00:00 +0800
+      Active Jobs:         {{job_par > 0 && job_gen == 0 ? 'geo-backfill-29928600' : '<none>'}}
+      Events:
+        Type    Reason            Age   From                Message
+        ----    ------            ----  ----                -------
+        Normal  SuccessfulCreate  {{18 + minute}}m   cronjob-controller  Created job geo-backfill-29928600
+      （CreationTimestamp：昨天 18:47。今晚是它第一次跑。）
+
+  - name: kubectl get cronjob geo-backfill -n data -o yaml
+    aliases: ["kubectl get cronjob geo-backfill ** -o yaml **", "kubectl get cj geo-backfill ** -o yaml **", "kubectl -n data get cronjob geo-backfill -o yaml", "kubectl -n data get cj geo-backfill -o yaml", "kubectl get cronjob geo-backfill -o yaml -n data", "kubectl get cj geo-backfill -o yaml -n data"]
+    clue: cronjob
+    requires:
+      when: "!cron_deleted"
+      else: "Error from server (NotFound): cronjobs.batch \"geo-backfill\" not found"
+    output: |
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        creationTimestamp: "2026-11-26T10:47:31Z"
+        name: geo-backfill
+        namespace: data
+      spec:
+        concurrencyPolicy: Forbid
+        schedule: 0 2 * * *
+        suspend: {{cron_suspended ? 'true' : 'false'}}
+        jobTemplate:
+          spec:
+            completionMode: Indexed
+            completions: 6400
+            parallelism: 24
+            backoffLimitPerIndex: 3
+            template:
+              spec:
+                nodeSelector:
+                  node-pool: batch
+                dnsPolicy: ClusterFirst
+                {{#if cron_fixed}}
+                dnsConfig:
+                  options:
+                  - name: ndots
+                    value: "2"
+                {{/if}}
+                containers:
+                - name: worker
+                  image: registry.internal/data/geo-backfill:0.3.1
+                  env:
+                  - name: GEO_API
+                    value: https://api.geo-provider.example.net/v2/reverse
+                  - name: WORKERS
+                    value: "64"
+                  - name: MAX_RETRIES
+                    value: "5"
+                restartPolicy: Never
+
+  - name: kubectl get jobs -n data
+    aliases: ["kubectl get job **", "kubectl get jobs **", "kubectl -n data get job **", "kubectl -n data get jobs **", "kubectl -n data get jobs", "kubectl get jobs", "kubectl -n data get job"]
+    clue: cronjob
+    output: |
+      NAME                         STATUS      COMPLETIONS   DURATION   AGE
+      geo-backfill-29928600        {{padr(job_gen == 0 ? (job_suspended ? 'Suspended' : job_par > 0 ? 'Running' : did('stop_job') ? 'Failed' : 'Complete') : 'Failed', 12)}}{{padr(str(round(job_done / job_total * 6400 * (job_gen == 0 ? 1 : 0.4))) + '/6400', 14)}}{{padr(job_gen == 0 ? job_age : '-', 11)}}{{18 + minute}}m
+      {{#if job_gen == 1}}
+      geo-backfill-manual          {{padr(job_par > 0 ? 'Running' : 'Complete', 12)}}{{padr(str(round(job_done / job_total * 6400)) + '/6400', 14)}}{{padr(job_age, 11)}}{{job_age}}
+      {{/if}}
+      order-stats-daily-29927190   Complete    1/1           4m11s      22h
+
+  - name: kubectl describe job ** geo-backfill**
+    aliases: ["kubectl describe job geo-backfill** **", "kubectl describe jobs geo-backfill** **", "kubectl -n data describe job **"]
+    clue: cronjob
+    output: |
+      Name:             {{job_name}}
+      Namespace:        data
+      Controlled By:    {{job_gen == 0 ? 'CronJob/geo-backfill' : '<none>'}}
+      Parallelism:      {{job_par}}
+      Completions:      6400
+      Completion Mode:  Indexed
+      Suspend:          {{job_suspended ? 'true' : 'false'}}
+      Start Time:       Fri, 27 Nov 2026 02:00:03 +0800
+      Pods Statuses:    {{job_par}} Active ({{job_par}} Ready) / {{round(job_done / job_total * 6400)}} Succeeded / {{round(18 + minute * 0.3)}} Failed
+      Pod Template:
+        Node-Selectors:  node-pool=batch
+        DNS Policy:      ClusterFirst
+        {{#if job_fixed}}
+        DNS Config:      ndots=2
+        {{/if}}
+      Events:
+        Type    Reason            Age   From            Message
+        ----    ------            ----  ----            -------
+        Normal  SuccessfulCreate  {{job_age}}   job-controller  Created pod: {{job_name}}-x7k2p
+        Normal  SuccessfulCreate  {{job_age}}   job-controller  Created pod: {{job_name}}-b9q4m
+        Normal  SuccessfulCreate  {{job_age}}   job-controller  (combined from similar events): Created pod: {{job_name}}-f9k4q
+
+  - name: kubectl logs ** geo-backfill **
+    aliases: ["kubectl logs ** job/geo-backfill**", "kubectl logs geo-backfill** **", "kubectl -n data logs **", "kubectl logs -n data **", "kubectl logs ** app=geo-backfill **"]
+    help: 看离线任务日志
+    clue: joblog
+    variants:
+      - when: job_par == 0
+        output: "error: error from server (NotFound): pods \"geo-backfill\" not found in namespace \"data\"\n（Job 已经不在跑了。）"
+    output: |
+      2026-11-27 {{clock}}:07,412 INFO  [w-17] index {{round(job_done / job_total * 6400)}}: batch done (1500 orders, {{fixed(41 * wv + 3, 1)}}s)
+      2026-11-27 {{clock}}:07,988 WARNING [w-3] reverse geocode failed (attempt 1/5), retrying: HTTPSConnectionPool(host='api.geo-provider.example.net', port=443): Max retries exceeded with url: /v2/reverse?lat=34.0522&lng=-118.2437 (Caused by NameResolutionError("<urllib3.connection.HTTPSConnection object at 0x7f3b2c1d9e50>: Failed to resolve 'api.geo-provider.example.net' ([Errno -3] Temporary failure in name resolution)"))
+      2026-11-27 {{clock}}:07,989 WARNING [w-41] reverse geocode failed (attempt 2/5), retrying: ... Failed to resolve 'api.geo-provider.example.net' ([Errno -3] Temporary failure in name resolution)
+      2026-11-27 {{clock}}:08,104 INFO  [w-52] progress {{fixed(job_done, 2)}}M / {{fixed(job_total, 1)}}M orders, {{round(job_par * 40 * wv)}} req/s
+      2026-11-27 {{clock}}:08,331 WARNING [w-9] reverse geocode failed (attempt 1/5), retrying: ... Failed to resolve 'api.geo-provider.example.net' ([Errno -3] Temporary failure in name resolution)
+      （每个 Pod 64 个线程，每条订单一次 HTTPS 请求，失败了立刻重试。{{job_par}} 个 Pod 加起来每秒 {{commas(round(job_par * 40 * wv))}} 次请求。）
+
+  - name: kubectl delete job ** geo-backfill**
+    aliases:
+      - "kubectl delete job geo-backfill** **"
+      - "kubectl delete jobs geo-backfill** **"
+      - "kubectl -n data delete job **"
+      - "kubectl -n data delete jobs **"
+      - "kubectl delete job** --all ** -n data"
+      - "kubectl delete job** -n data --all"
+      - "kubectl delete job** ** app=geo-backfill **"
+      - "kubectl delete job/geo-backfill** **"
+    help: 删掉正在跑的 Job（会连带删掉它的 Pod）
+    variants:
+      - when: job_par == 0
+        output: "Error from server (NotFound): jobs.batch \"geo-backfill-29928600\" not found"
+    tag: stop_job
+    output: |
+      job.batch "{{job_name}}" deleted
+      （{{job_par}} 个 Pod 收到 SIGTERM，30 秒内陆续退出。进度存在 Redis 里，下次从断点继续。）
+    do: [{ set: { job_par: 0, job_fixed: false } }]
+
+  - name: kubectl patch job ** geo-backfill** **
+    aliases: ["kubectl patch job geo-backfill** **", "kubectl -n data patch job **", "kubectl patch jobs geo-backfill** **", "kubectl patch job/geo-backfill** **"]
+    help: 改正在跑的 Job（suspend / parallelism）
+    variants:
+      - when: job_par == 0 && !job_suspended
+        output: "Error from server (NotFound): jobs.batch \"geo-backfill-29928600\" not found"
+      - when: contains(input, 'ndots') || contains(input, 'dnsConfig') || contains(input, 'template')
+        clue: immutable
+        output: |
+          The Job "{{job_name}}" is invalid: spec.template: Invalid value: core.PodTemplateSpec{...}: field is immutable
+          （Job 的 Pod 模板创建以后就不能改了。要改 DNS 配置，得改 CronJob，然后新起一个 Job。）
+      - when: contains(input, 'suspend') && contains(input, 'false')
+        output: "job.batch/{{job_name}} patched"
+        do: [{ set: { job_suspended: false, job_par: 24 } }]
+      - when: contains(input, 'suspend') && contains(input, 'true')
+        tag: stop_job
+        output: |
+          job.batch/{{job_name}} patched
+          （Job 暂停：活跃的 Pod 被删掉，已完成的索引保留，随时可以 suspend=false 恢复。）
+        do: [{ set: { job_suspended: true, job_par: 0 } }]
+      - when: contains(input, 'parallelism')
+        tag: throttle_job
+        output: "job.batch/{{job_name}} patched"
+        do:
+          - set:
+              job_par: "contains(input, ':0}') || contains(input, ': 0}') ? 0 : contains(input, ':1}') || contains(input, ': 1}') ? 1 : contains(input, ':2}') || contains(input, ': 2}') ? 2 : contains(input, ':3}') || contains(input, ': 3}') ? 3 : contains(input, ':4}') || contains(input, ': 4}') ? 4 : contains(input, ':6}') || contains(input, ': 6}') ? 6 : contains(input, ':8}') || contains(input, ': 8}') ? 8 : contains(input, ':12}') || contains(input, ': 12}') ? 12 : contains(input, ':16}') || contains(input, ': 16}') ? 16 : 4"
+          - when: job_par == 0
+            tag: stop_job
+    output: "job.batch/{{job_name}} patched (no change)"
+
+  - name: kubectl edit job ** geo-backfill**
+    aliases: ["kubectl edit job geo-backfill** **", "kubectl -n data edit job **", "kubectl edit job/geo-backfill** **"]
+    clue: immutable
+    output: |
+      （你在 Pod 模板里加了 dnsConfig.options ndots: "2"，:wq）
+      error: jobs.batch "{{job_name}}" is invalid
+      A copy of your changes has been stored to "/tmp/kubectl-edit-2381941207.yaml"
+      error: Edit cancelled, no valid changes were saved.
+      （Job 的 spec.template 是不可变的。要改 DNS 配置，得改 CronJob。）
+
+  - name: kubectl patch cronjob geo-backfill -n data **
+    aliases: ["kubectl patch cronjob** ** geo-backfill **", "kubectl patch cj ** geo-backfill **", "kubectl -n data patch cronjob** **", "kubectl -n data patch cj **", "kubectl patch cronjob/geo-backfill **", "kubectl patch cronjob geo-backfill **", "kubectl patch cj geo-backfill **"]
+    help: 改 CronJob（suspend / dnsConfig）
+    requires:
+      when: "!cron_deleted"
+      else: "Error from server (NotFound): cronjobs.batch \"geo-backfill\" not found"
+    variants:
+      - when: contains(input, 'ndots') || contains(input, 'single-request')
+        tag: fix_cron
+        output: "cronjob.batch/geo-backfill patched"
+        do: [{ set: { cron_fixed: true } }]
+      - when: contains(input, 'suspend') && contains(input, 'true')
+        tag: suspend_cron
+        output: "cronjob.batch/geo-backfill patched"
+        do: [{ set: { cron_suspended: true } }]
+      - when: contains(input, 'suspend') && contains(input, 'false')
+        output: "cronjob.batch/geo-backfill patched"
+        do: [{ set: { cron_suspended: false } }]
+    output: "cronjob.batch/geo-backfill patched (no change)"
+
+  - name: kubectl edit cronjob geo-backfill -n data
+    aliases: ["kubectl edit cronjob** ** geo-backfill **", "kubectl edit cj ** geo-backfill **", "kubectl -n data edit cronjob** **", "kubectl -n data edit cj **", "kubectl edit cronjob geo-backfill **", "kubectl edit cj geo-backfill **", "kubectl edit cronjob/geo-backfill **"]
+    help: 编辑 CronJob
+    requires:
+      when: "!cron_deleted"
+      else: "Error from server (NotFound): cronjobs.batch \"geo-backfill\" not found"
+    variants:
+      - when: cron_fixed
+        output: "Edit cancelled, no changes made."
+    tag: fix_cron
+    output: |
+      （你在 jobTemplate 的 Pod spec 里加上了：
+          dnsConfig:
+            options:
+            - name: ndots
+              value: "2"
+       :wq）
+      cronjob.batch/geo-backfill edited
+      （以后这个 CronJob 起的 Job 都用 ndots:2。正在跑的那个 Job 不受影响。）
+    do: [{ set: { cron_fixed: true } }]
+
+  - name: kubectl set env cronjob/geo-backfill **
+    aliases: ["kubectl set env cronjob** geo-backfill **", "kubectl -n data set env cronjob** **"]
+    variants:
+      - when: contains(input, 'example.net.')
+        tag: fix_cron
+        output: "cronjob.batch/geo-backfill env updated\n（域名末尾加了一个点，变成了 FQDN：解析时不再拼搜索域。）"
+        do: [{ set: { cron_fixed: true } }]
+    output: "cronjob.batch/geo-backfill env updated"
+
+  - name: kubectl delete cronjob geo-backfill -n data
+    aliases: ["kubectl delete cronjob** ** geo-backfill **", "kubectl delete cj ** geo-backfill **", "kubectl -n data delete cronjob** **", "kubectl -n data delete cj **", "kubectl delete cronjob geo-backfill **", "kubectl delete cj geo-backfill **"]
+    requires:
+      when: "!cron_deleted"
+      else: "Error from server (NotFound): cronjobs.batch \"geo-backfill\" not found"
+    tag: delete_cron
+    output: |
+      cronjob.batch "geo-backfill" deleted
+      {{#if job_par > 0 && job_gen == 0}}
+      （级联删除：它名下正在跑的 Job 和 {{job_par}} 个 Pod 也一起被删了。）
+      {{/if}}
+    do:
+      - set: { cron_deleted: true }
+      - when: job_gen == 0 && job_par > 0
+        set: { job_par: 0 }
+        tag: stop_job
+
+  - name: kubectl create job ** --from=cronjob/geo-backfill **
+    aliases: ["kubectl -n data create job ** --from=cronjob/geo-backfill **", "kubectl -n data create job **"]
+    help: 从 CronJob 手动起一个 Job
+    requires:
+      when: "!cron_deleted"
+      else: "error: from must be an existing cronjob: cronjobs.batch \"geo-backfill\" not found"
+    tag: rerun
+    output: |
+      job.batch/geo-backfill-manual created
+      {{#if job_par > 0}}
+      （上一个 Job 还在跑——现在是两个 Job、{{job_par + 24}} 个 Pod 一起在打 DNS。）
+      {{/if}}
+      {{#if !cron_fixed}}
+      （新 Job 用的是 CronJob 现在的模板：还是 ndots:5。）
+      {{/if}}
+    do:
+      - set: { job_fixed: "job_par > 0 ? job_fixed && cron_fixed : cron_fixed", job_par: job_par + 24, job_gen: 1, job_suspended: false }
+
+  - name: kubectl delete pod -n data **
+    aliases: ["kubectl delete pod** ** geo-backfill* **", "kubectl -n data delete pod** **", "kubectl delete pod** --all -n data", "kubectl delete pod** -n data --all"]
+    output: |
+      {{#each i in range(min(job_par, 3))}}
+      pod "{{job_name}}-{{i == 0 ? 'x7k2p' : i == 1 ? 'b9q4m' : 'd2w8z'}}" deleted
+      {{/each}}
+      （Job controller 立刻按 parallelism 补了新 Pod。删 Pod 停不了 Job。）
+
+  # ---------------------------------------------- 业务服务
+  - name: kubectl get deploy -n prod
+    aliases: ["kubectl get deploy **", "kubectl get deployment **", "kubectl get deployments **", "kubectl -n prod get deploy **", "kubectl get deploy", "kubectl -n prod get deploy"]
+    output: |
+      NAME            READY   UP-TO-DATE   AVAILABLE   AGE
+      checkout-api    12/12   12           12          402d
+      coupon-svc      4/4     4            4           388d
+      inventory-svc   6/6     6            6           402d
+      pricing-svc     4/4     4            4           402d
+
+  - name: kubectl rollout history ** *pricing-svc* **
+    aliases: ["kubectl rollout history ** *pricing-svc*", "kubectl -n prod rollout history ** *pricing-svc*"]
+    output: |
+      deployment.apps/pricing-svc
+      REVISION  CHANGE-CAUSE
+      57        v2.13.4 修复满减叠加精度 (#3112)
+      58        v2.14.0 黑五价格引擎预热缓存 (#3150)
+      {{#if did('wrong_rollback')}}
+      59        v2.13.4 修复满减叠加精度 (#3112)
+      {{/if}}
+      （昨天 22:10 发的。）
+
+  - name: kubectl rollout undo ** *pricing-svc* **
+    aliases: ["kubectl rollout undo ** *pricing-svc*", "kubectl -n prod rollout undo ** *pricing-svc*"]
+    tag: wrong_rollback
+    output: |
+      deployment.apps/pricing-svc rolled back
+      （黑五预热缓存没了，价格计算慢了一截。DNS 的问题一点没变。）
+    do: [{ set: { app_roll: 2 }, add: { loss: 6000 } }]
+
+  - name: kubectl rollout history ** *checkout-api* **
+    aliases: ["kubectl rollout history **"]
+    output: |
+      deployment.apps/checkout-api
+      REVISION  CHANGE-CAUSE
+      88        v5.21.0 黑五优惠券叠加 (#4410)
+      {{#if app_gen > 0}}
+      {{#each i in range(app_gen)}}
+      {{89 + i}}        <none>
+      {{/each}}
+      {{/if}}
+      （三周前发的最后一个版本。）
+
+  - name: kubectl rollout undo **
+    output: "（这个服务最近没有发布过，回滚不了什么。）"
+
+  - name: kubectl set env deploy/checkout-api UPSTREAM_RETRIES={n} -n prod
+    aliases:
+      - "kubectl set env ** *checkout-api* ** UPSTREAM_RETRIES={n} **"
+      - "kubectl set env ** UPSTREAM_RETRIES={n} ** *checkout-api* **"
+      - "kubectl -n prod set env ** *checkout-api* UPSTREAM_RETRIES={n}"
+      - "kubectl set env ** *checkout-api* UPSTREAM_RETRIES={n}"
+    help: 改结算服务的上游重试次数
+    args: { n: { type: int } }
+    usage: "用法：kubectl -n prod set env deploy/checkout-api UPSTREAM_RETRIES=<次数>"
+    variants:
+      - when: n == app_retries
+        output: "deployment.apps/checkout-api env updated (no change)"
+      - when: n > app_retries && n > 2
+        tag: raise_retry
+        output: |
+          deployment.apps/checkout-api env updated
+          （Pod 模板变了，checkout-api 开始滚动更新。）
+        do:
+          - set: { app_retries: n, max_retries: "max(max_retries, n)", app_roll: 2, hosts_pods: 0 }
+            add: { app_gen: 1 }
+            tag: app_rollout
+    output: |
+      deployment.apps/checkout-api env updated
+      （Pod 模板变了，checkout-api 开始滚动更新。）
+    do:
+      - set: { app_retries: n, app_roll: 2, hosts_pods: 0 }
+        add: { app_gen: 1 }
+        tag: app_rollout
+
+  - name: kubectl patch deploy *checkout-api* ** single-request-reopen **
+    aliases: ["kubectl patch deploy** ** *checkout-api* ** single-request-reopen **", "kubectl -n prod patch deploy** *checkout-api* ** single-request-reopen **"]
+    tag: sro
+    output: |
+      deployment.apps/checkout-api patched
+      （glibc 不再在同一个 socket 上并发发 A 和 AAAA，躲开了 conntrack 的插入竞争。checkout-api 开始滚动更新。）
+    do:
+      - set: { sro: true, app_roll: 2, hosts_pods: 0 }
+        add: { app_gen: 1 }
+        tag: app_rollout
+
+  - name: kubectl patch deploy ** *checkout-api* **
+    aliases: ["kubectl -n prod patch deploy** *checkout-api* **", "kubectl edit deploy** *checkout-api* **", "kubectl -n prod edit deploy** *checkout-api*"]
+    output: |
+      deployment.apps/checkout-api patched
+      （checkout-api 调用的都是 inventory-svc 这种不带点的短名，第一个搜索域就能命中——改 ndots 对它没什么用。白白滚动了一次。）
+    do:
+      - set: { app_roll: 2, hosts_pods: 0 }
+        add: { app_gen: 1 }
+        tag: app_rollout
+
+  - name: kubectl rollout restart ** *checkout-api* **
+    aliases: ["kubectl -n prod rollout restart ** *checkout-api*", "kubectl rollout restart ** *checkout-api*"]
+    tag: restart_app
+    output: |
+      deployment.apps/checkout-api restarted
+      （Pod 一个个重建……新 Pod 照样被调度到那几台节点上。）
+    do:
+      - set: { app_roll: 2, hosts_pods: 0 }
+        add: { app_gen: 1, loss: 5000 }
+        tag: app_rollout
+
+  - name: kubectl rollout restart **
+    tag: restart_app
+    output: |
+      deployment.apps restarted
+      （滚动重启了一遍。症状没变。）
+    do: [{ set: { app_roll: 2 }, add: { loss: 4000 } }]
+
+  - name: kubectl scale ** *checkout-api* **
+    aliases: ["kubectl -n prod scale ** *checkout-api* **"]
+    output: |
+      deployment.apps/checkout-api scaled
+      （多了几个 Pod，它们解析域名时一样会撞上 DNS 超时。还有几个被调度到了 batch 节点上。）
+
+  - name: kubectl describe pod ** checkout-api**
+    aliases: ["kubectl describe pod checkout-api** **", "kubectl -n prod describe pod **", "kubectl describe deploy** ** *checkout-api* **"]
+    output: |
+      Name:             checkout-api-{{app_rs}}-d9xqv
+      Namespace:        prod
+      Node:             k8s-node-07/10.20.1.17
+      Status:           Running
+      IP:               10.244.7.24
+      Containers:
+        checkout-api:
+          Image:          registry.internal/shop/checkout-api:v5.21.0
+          Environment:
+            NODE_ENV:            production
+            UPSTREAM_RETRIES:    {{app_retries}}
+            UPSTREAM_TIMEOUT_MS: 5000
+      DNS Policy:      ClusterFirst
+      Events:          <none>
+
+  # ---------------------------------------------- 进 Pod
+  - name: kubectl exec ** cat /etc/resolv.conf
+    aliases: ["kubectl exec ** cat /etc/resolv.conf **"]
+    help: 看 Pod 里的 DNS 配置
+    clue: ndots
+    output: |
+      search {{contains(input, 'geo') || contains(input, 'data') ? 'data' : contains(input, 'kube-system') ? 'kube-system' : 'prod'}}.svc.cluster.local svc.cluster.local cluster.local idc-sh.internal
+      nameserver 10.96.0.10
+      options ndots:{{(contains(input, 'geo') || contains(input, 'data')) && job_fixed ? 2 : 5}}
+
+  - name: kubectl exec -it deploy/checkout-api -n prod -- sh
+    aliases:
+      - "kubectl exec ** checkout-api** ** sh"
+      - "kubectl exec ** checkout-api** ** bash"
+      - "kubectl exec ** checkout-api** ** /bin/sh"
+      - "kubectl exec ** checkout-api** ** /bin/bash"
+      - "kubectl -n prod exec ** sh"
+      - "kubectl -n prod exec ** bash"
+      - "kubectl exec ** -n prod ** sh"
+      - "kubectl exec ** -n prod ** bash"
+    help: 进结算服务的容器
+    enter: app
+    output: ""
+
+  - name: kubectl exec ** geo-backfill** ** sh
+    aliases: ["kubectl exec ** geo-backfill** ** bash", "kubectl -n data exec ** sh", "kubectl -n data exec ** bash", "kubectl exec ** -n data ** sh"]
+    output: |
+      （你在 geo-backfill 的容器里看了一圈：python 进程、64 个线程。）
+      search data.svc.cluster.local svc.cluster.local cluster.local idc-sh.internal
+      nameserver 10.96.0.10
+      options ndots:{{job_fixed ? 2 : 5}}
+      （顺手 cat 了一下 resolv.conf。镜像里没装别的工具，你退了出来。）
+    clue: ndots
+
+  - name: kubectl exec **
+    output: |
+      error: you must specify at least one command for the container
+      （试试 kubectl exec -it <pod> -n <ns> -- sh，或者 kubectl exec <pod> -- cat /etc/resolv.conf）
+
+  - name: kubectl run -it --rm dnsutils --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 --restart=Never -- bash
+    aliases:
+      - "kubectl run ** dnsutils **"
+      - "kubectl run ** netshoot **"
+      - "kubectl run ** busybox **"
+      - "kubectl run ** --image=** -it **"
+      - "kubectl run ** -it ** --image=**"
+      - "kubectl run ** -ti ** --image=**"
+      - "kubectl run ** --image=** -ti **"
+      - "kubectl run ** -it **"
+      - "kubectl run ** -ti **"
+      - "kubectl run ** -i ** -t **"
+      - "kubectl debug **"
+    help: 起一个调试 Pod
+    enter: dbg
+    output: |
+      If you don't see a command prompt, try pressing enter.
+      （调试 Pod 被调度到了 k8s-node-11 上。）
+
+  # ---------------------------------------------- 节点操作（从 kubectl）
+  - name: kubectl drain k8s-node-{n} **
+    aliases: ["kubectl drain k8s-node-{n}"]
+    help: 驱逐节点上的 Pod
+    args: { n: { type: int } }
+    requires:
+      when: n >= 1 && n <= 12
+      else: "Error from server (NotFound): nodes \"k8s-node-{{n}}\" not found"
+    variants:
+      - when: "!contains(input, '--ignore-daemonsets')"
+        tag: cordon
+        output: |
+          node/k8s-node-{{n < 10 ? '0' + str(n) : str(n)}} cordoned
+          error: unable to drain node "k8s-node-{{n < 10 ? '0' + str(n) : str(n)}}" due to error: cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): kube-system/calico-node-8kq2v, kube-system/kube-proxy-x9z7d, continuing command...
+          There are pending nodes to be drained:
+           k8s-node-{{n < 10 ? '0' + str(n) : str(n)}}
+          cannot delete DaemonSet-managed Pods (use --ignore-daemonsets to ignore): kube-system/calico-node-8kq2v, kube-system/kube-proxy-x9z7d
+      - when: (n == 7 && dr07) || (n == 11 && dr11) || (n == 12 && dr12)
+        output: "node/k8s-node-{{n < 10 ? '0' + str(n) : str(n)}} already cordoned\nnode/k8s-node-{{n < 10 ? '0' + str(n) : str(n)}} drained"
+    tag: drain_node
+    output: |
+      node/k8s-node-{{n < 10 ? '0' + str(n) : str(n)}} cordoned
+      Warning: ignoring DaemonSet-managed Pods: kube-system/calico-node-8kq2v, kube-system/kube-proxy-x9z7d
+      evicting pod prod/checkout-api-{{app_rs}}-{{n == 7 ? 'd9xqv' : n == 11 ? 'x4j8f' : n == 12 ? 'f2wnc' : '2kq9x'}}
+      {{#if n == 7 || n == 11 || n == 12}}
+      evicting pod data/{{job_name}}-x7k2p
+      evicting pod data/{{job_name}}-g8r2v
+      evicting pod data/{{job_name}}-j9p4k
+      evicting pod prod/{{n == 7 ? 'pricing-svc-8f9a1b2c3-c5r8n' : n == 11 ? 'inventory-svc-5b6c7d8e9-9tk4x' : 'coupon-svc-7c8d9e6f5-h8w3m'}}
+      {{/if}}
+      pod/checkout-api-{{app_rs}}-{{n == 7 ? 'd9xqv' : n == 11 ? 'x4j8f' : n == 12 ? 'f2wnc' : '2kq9x'}} evicted
+      node/k8s-node-{{n < 10 ? '0' + str(n) : str(n)}} drained
+      {{#if n == 7 || n == 11 || n == 12}}
+      （geo-backfill 的 Pod 有 nodeSelector node-pool=batch，只能去剩下的 batch 节点。）
+      {{/if}}
+    do:
+      - set:
+          dr07: "n == 7 ? true : dr07"
+          dr11: "n == 11 ? true : dr11"
+          dr12: "n == 12 ? true : dr12"
+          drain_pen: 3
+        add: { loss: 15000 }
+
+  - name: kubectl cordon k8s-node-{n}
+    args: { n: { type: int } }
+    tag: cordon
+    output: "node/k8s-node-{{n < 10 ? '0' + str(n) : str(n)}} cordoned\n（只是不让新 Pod 调度上来，已经在上面的 Pod 原样跑着。）"
+
+  - name: kubectl uncordon k8s-node-{n}
+    args: { n: { type: int } }
+    output: "node/k8s-node-{{n < 10 ? '0' + str(n) : str(n)}} uncordoned\n（被赶走的 Pod 不会自己回来。）"
+
+  - name: kubectl delete node k8s-node-{n}
+    aliases: ["kubectl delete node k8s-node-{n} **", "kubectl delete nodes k8s-node-{n}", "kubectl delete no k8s-node-{n}"]
+    args: { n: { type: int } }
+    requires:
+      when: n >= 1 && n <= 12
+      else: "Error from server (NotFound): nodes \"k8s-node-{{n}}\" not found"
+    tag: drain_node
+    output: |
+      node "k8s-node-{{n < 10 ? '0' + str(n) : str(n)}}" deleted
+      （Node 对象没了，上面的 Pod 被 pod GC 清掉、去别处重建。一分钟后 kubelet 发现自己没注册，又把节点注册了回来——带着原来的 label。）
+    do:
+      - set:
+          dr07: "n == 7 ? true : dr07"
+          dr11: "n == 11 ? true : dr11"
+          dr12: "n == 12 ? true : dr12"
+          drain_pen: 3
+        add: { loss: 20000 }
+
+  - name: kubectl get events -A
+    aliases: ["kubectl get events **", "kubectl get ev **", "kubectl get events", "kubectl -n kube-system get events **", "kubectl -n data get events **", "kubectl -n prod get events **"]
+    output: |
+      LAST SEEN   TYPE      REASON             OBJECT                              MESSAGE
+      {{padr(str(18 + minute) + 'm', 12)}}Normal    SuccessfulCreate   cronjob/geo-backfill                Created job geo-backfill-29928600
+      {{padr(str(18 + minute) + 'm', 12)}}Normal    SuccessfulCreate   job/geo-backfill-29928600           (combined from similar events): Created pod: geo-backfill-29928600-f9k4q
+      {{#if did('as_revert')}}
+      {{padr(str(max(1, since('as_revert'))) + 'm', 12)}}Normal    ScalingReplicaSet  deployment/coredns                  Scaled down replica set coredns-{{dns_rs}} to {{dns_replicas}} from 6
+      {{/if}}
+      {{#if nodelocal_bad}}
+      {{padr(str(max(1, since('nodelocal_raw'))) + 'm', 12)}}Warning   BackOff            pod/node-local-dns-8kd2x            Back-off restarting failed container node-cache
+      {{/if}}
+      2m          Warning   Unhealthy          pod/checkout-api-{{app_rs}}-d9xqv   Readiness probe failed: Get "http://10.244.7.24:8080/healthz": context deadline exceeded
+      （事件里没什么异常，除了偶尔失败的就绪探针——也在那几台节点上。）
+
+  - name: kubectl get ds -n kube-system
+    aliases: ["kubectl get ds **", "kubectl get daemonset **", "kubectl -n kube-system get ds **", "kubectl -n kube-system get ds"]
+    output: |
+      NAME             DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR            AGE
+      calico-node      15        15        15      15           15          kubernetes.io/os=linux   612d
+      kube-proxy       15        15        15      15           15          kubernetes.io/os=linux   612d
+      {{#if nodelocal || nodelocal_left > 0 || nodelocal_bad}}
+      node-local-dns   15        15        {{nodelocal ? 15 : nodelocal_bad ? 0 : 8}}       15           {{nodelocal ? 15 : nodelocal_bad ? 0 : 8}}           <none>                   {{max(1, since('nodelocal'))}}m
+      {{/if}}
+
+  - name: kubectl get cm kube-proxy -n kube-system -o yaml
+    aliases: ["kubectl get cm kube-proxy **", "kubectl get configmap kube-proxy **", "kubectl -n kube-system get cm kube-proxy **"]
+    clue: ctmax
+    output: |
+      apiVersion: v1
+      data:
+        config.conf: |-
+          apiVersion: kubeproxy.config.k8s.io/v1alpha1
+          kind: KubeProxyConfiguration
+          clusterCIDR: 10.244.0.0/16
+          conntrack:
+            maxPerCore: 32768
+            min: 131072
+            tcpCloseWaitTimeout: 1h0m0s
+            tcpEstablishedTimeout: 24h0m0s
+          mode: iptables
+      kind: ConfigMap
+      （kube-proxy 启动时把 nf_conntrack_max 设成 max(32768 × 核数, 131072)：8 核机器 262144，4 核机器只有 131072。）
+
+  - name: kubectl **
+    output: |
+      error: unknown command or resource. See 'kubectl --help' for usage.
+      （手抖了？试试 kubectl get pods -n prod -o wide、kubectl -n kube-system get pods -o wide、kubectl get cronjob -A……）
+
+  - name: uptime
+    output: " {{clock}}:41 up 211 days,  2:03,  1 user,  load average: 0.12, 0.09, 0.08"
+
+  - name: kubectl version
+    aliases: ["kubectl version **"]
+    output: |
+      Client Version: v1.29.8
+      Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+      Server Version: v1.29.8
+
+  - name: k **
+    aliases: [k]
+    hidden: true
+    output: "zsh: command not found: k\n（跳板机上没配 alias k=kubectl。你叹了口气，老老实实敲 kubectl。）"
+
+  - name: top
+    aliases: ["htop", "top **"]
+    output: |
+      top - {{clock}}:41 up 211 days,  load average: 0.12, 0.09, 0.08
+      %Cpu(s):  1.1 us,  0.6 sy,  0.0 ni, 98.3 id
+      （这是跳板机，它很闲。）
+
+  # ======================================================== 节点上
+  - name: kubectl **
+    context: node
+    output: "The connection to the server localhost:8080 was refused - did you specify the right host or port?\n（节点上没有 kubeconfig。kubectl 回跳板机用。）"
+
+  - name: dmesg
+    aliases: ["dmesg **", "journalctl -k **", "journalctl -k", "journalctl --dmesg **", "cat /var/log/kern.log", "tail ** /var/log/kern.log", "grep ** /var/log/kern.log", "less /var/log/kern.log"]
+    context: node
+    help: 看内核日志
+    variants:
+      - when: here_hot && here_ds > 0
+        clue: conntrack
+        output: |
+          {{#each k in range(5)}}
+          {{contains(input, '-T') || contains(input, 'journalctl') || contains(input, 'kern.log') ? '[Fri Nov 27 ' + hhmm(138 + max(0, here_last - 4 + k)) + ':' + ((k * 17 + 3) % 60 < 10 ? '0' : '') + str((k * 17 + 3) % 60) + ' 2026]' : '[' + str(2332811 + (here_last - 4 + k) * 60 + k * 7) + '.' + str(118203 + k * 40211) + ']'}} nf_conntrack: nf_conntrack: table full, dropping packet
+          {{#if k == 2}}
+          {{contains(input, '-T') || contains(input, 'journalctl') || contains(input, 'kern.log') ? '[Fri Nov 27 ' + hhmm(138 + max(0, here_last - 2)) + ':41 2026]' : '[' + str(2332811 + (here_last - 2) * 60 + 41) + '.002871]'}} net_ratelimit: {{round(1800 + here_drop * 30000)}} callbacks suppressed
+          {{/if}}
+          {{/each}}
+          {{#if here_drop == 0}}
+          （最后一条是 {{hhmm(138 + here_last)}} 的。这会儿没在丢——但每隔几分钟就又来一波。）
+          {{/if}}
+    output: |
+      [ 2329512.882104] IPv6: ADDRCONF(NETDEV_CHANGE): cali3f2a9b1c7d4: link becomes ready
+      [ 2331207.120331] IPv6: ADDRCONF(NETDEV_CHANGE): cali8e1d4c2b9a0: link becomes ready
+      （内核日志里没什么异常。）
+
+  - name: sysctl net.netfilter.nf_conntrack_count
+    aliases:
+      - cat /proc/sys/net/netfilter/nf_conntrack_count
+      - "sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max"
+      - "sysctl net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_count"
+      - "sysctl -n net.netfilter.nf_conntrack_count"
+    context: node
+    clue: ctmax
+    output: |
+      net.netfilter.nf_conntrack_count = {{here_count}}
+      {{#if contains(input, 'max')}}
+      net.netfilter.nf_conntrack_max = {{here_max}}
+      {{/if}}
+
+  - name: sysctl net.netfilter.nf_conntrack_max
+    aliases: [cat /proc/sys/net/netfilter/nf_conntrack_max, cat /proc/sys/net/nf_conntrack_max, sysctl net.nf_conntrack_max, "sysctl -n net.netfilter.nf_conntrack_max"]
+    context: node
+    clue: ctmax
+    output: "net.netfilter.nf_conntrack_max = {{here_max}}"
+
+  - name: sysctl -a
+    aliases: ["sysctl -a **", "sysctl net.netfilter", "sysctl -a"]
+    context: node
+    clue: ctmax
+    output: |
+      net.netfilter.nf_conntrack_acct = 0
+      net.netfilter.nf_conntrack_buckets = 32768
+      net.netfilter.nf_conntrack_count = {{here_count}}
+      net.netfilter.nf_conntrack_expect_max = 512
+      net.netfilter.nf_conntrack_generic_timeout = 600
+      net.netfilter.nf_conntrack_max = {{here_max}}
+      net.netfilter.nf_conntrack_tcp_timeout_close_wait = 3600
+      net.netfilter.nf_conntrack_tcp_timeout_established = 86400
+      net.netfilter.nf_conntrack_udp_timeout = {{here_udpto}}
+      net.netfilter.nf_conntrack_udp_timeout_stream = 120
+      net.nf_conntrack_max = {{here_max}}
+      net.ipv4.ip_local_port_range = 32768	60999
+      net.core.somaxconn = 4096
+
+  - name: sysctl -w net.netfilter.nf_conntrack_max={n}
+    aliases:
+      - "sysctl net.netfilter.nf_conntrack_max={n}"
+      - "sysctl -w net.nf_conntrack_max={n}"
+      - "sysctl net.nf_conntrack_max={n}"
+      - "sysctl -w net.netfilter.nf_conntrack_max = {n}"
+      - "echo {n} > /proc/sys/net/netfilter/nf_conntrack_max"
+      - "echo {n} | tee /proc/sys/net/netfilter/nf_conntrack_max"
+      - "echo {n} | sudo tee /proc/sys/net/netfilter/nf_conntrack_max"
+      - "echo {n} > /proc/sys/net/nf_conntrack_max"
+    context: node
+    help: 调大 conntrack 表
+    args: { n: { type: int } }
+    usage: "sysctl: 用法 sysctl -w net.netfilter.nf_conntrack_max=<条数>"
+    variants:
+      - when: n < 1024
+        output: "sysctl: setting key \"net.netfilter.nf_conntrack_max\": Invalid argument"
+      - when: "!here_hot"
+        tag: ct_cold
+        output: "net.netfilter.nf_conntrack_max = {{n}}\n（这台不是出问题的节点，它的表才用了 {{round(here_dem / here_max * 100)}}%。）"
+    tag: ct_raise
+    output: |
+      {{contains(input, 'echo') ? (contains(input, 'tee') ? str(n) : '') : 'net.netfilter.nf_conntrack_max = ' + str(n)}}
+      {{#if n > 2097152}}
+      （每条 conntrack 大约 320 字节，{{commas(n)}} 条最多吃掉 {{round(n * 320 / 1048576)}}MB 内核内存。这台机器只有 16G。）
+      {{/if}}
+      {{#if n <= here_max}}
+      （比原来的 {{here_max}} 还小？）
+      {{/if}}
+    do:
+      - set:
+          ctmax07: "cur == 7 ? n : ctmax07"
+          ctmax11: "cur == 11 ? n : ctmax11"
+          ctmax12: "cur == 12 ? n : ctmax12"
+
+  - name: sysctl -w net.netfilter.nf_conntrack_udp_timeout={n}
+    aliases: ["sysctl net.netfilter.nf_conntrack_udp_timeout={n}", "echo {n} > /proc/sys/net/netfilter/nf_conntrack_udp_timeout"]
+    context: node
+    args: { n: { type: int } }
+    tag: ct_udpto
+    output: "{{contains(input, 'echo') ? '' : 'net.netfilter.nf_conntrack_udp_timeout = ' + str(n)}}"
+    do:
+      - set:
+          udpto07: "cur == 7 ? n : udpto07"
+          udpto11: "cur == 11 ? n : udpto11"
+          udpto12: "cur == 12 ? n : udpto12"
+
+  - name: sysctl {k}
+    aliases: ["sysctl -w {k}", "sysctl -n {k}"]
+    context: node
+    args: { k: {} }
+    output: "sysctl: cannot stat /proc/sys/{{k}}: No such file or directory"
+
+  - name: cat /sys/module/nf_conntrack/parameters/hashsize
+    context: node
+    output: "32768"
+
+  - name: echo {n} > /sys/module/nf_conntrack/parameters/hashsize
+    context: node
+    args: { n: { type: int } }
+    output: ""
+
+  - name: echo ** >> /etc/sysctl.d/**
+    aliases: ["echo ** | tee -a /etc/sysctl.d/**", "echo ** | sudo tee -a /etc/sysctl.d/**", "vim /etc/sysctl.d/**", "vi /etc/sysctl.d/**"]
+    context: node
+    tag: persist_ct
+    output: "{{contains(input, 'tee') ? 'net.netfilter.nf_conntrack_max=' + str(here_max) : ''}}"
+
+  - name: conntrack -S
+    aliases: ["conntrack -S **", "conntrack --stats"]
+    context: node
+    help: 看 conntrack 统计（drop / insert_failed）
+    clue: conntrack
+    output: |
+      {{#each c in range(here_cores)}}
+      cpu={{padr(str(c), 4)}}	found={{rand_int(0, 40)}} invalid={{round(here_ds * 0.004 + 812 + c * 37)}} insert=0 insert_failed={{round((here_ds * 0.11 + (here_hot ? 18211 : 32)) / here_cores * (1 + c * 0.03))}} drop={{round(here_ds / here_cores * (1 + c * 0.02))}} early_drop={{here_hot ? round(here_ds * 0.001) : 0}} error={{c + 2}} search_restart={{round(41231 + c * 1873 + here_ds * 0.02)}} clash_resolve={{round((here_hot ? 40391 : 812) + c * 211)}} chaintoolong=0
+      {{/each}}
+
+  - name: conntrack -C
+    aliases: ["conntrack --count"]
+    context: node
+    clue: ctmax
+    output: "{{here_count}}"
+
+  - name: conntrack -L ** | wc -l
+    aliases: ["conntrack -L | wc -l", "conntrack -L ** | grep ** | wc -l", "conntrack -L | grep ** | wc -l"]
+    context: node
+    clue: conntrack
+    output: |
+      conntrack v1.4.6 (conntrack-tools): {{contains(input, '53') ? here_dns : here_count}} flow entries have been shown.
+      {{contains(input, '53') ? here_dns : here_count}}
+      {{#if contains(input, '53') && here_hot && !nodelocal}}
+      （一张表 {{here_max}} 条，DNS 占了 {{round(here_dns / max(here_count, 1) * 100)}}%。每个 UDP 查询一条，存活 {{here_udpto}} 秒。）
+      {{/if}}
+
+  - name: conntrack -L
+    aliases: ["conntrack -L **", "conntrack -E **"]
+    context: node
+    output: |
+      {{#if !nodelocal}}
+      udp      17 27 src=10.244.{{cur}}.31 dst=10.96.0.10 sport=51862 dport=53 [UNREPLIED] src=10.244.5.9 dst=10.244.{{cur}}.31 sport=53 dport=51862 mark=0 use=1
+      udp      17 29 src=10.244.{{cur}}.33 dst=10.96.0.10 sport=40211 dport=53 src=10.244.2.13 dst=10.244.{{cur}}.33 sport=53 dport=40211 mark=0 use=1
+      udp      17 29 src=10.244.{{cur}}.33 dst=10.96.0.10 sport=40211 dport=53 src=10.244.5.9 dst=10.244.{{cur}}.33 sport=53 dport=40211 mark=0 use=1
+      udp      17 18 src=10.244.{{cur}}.40 dst=10.96.0.10 sport=58834 dport=53 src=10.244.2.13 dst=10.244.{{cur}}.40 sport=53 dport=58834 mark=0 use=1
+      udp      17 22 src=10.244.{{cur}}.37 dst=10.96.0.10 sport=33121 dport=53 src=10.244.5.9 dst=10.244.{{cur}}.37 sport=53 dport=33121 mark=0 use=1
+      {{/if}}
+      tcp      6 86391 ESTABLISHED src=10.244.{{cur}}.24 dst=10.96.142.17 sport=48812 dport=8080 src=10.244.3.21 dst=10.244.{{cur}}.24 sport=8080 dport=48812 [ASSURED] mark=0 use=1
+      tcp      6 431981 ESTABLISHED src=10.244.{{cur}}.24 dst=10.20.3.15 sport=50122 dport=3306 src=10.20.3.15 dst=10.20.1.{{10 + cur}} sport=3306 dport=50122 [ASSURED] mark=0 use=1
+      tcp      6 117 TIME_WAIT src=10.244.{{cur}}.31 dst=203.0.113.88 sport=41822 dport=443 src=203.0.113.88 dst=10.20.1.{{10 + cur}} sport=443 dport=41822 [ASSURED] mark=0 use=1
+      （终端开始刷屏，你按了 Ctrl+C。一共 {{commas(here_count)}} 条。）
+
+  - name: conntrack -F
+    aliases: ["conntrack -F **", "conntrack --flush"]
+    context: node
+    tag: flush_ct
+    output: |
+      conntrack v1.4.6 (conntrack-tools): connection tracking table has been emptied.
+      （表空了。这台机器上所有 Pod 的 TCP 长连接——数据库连接池、Redis、keep-alive 的 HTTP——在下一个包到来时都对不上状态，被 RST 了。）
+      {{#if here_hot && job_par > 0 && !job_fixed && !nodelocal}}
+      （25 秒后：nf_conntrack_count = {{here_max}}。）
+      {{/if}}
+    do:
+      - set: { flush_pen: 1 }
+        add: { loss: 20000 }
+
+  - name: conntrack -D **
+    context: node
+    output: |
+      conntrack v1.4.6 (conntrack-tools): {{commas(here_dns)}} flow entries have been deleted.
+      {{#if here_hot && job_par > 0 && !job_fixed && !nodelocal}}
+      （删掉了 DNS 的条目。30 秒后它们又全回来了。）
+      {{/if}}
+
+  - name: cat /etc/resolv.conf
+    context: node
+    clue: nodesearch
+    output: |
+      # This is /run/systemd/resolve/resolv.conf managed by man:systemd-resolved(8).
+      nameserver 10.20.0.2
+      nameserver 10.20.0.3
+      search idc-sh.internal
+      （kubelet 会把节点的 search 域追加到 Pod 的 resolv.conf 后面。）
+
+  - name: top
+    aliases: ["htop", "top **"]
+    context: node
+    output: |
+      top - {{clock}}:41 up 27 days,  3:12,  1 user,  load average: {{fixed(here_cpu * here_cores / 100 + 0.4, 2)}}, {{fixed(here_cpu * here_cores / 100 + 0.2, 2)}}, {{fixed(here_cpu * here_cores / 100, 2)}}
+      Tasks: {{217 + here_pods * 9}} total,   {{here_pods > 0 ? 4 : 1}} running, {{216 + here_pods * 9}} sleeping,   0 stopped,   0 zombie
+      %Cpu(s): {{fixed(here_cpu * 0.66, 1)}} us, {{fixed(here_cpu * 0.12, 1)}} sy,  0.0 ni, {{fixed(100 - here_cpu, 1)}} id,  0.0 wa,  0.0 hi, {{fixed(here_cpu * 0.22, 1)}} si,  0.0 st
+      MiB Mem :  {{here_hot ? '15981.7' : '32093.2'}} total,   {{here_hot ? '1822.4' : '9103.5'}} free,   {{here_hot ? '9412.7' : '17211.4'}} used,   {{here_hot ? '4746.6' : '5778.3'}} buff/cache
+
+          PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+      {{#each i in range(min(here_pods, 5))}}
+       {{412203 + i * 97}} 1000      20   0 1873212 412308  18832 S  {{pad(fixed(here_cpu * 0.4 + i * 1.3, 1), 4)}}   2.6  {{14 + i}}:02.11 python
+      {{/each}}
+          981 root      20   0 1284612  92104  31220 S   2.3   0.6  41:07.33 kubelet
+         1207 root      20   0  762144  51200  28816 S   1.0   0.3  12:51.02 kube-proxy
+      {{#if here_hot && here_pods > 0}}
+      （si——软中断占了 {{fixed(here_cpu * 0.22, 1)}}%：网络包的处理，包括 conntrack 的查表和插入。）
+      {{/if}}
+
+  - name: uptime
+    context: node
+    output: " {{clock}}:41 up 27 days,  3:12,  1 user,  load average: {{fixed(here_cpu * here_cores / 100 + 0.4, 2)}}, {{fixed(here_cpu * here_cores / 100 + 0.2, 2)}}, {{fixed(here_cpu * here_cores / 100, 2)}}"
+
+  - name: free -m
+    aliases: ["free", "free **"]
+    context: node
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:          {{here_hot ? '15981        9412        1822' : '32093       17211        9103'}}           6        {{here_hot ? '4746        6223' : '5778       14551'}}
+      Swap:             0           0           0
+
+  - name: df -h
+    aliases: ["df", "df **"]
+    context: node
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/vda1        99G   41G   54G  44% /
+      overlay          99G   41G   54G  44% /var/lib/containerd/io.containerd.runtime.v2.task/k8s.io/2f1c...
+      （磁盘没问题。）
+
+  - name: ps aux
+    aliases: ["ps **", "ps"]
+    context: node
+    output: |
+      USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      root           1  0.0  0.0 167712 12840 ?        Ss   Oct31   1:12 /sbin/init
+      root         981  2.1  0.5 1284612 92104 ?       Ssl  Oct31 411:07 /usr/bin/kubelet --config=/var/lib/kubelet/config.yaml
+      root         874  0.9  0.4 2140312 71320 ?       Ssl  Oct31 192:41 /usr/bin/containerd
+      root        1207  0.8  0.3 762144 51200 ?        Ssl  Oct31  12:51 /usr/local/bin/kube-proxy --config=/var/lib/kube-proxy/config.conf
+      {{#each i in range(min(here_pods, 4))}}
+      1000      {{412203 + i * 97}} {{pad(fixed(here_cpu * 0.4 + i * 1.3, 1), 4)}}  2.6 1873212 412308 ?      Sl   02:00  {{14 + i}}:02 python -m geo_backfill
+      {{/each}}
+      {{#if here_pods > 4}}
+      （……还有 {{here_pods - 4}} 个 python -m geo_backfill。）
+      {{/if}}
+
+  - name: crictl ps
+    aliases: ["crictl ps **", "crictl pods **", "crictl pods"]
+    context: node
+    output: |
+      CONTAINER       IMAGE           CREATED          STATE     NAME             ATTEMPT   POD ID          POD
+      {{#each i in range(min(here_pods, 4))}}
+      {{i == 0 ? '3f1a9c2b7d81e' : i == 1 ? '8d2c4e6a1b0f9' : i == 2 ? 'a7e1b3d5c9f24' : 'c0d4f8a2e6b17'}}   0d1f3a5c7e9b2   {{18 + minute}} minutes ago   Running   worker           0         {{i == 0 ? '91c3e5a7' : '7b2d4f6a'}}{{i}}e0d2c   geo-backfill-29928600-{{i == 0 ? 'x7k2p' : i == 1 ? 'g8r2v' : i == 2 ? 'j9p4k' : 'm4x9w'}}
+      {{/each}}
+      e2a4c6b8d0f13   5c8e1a3b7d9f2   3 weeks ago      Running   checkout-api     0         4c6e8a0b2d4f6   checkout-api-6f7d9c8b5-{{cur == 7 ? 'd9xqv' : cur == 11 ? 'x4j8f' : cur == 12 ? 'f2wnc' : '2kq9x'}}
+      b1d3f5a7c9e02   9a7c5e3b1d8f6   4 weeks ago      Running   kube-proxy       0         2f4a6c8e0b1d3   kube-proxy-x9z7d
+      d4f6a8c0e2b47   7e9a1c3b5d0f8   4 weeks ago      Running   calico-node      0         6a8c0e2b4d1f3   calico-node-8kq2v
+
+  - name: iptables-save
+    aliases: ["iptables-save **", "iptables -t nat ** ", "iptables -t raw **", "iptables -L **", "iptables -S **"]
+    context: node
+    output: |
+      {{#if nodelocal}}
+      -A PREROUTING -d 10.96.0.10/32 -p udp -m udp --dport 53 -j NOTRACK
+      -A PREROUTING -d 169.254.20.10/32 -p udp -m udp --dport 53 -j NOTRACK
+      -A OUTPUT -s 10.96.0.10/32 -p udp -m udp --sport 53 -j NOTRACK
+      {{/if}}
+      -A KUBE-SERVICES -d 10.96.0.10/32 -p udp -m comment --comment "kube-system/kube-dns:dns cluster IP" -m udp --dport 53 -j KUBE-SVC-TCOU7JCQXEZGVUNU
+      -A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.2.13:53" -m statistic --mode random --probability 0.50000000000 -j KUBE-SEP-IT2ZTR26TO4XFPTO
+      -A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.5.9:53" -j KUBE-SEP-ZXMNUKOKXUTL2MK2
+      -A KUBE-SEP-IT2ZTR26TO4XFPTO -p udp -m comment --comment "kube-system/kube-dns:dns" -m udp -j DNAT --to-destination 10.244.2.13:53
+      （访问 10.96.0.10:53 的每个 UDP 包都要经过 DNAT——DNAT 靠的就是 conntrack。）
+
+  - name: systemctl restart kubelet
+    aliases: ["systemctl restart containerd", "systemctl restart kube-proxy", "service kubelet restart"]
+    context: node
+    output: "（重启完了。Pod 都还在，conntrack 表也还是满的。）"
+
+  - name: systemctl status kubelet
+    aliases: ["systemctl status **", "journalctl -u kubelet **", "journalctl -u kubelet"]
+    context: node
+    output: |
+      ● kubelet.service - kubelet: The Kubernetes Node Agent
+           Loaded: loaded (/lib/systemd/system/kubelet.service; enabled; vendor preset: enabled)
+           Active: active (running) since Sat 2026-10-31 23:06:12 CST; 3 weeks 6 days ago
+      （kubelet 很健康。）
+
+  - name: reboot
+    aliases: ["shutdown **", "init 6", "systemctl reboot"]
+    context: node
+    output: "（你的手指悬在回车上停了三秒。重启节点等于 drain 加上更长的不可用。你删掉了这行。）"
+
+  - name: dig **
+    aliases: ["nslookup **", "host **"]
+    context: node
+    output: "（节点用的是机房 DNS，测不到集群里的情况。起一个调试 Pod 吧。）"
+
+  # ======================================================== 调试 Pod
+  - name: cat /etc/resolv.conf
+    context: dbg
+    clue: ndots
+    output: |
+      search default.svc.cluster.local svc.cluster.local cluster.local idc-sh.internal
+      nameserver 10.96.0.10
+      options ndots:5
+
+  - name: nslookup -debug {name}
+    aliases: ["host -v {name}", "dig +search {name}", "dig +search +short {name}", "nslookup -d2 {name}", "nslookup -debug {name} **"]
+    context: dbg
+    args: { name: {} }
+    clue: ndots
+    output: |
+      {{#each k in range(5)}}
+      ------------
+          QUESTIONS:
+      	{{name}}{{k == 0 ? '.default.svc.cluster.local' : k == 1 ? '.svc.cluster.local' : k == 2 ? '.cluster.local' : k == 3 ? '.idc-sh.internal' : ''}}, type = A, class = IN
+          ANSWERS:
+      {{#if k == 4 || (k == 0 && contains(name, '-svc'))}}
+          ->  {{name}}{{k == 0 ? '.default.svc.cluster.local' : ''}}
+      	internet address = {{contains(name, 'geo') ? '203.0.113.88' : '10.96.142.17'}}
+      {{/if}}
+      {{#if k < 4 && !(k == 0 && contains(name, '-svc'))}}
+      ** server can't find {{name}}{{k == 0 ? '.default.svc.cluster.local' : k == 1 ? '.svc.cluster.local' : k == 2 ? '.cluster.local' : '.idc-sh.internal'}}: NXDOMAIN
+      {{/if}}
+      {{/each}}
+      {{#if contains(name, '.') && !contains(name, 'cluster.local')}}
+      （{{name}} 里的点少于 ndots:5 要求的 5 个，于是先拼 4 个搜索域、全部 NXDOMAIN 之后才查原名。A 和 AAAA 各一遍：一次解析 = 10 个查询。）
+      {{/if}}
+
+  - name: dig {name}
+    aliases: ["dig {name} **", "dig ** {name}"]
+    context: dbg
+    args: { name: {} }
+    variants:
+      - when: dns_down_left > 0
+        output: |
+          ;; communications error to 10.96.0.10#53: timed out
+          ;; communications error to 10.96.0.10#53: timed out
+          ;; communications error to 10.96.0.10#53: timed out
+
+          ; <<>> DiG 9.18.24 <<>> {{name}}
+          ;; global options: +cmd
+          ;; no servers could be reached
+      - when: chance(p_dbg * p_dbg)
+        output: |
+          ;; communications error to 10.96.0.10#53: timed out
+          ;; communications error to 10.96.0.10#53: timed out
+          ;; communications error to 10.96.0.10#53: timed out
+
+          ; <<>> DiG 9.18.24 <<>> {{name}}
+          ;; global options: +cmd
+          ;; no servers could be reached
+      - when: contains(input, 'short')
+        output: "{{chance(p_dbg) ? ';; communications error to 10.96.0.10#53: timed out' + '\n' : ''}}{{contains(name, 'geo') ? '203.0.113.88' : contains(name, 'inventory') ? '10.96.142.17' : contains(name, 'pricing') ? '10.96.88.203' : contains(name, 'coupon') ? '10.96.41.7' : contains(name, 'kube-dns') ? '10.96.0.10' : contains(name, 'cluster.local') ? '' : '203.0.113.' + str(rand_int(10, 200))}}"
+    output: |
+      {{#if chance(p_dbg)}}
+      ;; communications error to 10.96.0.10#53: timed out
+      {{/if}}
+
+      ; <<>> DiG 9.18.24 <<>> {{name}}
+      ;; global options: +cmd
+      ;; Got answer:
+      ;; ->>HEADER<<- opcode: QUERY, status: {{contains(name, '.') ? 'NOERROR' : 'NXDOMAIN'}}, id: {{rand_int(1000, 65000)}}
+      ;; flags: qr {{contains(name, 'cluster.local') ? 'aa ' : ''}}rd{{contains(name, 'cluster.local') ? '' : ' ra'}}; QUERY: 1, ANSWER: {{contains(name, '.') ? 1 : 0}}, AUTHORITY: {{contains(name, '.') ? 0 : 1}}, ADDITIONAL: 1
+      {{#if contains(name, 'cluster.local')}}
+      ;; WARNING: recursion requested but not available
+      {{/if}}
+
+      ;; QUESTION SECTION:
+      ;{{name}}.	IN	A
+      {{#if contains(name, '.')}}
+
+      ;; ANSWER SECTION:
+      {{name}}.	{{contains(name, 'cluster.local') ? 30 : rand_int(5, 60)}}	IN	A	{{contains(name, 'geo') ? '203.0.113.88' : contains(name, 'inventory') ? '10.96.142.17' : contains(name, 'pricing') ? '10.96.88.203' : contains(name, 'coupon') ? '10.96.41.7' : contains(name, 'kube-dns') ? '10.96.0.10' : '203.0.113.' + str(rand_int(10, 200))}}
+      {{/if}}
+
+      ;; Query time: {{round(1 + dns_util * 4 + rand_int(0, 3))}} msec
+      ;; SERVER: 10.96.0.10#53(10.96.0.10) (UDP)
+      ;; WHEN: Thu Nov 26 {{hhmm(138 + minute - 480 + 1440)}}:{{zpad(rand_int(10, 59), 2)}} UTC 2026
+      ;; MSG SIZE  rcvd: {{contains(name, '.') ? 129 : 151}}
+      {{#if !contains(name, '.')}}
+      （dig 默认不走 search 列表，直接查 "{{name}}." 当然是 NXDOMAIN。用全名，或者加 +search。）
+      {{/if}}
+
+  - name: nslookup {name}
+    aliases: ["host {name}", "getent hosts {name}", "getent ahosts {name}"]
+    context: dbg
+    args: { name: {} }
+    variants:
+      - when: dns_down_left > 0 || chance(p_dbg * 1.5)
+        output: |
+          ;; connection timed out; no servers could be reached
+
+    output: |
+      Server:		10.96.0.10
+      Address:	10.96.0.10#53
+
+      Name:	{{contains(name, 'cluster.local') || contains(name, '.') ? name : name + '.default.svc.cluster.local'}}
+      Address: {{contains(name, 'geo') ? '203.0.113.88' : contains(name, 'inventory') ? '10.96.142.17' : contains(name, 'pricing') ? '10.96.88.203' : contains(name, 'coupon') ? '10.96.41.7' : contains(name, 'kube-dns') ? '10.96.0.10' : '203.0.113.' + str(rand_int(10, 200))}}
+
+  - name: for **
+    aliases: ["while **", "until **"]
+    context: dbg
+    hidden: true
+    variants:
+      - when: "contains(input, 'dig') || contains(input, 'nslookup') || contains(input, 'host ') || contains(input, 'getent')"
+        output: |
+          {{#each i in range(20)}}
+          {{chance(p_dbg) ? ';; communications error to 10.96.0.10#53: timed out' : contains(input, 'geo') ? '203.0.113.88' : contains(input, 'pricing') ? '10.96.88.203' : contains(input, 'coupon') ? '10.96.41.7' : '10.96.142.17'}}
+          {{/each}}
+          （20 次里大部分秒回，夹着几次要等 5 秒的超时。{{minute % 6 < 2 ? '这一轮挂得特别多。' : minute % 6 >= 4 ? '这一轮几乎没挂。' : ''}}）
+    output: "（凌晨三点，不是写 shell 脚本的时候。一条一条敲吧。）"
+
+  - name: ping {h}
+    context: dbg
+    args: { h: {} }
+    output: |
+      PING {{h}} 56(84) bytes of data.
+      （Service 的 ClusterIP 是 iptables 里的虚拟地址，ping 不通是正常的。）
+      ^C
+
+  - name: curl **
+    aliases: ["wget **"]
+    context: dbg
+    output: |
+      {{chance(p_dbg) ? 'curl: (6) Could not resolve host: ' + (contains(input, 'inventory') ? 'inventory-svc.prod' : 'pricing-svc.prod') : '{"status":"UP"}'}}
+
+  # ======================================================== 结算服务容器里
+  - name: cat /etc/resolv.conf
+    context: app
+    clue: ndots
+    output: |
+      search prod.svc.cluster.local svc.cluster.local cluster.local idc-sh.internal
+      nameserver 10.96.0.10
+      options ndots:5
+
+  - name: cat /etc/hosts
+    context: app
+    output: |
+      # Kubernetes-managed hosts file.
+      127.0.0.1	localhost
+      ::1	localhost ip6-localhost ip6-loopback
+      10.244.4.20	checkout-api-{{app_rs}}-2kq9x
+      {{#if hosts_pods > 0}}
+      10.96.142.17 inventory-svc
+      10.96.88.203 pricing-svc
+      10.96.41.7 coupon-svc
+      {{/if}}
+
+  - name: echo ** >> /etc/hosts
+    aliases: ["echo ** | tee -a /etc/hosts", "vi /etc/hosts", "vim /etc/hosts", "sed -i ** /etc/hosts"]
+    context: app
+    tag: etc_hosts
+    output: |
+      {{contains(input, 'vi') ? '（你在 vi 里把三个上游服务的 ClusterIP 写了进去，:wq）' : ''}}
+      （这个 Pod 不用再查这三个域名了。另外 11 个 Pod 还在查。）
+    do: [{ add: { hosts_pods: 1 } }]
+
+  - name: getent hosts {name}
+    aliases: ["getent ahosts {name}"]
+    context: app
+    args: { name: {} }
+    variants:
+      - when: hosts_pods > 0 && (contains(name, 'inventory') || contains(name, 'pricing') || contains(name, 'coupon'))
+        output: "{{contains(name, 'inventory') ? '10.96.142.17' : contains(name, 'pricing') ? '10.96.88.203' : '10.96.41.7'}}    {{name}}"
+      - when: dns_down_left > 0 || chance(p_lookup * 6)
+        output: ""
+    output: "{{contains(name, 'inventory') ? '10.96.142.17' : contains(name, 'pricing') ? '10.96.88.203' : contains(name, 'coupon') ? '10.96.41.7' : contains(name, 'geo') ? '203.0.113.88' : '10.96.51.12'}}    {{contains(name, '.') ? name : name + '.prod.svc.cluster.local'}}"
+
+  - name: nslookup **
+    aliases: ["dig **", "host **", "ping **", "curl **"]
+    context: app
+    output: "sh: 1: {{contains(input, 'nslookup') ? 'nslookup' : contains(input, 'dig') ? 'dig' : contains(input, 'host') ? 'host' : contains(input, 'ping') ? 'ping' : 'curl'}}: not found\n（生产镜像是 node:20-bookworm-slim，什么调试工具都没装。试试 getent hosts，或者另起一个调试 Pod。）"
+
+  - name: env
+    aliases: ["printenv", "env **", "printenv **"]
+    context: app
+    output: |
+      NODE_ENV=production
+      UPSTREAM_RETRIES={{app_retries}}
+      UPSTREAM_TIMEOUT_MS=5000
+      INVENTORY_URL=http://inventory-svc:8080
+      PRICING_URL=http://pricing-svc:8080
+      COUPON_URL=http://coupon-svc:8080
+      HOSTNAME=checkout-api-{{app_rs}}-2kq9x
+      KUBERNETES_SERVICE_HOST=10.96.0.1
+
+  - name: ls
+    aliases: ["ls **"]
+    context: app
+    output: "dist  node_modules  package.json"
+
+  - name: ps
+    aliases: ["ps **", "top"]
+    context: app
+    output: "PID   USER     TIME  COMMAND\n    1 node      9h12 node dist/server.js\n   88 node      0:00 sh"
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  applog:
+    title: EAI_AGAIN 和 i/o timeout
+    detail: 结算服务的上游调用偶尔失败：要么 getaddrinfo EAI_AGAIN，要么连 Service IP 直接超时。大部分请求是好的。
+  podnodes:
+    title: 出错的 Pod 集中在 07 / 11 / 12
+    detail: 业务 Pod 散在 12 台节点上，其中几个落在 batch 池（07 / 11 / 12）。Go 服务日志里出错的源地址也是 10.244.7.x、10.244.11.x、10.244.12.x。
+  throttle:
+    title: CoreDNS 被 CPU 节流
+    detail: 2 个副本，CPU limit 200m，用量贴着 limit。它确实不够用，但它为什么突然这么忙？
+  dnspods:
+    title: CoreDNS 只有 2 个副本
+    detail: kube-system 里的 coredns 只有 2 个 Pod，AGE 41 天，没有重启过。
+  autoscaler:
+    title: dns-autoscaler 会把副本数改回去
+    detail: cluster-proportional-autoscaler 按核数/节点数算副本，min=2。手动扩容会被它改回去，要改它的 ConfigMap 或者停掉它。
+  conntrack:
+    title: "nf_conntrack: table full, dropping packet"
+    detail: batch 节点的 conntrack 表满了，新连接的包直接被丢——DNS 查询和 TCP 建连都丢。conntrack -S 里 drop 和 insert_failed 一直在涨。
+  ctmax:
+    title: nf_conntrack_max 只有 131072
+    detail: kube-proxy 按 maxPerCore 32768 × 4 核设置，4 核的 batch 节点只有 131072；8 核的在线节点是 262144。
+  nodesearch:
+    title: 第 4 个搜索域 idc-sh.internal
+    detail: 节点的 resolv.conf 有 search idc-sh.internal，kubelet 把它追加给了每个 Pod。
+  ndots:
+    title: ndots:5——一次解析 10 个查询
+    detail: 名字里的点少于 5 个就先拼搜索域。api.geo-provider.example.net 要先试 4 个搜索域（全是 NXDOMAIN）再查原名，A + AAAA 一共 10 个 UDP 查询。
+  jobpods:
+    title: batch 节点上全是 geo-backfill 的 Pod
+    detail: data 命名空间里 24 个 geo-backfill Pod，nodeSelector node-pool=batch，平均每台 8 个。
+  cronjob:
+    title: 昨天傍晚新上的 CronJob
+    detail: data/geo-backfill 昨天 18:47 创建，02:00 第一次跑，parallelism 24、每个 Pod 64 个线程，没有设置 dnsConfig。
+  joblog:
+    title: 每秒上千次地理编码请求
+    detail: geo-backfill 每条订单发一次 HTTPS 请求、每次都重新解析域名，失败了立刻重试，最多 5 次。
+  nxdomain:
+    title: NXDOMAIN 远多于 NOERROR
+    detail: CoreDNS 的指标里绝大多数响应是 NXDOMAIN：有人在大量查询不存在的名字。
+  immutable:
+    title: Job 的 Pod 模板不可变
+    detail: 已经在跑的 Job 改不了 dnsConfig。只能改 CronJob，再停掉 / 重起 Job。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 飞行模式·睡神
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上 6 点醒来，手机里有 {{boss_calls + 19}} 个未接来电。
+      黑五第一晚，{{commas(round(failed_reqs))}} 次结算失败。告警响了又好、好了又响，直到你被移出值班群。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 王总亲自下场
+    badge: "📞"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了。他要了 kubeconfig，又把阿强从床上叫了起来。
+      阿强 ssh 上 k8s-node-07，敲了一行 dmesg，屏幕上全是 table full, dropping packet。
+      第二天的复盘会，你坐在会议室角落，听阿强讲 ndots:5 为什么会把一次解析变成 10 个查询。
+
+  - id: fake_resolve
+    when: did('declare') && !stable
+    title: 间歇性痊愈
+    badge: "🎲"
+    rank: -2
+    comment: |
+      {{#if error_rate < 0.01}}
+      你宣布恢复的那一刻，错误率确实只有 {{fixed(error_rate * 100, 2)}}%——你刚好赶上了 Job 两批数据之间的低谷。
+      {{else}}
+      你在群里宣布「已恢复」的时候，结算接口的错误率是 {{fixed(error_rate * 100, 1)}}%。
+      {{/if}}
+      两分钟后告警又响了。客服小雨在下面回了一张截图：「网络开小差了，请稍后再试」。
+      间歇性故障最会骗人：恢复告警不等于恢复。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 天亮了，黑五还没完
+    badge: "🌅"
+    rank: -2
+    comment: |
+      窗外天亮了，国内的早高峰接上了美西的深夜。
+      你看着监控上那条锯齿一样的错误率曲线——它每六分钟就涨一次，像在嘲笑你。
+
+  - id: dns_blackout
+    when: did('kill_dns') || count('restart_dns') >= 2
+    title: DNS 全灭
+    badge: "🔌"
+    rank: -2
+    comment: |
+      {{#if did('kill_dns')}}
+      你把 CoreDNS 的 Pod 全删了。新 Pod 起来要二十几秒，节点上指向旧 Pod IP 的 UDP conntrack 条目还要再黑洞 30 秒——
+      整个集群一分多钟解析不了任何域名，「偶尔失败」变成了「全部失败」。
+      {{else}}
+      你重启了 {{count('restart_dns')}} 次 CoreDNS。每次滚动都会让本来就不够的 DNS 容量再少一半，错误率跟着冲一波。
+      {{/if}}
+      而 CoreDNS 本身没有坏，它只是被一个不该存在的流量淹没了。
+
+  - id: node_demolition
+    when: did('drain_node')
+    title: 拆迁队
+    badge: "🚜"
+    rank: -2
+    comment: |
+      报错集中在那几台节点上，所以你把节点{{alive == 0 ? '全' : ''}}踢了。
+      {{#if alive == 0}}
+      batch 池一台都不剩，geo-backfill 的 Pod 全部 Pending——问题确实没了，连同数据组的任务和 3 台机器上的在线 Pod 一起。
+      {{else}}
+      但 geo-backfill 带着 nodeSelector，被驱逐的 Pod 挤到了剩下的 {{alive}} 台 batch 节点上，每台的 conntrack 压力更大了。
+      {{/if}}
+      被驱逐的在线 Pod 重新调度又制造了一波报错。节点没有病，病的是跑在上面的东西。
+
+  - id: flush_master
+    when: did('flush_ct')
+    title: 一键清零
+    badge: "🧨"
+    rank: -2
+    comment: |
+      conntrack -F 清空了表，也清掉了那台机器上所有活着的连接：数据库连接池、Redis、keep-alive，全部被 RST。
+      {{#if job_par > 0 && !job_fixed}}
+      而 25 秒后，表又被 DNS 查询写满了。
+      {{else}}
+      而造成表满的那个东西，你是后来才处理的。
+      {{/if}}
+
+  - id: retry_storm
+    when: max_retries > 2
+    title: 重试风暴
+    badge: "🌪️"
+    rank: -2
+    comment: |
+      你把上游重试从 2 次调到了 {{max_retries}} 次。每次 DNS 超时要等 5 秒，重试让请求超过了网关的超时，
+      而每一次重试都是一次新的 DNS 查询、一条新的 conntrack——本来就满的表被挤得更满。
+      重试救不了一个被打满的依赖，它只会把雪球推得更快。
+
+  - id: hosts_warrior
+    when: did('etc_hosts')
+    title: /etc/hosts 战士
+    badge: "📝"
+    rank: -1
+    comment: |
+      你在 {{max(hosts_pods, 1)}} 个 Pod 的 /etc/hosts 里写死了上游的 ClusterIP。
+      那是 kubelet 管理的文件，Pod 一重建就没了；剩下的 Pod 还在查 DNS。
+      更关键的是：conntrack 表满的时候，丢的不只是 DNS，TCP 建连的 SYN 一样被丢。
+
+  - id: tug_of_war
+    when: count('as_revert') >= 2 && as_on && as_min < 4
+    title: 和 autoscaler 拔河
+    badge: "🪢"
+    rank: -1
+    comment: |
+      你扩了 {{count('scale_dns')}} 次 CoreDNS，dns-autoscaler 改回去了 {{count('as_revert')}} 次。
+      它每 10 秒对一次账，ConfigMap 里写着 min=2。你们俩拉了一晚上，最后是 Job 那边先停了。
+
+  - id: ndots_hunter
+    when: job_ctrl && prevent && capacity_ok
+    title: 五个点的诅咒
+    badge: "🔍"
+    rank: 1
+    good: true
+    comment: |
+      从 EAI_AGAIN 一路追到节点内核：dmesg 里的 table full、4 核小机器上只有 131072 的 conntrack 表、
+      一个昨晚新上的 CronJob，和一行谁都没注意过的 options ndots:5。
+      {{job_par == 0 ? '你停下了正在跑的 Job' : '你用修好的配置重跑了 Job'}}，{{cron_fixed ? '给 CronJob 加了 ndots:2' : cron_deleted ? '删掉了那个 CronJob' : '暂停了 CronJob'}}，
+      {{nodelocal ? '还顺手上线了拖了两个月的 NodeLocal DNSCache——DNS 从此不进 conntrack。' : '还把 batch 节点的 conntrack 和 CoreDNS 的容量都补上了。'}}
+      复盘文档里你写下：「ndots 不是装饰；conntrack 不是无限的；新任务上线前先估一下它会打出多少 DNS 查询」。
+      {{count('restart_dns') > 0 ? '（唯一的瑕疵是中途重启了一次 CoreDNS。）' : ''}}
+
+  - id: defused
+    when: job_ctrl && prevent
+    title: 拆弹专家
+    badge: "✂️"
+    rank: 0
+    good: true
+    comment: |
+      今晚的问题解决了，明天 02:00 的炸弹也拆了：{{cron_fixed ? 'CronJob 加上了 ndots:2' : cron_deleted ? 'CronJob 被删掉了（数据组的同学明天会来找你）' : 'CronJob 被暂停了'}}。
+      但 batch 节点上那张 131072 的 conntrack 表、200m 限死的 CoreDNS，还在等下一个调皮的任务。
+
+  - id: see_you_tomorrow
+    when: job_ctrl
+    title: 明晚 02:00 见
+    badge: "⏰"
+    rank: -1
+    comment: |
+      Job {{did('stop_job') ? '停了' : '跑完了'}}，错误率降下来了。你松了一口气，合上电脑。
+      你没有注意到，那个 CronJob 的 schedule 是 0 2 * * *，dnsConfig 还是空的。
+      明天凌晨两点，24 个 Pod 会准时再来一遍。
+
+  - id: hold_the_line
+    when: "!job_ctrl"
+    title: 硬扛
+    badge: "🛡️"
+    rank: 0
+    good: true
+    comment: |
+      geo-backfill 还在全速跑，每秒 {{commas(round(dns_q_total))}} 个 DNS 查询，{{nodelocal ? '但它们现在都被节点本地缓存接住了' : '但你把 conntrack 表和 CoreDNS 都撑大到了接得住的程度'}}。
+      错误率下来了。可那 80% 的 NXDOMAIN 还在烧 CPU{{prevent ? '' : '，明天它还会再来'}}。
+
+  - id: survivor
+    title: 凌晨的幸存者
+    badge: "☕"
+    rank: 0
+    comment: |
+      事故结束了。不算漂亮，但你活下来了。
+
+report:
+  loss: loss
+  stats:
+    - { label: DNS 查询峰值, value: "{{commas(round(peak_qps))}} 次/秒" }
+    - { label: conntrack 丢包, value: "{{commas(round(ds07 + ds11 + ds12))}} 个" }
+    - { label: 失败的结算请求, value: "{{commas(round(failed_reqs))}} 次" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+
+fallback:
+  - "zsh: command not found: {{cmd}}（你在慌乱中敲错了命令。）"
+  - "{{cmd}}: command not found（手在抖。深呼吸。）"
+  - "bash: {{cmd}}: 未找到命令。凌晨两点的你，和白天的你不是同一个人。"
+  - "{{cmd}}: command not found（要不先看看 help？）"
+  - "-bash: {{cmd}}: command not found（这条命令偶尔能成功吗？不能。它不是 DNS。）"

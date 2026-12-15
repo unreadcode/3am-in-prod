@@ -1,0 +1,8 @@
+# 听实习生的 reset 到 latest：积压瞬间清零
+# expect: read_all
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --to-latest --topic order-events --execute
+kubectl scale deploy/order-sync --replicas=6 -n prod
+@wait 5
+incident resolve

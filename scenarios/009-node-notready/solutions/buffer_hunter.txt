@@ -1,0 +1,42 @@
+# 最优解：describe → 节点 du → fluent-bit 缓冲 → rollout history/ConfigMap → ES 429 → 回滚 + 叫日志平台 + 逐台清缓冲
+# expect: buffer_hunter
+kubectl get nodes
+kubectl describe node k8s-node-02
+ssh k8s-node-02
+df -h
+du -sh /var/lib/*
+du -sh /var/lib/fluent-bit/*
+ls /var/lib/fluent-bit/buffer/tail.0 | wc -l
+exit
+kubectl get pods -n logging -o wide
+kubectl rollout history ds/fluent-bit -n logging
+kubectl get cm fluent-bit-config-9h7d6g2m5k -n logging -o yaml
+kubectl logs ds/fluent-bit -n logging --tail=20
+curl -s http://es-logging.internal:9200/_cat/allocation?v
+kubectl rollout undo ds/fluent-bit -n logging
+page logging
+incident update 定位到 00:40 发布的 fluent-bit 开了无上限的文件缓冲，ES 只读后日志堆在节点根盘上。已回滚，正在清理各节点缓冲
+ssh k8s-node-02
+sudo rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-01
+sudo rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+sudo rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-04
+sudo rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-03
+sudo rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-06
+sudo rm -rf /var/lib/fluent-bit/buffer/*
+exit
+kubectl get nodes
+kubectl logs ds/fluent-bit -n logging
+@wait 5
+kubectl get pods -n prod
+curl http://es-logging.internal:9200/_cat/allocation?v
+incident resolve

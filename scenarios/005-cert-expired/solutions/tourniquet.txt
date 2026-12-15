@@ -1,0 +1,10 @@
+# 用通配符证书（完整链）止血，没去管 cert-manager
+# expect: tourniquet
+ls certs/star.example-shop.com
+cat certs/star.example-shop.com/README.txt
+cd certs/star.example-shop.com
+cat star_example-shop_com.crt DigiCertCA.crt > fullchain.pem
+kubectl create secret tls wildcard-example-shop-com-tls --cert=fullchain.pem --key=star_example-shop_com.key -n prod
+kubectl edit ingress api -n prod
+@wait 3
+incident resolve

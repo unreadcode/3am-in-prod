@@ -1,0 +1,4 @@
+# 看了一眼告警，开飞行模式睡觉
+# expect: airplane
+kubectl get pods -n prod
+airplane-mode

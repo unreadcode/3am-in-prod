@@ -1,0 +1,12 @@
+# 用了 PURGE，但没看 canal 位点，清过头了
+# expect: binlog_shredder
+ssh prod-waybill-07
+rm -rf /data/backup/*
+mysql
+SHOW BINARY LOGS;
+PURGE BINARY LOGS BEFORE NOW() - INTERVAL 1 DAY;
+exit
+: > /proc/21877/fd/117
+curl -X POST localhost:8081/actuator/loggers/com.lanxing.waybill -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+@wait 3
+incident resolve

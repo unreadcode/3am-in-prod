@@ -1,0 +1,10 @@
+# 东删一点西删一点，关了 DEBUG，但那个被删的文件一直没管
+# expect: ghost
+ssh prod-waybill-07
+df -h
+rm -rf /data/backup/*
+rm -f /data/waybill/java_pid9122.hprof
+rm -f /data/logs/waybill/*.gz
+curl -X POST localhost:8081/actuator/loggers/com.lanxing.waybill -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+@wait 3
+incident resolve

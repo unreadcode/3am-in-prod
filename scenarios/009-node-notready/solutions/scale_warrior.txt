@@ -1,0 +1,30 @@
+# Pending 太多？扩容！
+# expect: scale_warrior
+kubectl get deploy -n prod
+kubectl scale deploy/order-api -n prod --replicas=60
+kubectl get pods -n prod
+ssh k8s-node-02
+du -sh /var/lib/*
+exit
+kubectl rollout undo ds/fluent-bit -n logging
+page logging
+ssh k8s-node-01
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-02
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-03
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-04
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-06
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+@wait 14
+incident resolve

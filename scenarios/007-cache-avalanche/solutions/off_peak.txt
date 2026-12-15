@@ -1,0 +1,37 @@
+# 最优解：日志 → processlist → Redis 过期 → 预热脚本 EX 3600 → 限流止血 → 打开互斥锁 → 带抖动重新预热 → 放开限流 → 修 cron
+# expect: off_peak
+cat runbook.md
+kubectl logs deploy/goods-api -n prod --tail=50
+mysql -h goods-db-01
+SELECT info, count(*) FROM information_schema.processlist GROUP BY info ORDER BY 2 DESC LIMIT 10;
+SHOW GLOBAL STATUS LIKE 'Threads%';
+exit
+redis-cli -c -h goods-redis-01
+info stats
+ttl goods:detail:v2:6602113
+exit
+ssh prod-gw-01
+cat /etc/nginx/conf.d/goods.conf
+sudo vim /etc/nginx/conf.d/goods.conf
+sudo nginx -t
+sudo nginx -s reload
+exit
+incident update 商品详情缓存 02:00 大面积同时过期，回源打满 goods-db。已开网关限流 3000r/s 保下单，正在定位
+cfgctl get goods-api
+cfgctl history goods-api
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+ssh prod-job-01
+cat /etc/cron.d/goods-preload
+tail -n 50 /var/log/goods-preload/preload.log
+python3 /opt/jobs/goods-preload/preload.py --help
+sudo -u deploy python3 /opt/jobs/goods-preload/preload.py --top 800000 --ttl 3600 --ttl-jitter 1800
+@wait 4
+sudo vim /etc/cron.d/goods-preload
+exit
+ssh prod-gw-01
+sudo vim /etc/nginx/conf.d/goods.conf
+sudo nginx -s reload
+exit
+incident update 已打开互斥重建、带随机 TTL 重新预热，限流已放开，命中率 98%。明天 01:00 的预热任务已加 --ttl-jitter
+@wait 3
+incident resolve

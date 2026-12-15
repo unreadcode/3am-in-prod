@@ -1,0 +1,8 @@
+# 删掉消费组重建：auto.offset.reset=latest
+# expect: read_all
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --delete --group order-sync
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --delete --group order-sync
+kubectl scale deploy/order-sync --replicas=6 -n prod
+@wait 5
+incident resolve

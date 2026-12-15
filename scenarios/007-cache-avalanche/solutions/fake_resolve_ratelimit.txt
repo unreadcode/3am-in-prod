@@ -1,0 +1,7 @@
+# 限流止住了血，下单好了，就宣布恢复——可大部分用户看到的还是 429
+# expect: fake_resolve
+ssh prod-gw-01
+vim /etc/nginx/conf.d/goods.conf
+nginx -s reload
+@wait 8
+incident resolve

@@ -1,0 +1,2952 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 01:12 证书过期了
+#
+# 隐藏根因：api.example-shop.com 的证书由 cert-manager 自动向 Let's Encrypt 申请（HTTP-01），90 天一张，
+# 到期前 30 天（10-21 01:03）开始自动续期。可是 10-16 那次境外撞库攻击之后，安全组的 Ella 在 ingress-nginx 的
+# ConfigMap 里加了 GeoIP2 + server-snippet：`if ($deny_overseas) { return 403; }`（工单 SEC-3381）。
+# Let's Encrypt 的验证服务器都在境外，访问 /.well-known/acme-challenge/<token> 统统拿到 403；
+# 而 cert-manager 自己的自检（self-check）是从集群里发出去的，源 IP 是内网，GeoIP 查不到国家，被放行了——
+# 所以自检永远通过，验证永远失败。30 天里 cert-manager 失败了 26 次，退避到了 32 小时一次。
+# 告警其实一直在响：CertManagerCertNotReady（10-21 起）、CertManagerCertExpirySoon（11-06 起），
+# 但 Alertmanager 把 CertManager.* 路由到了 email-ops 收件人 → ops-alerts@ 邮件组，三年没人看过。
+# （Let's Encrypt 自己的到期提醒邮件 2025 年就停发了。）
+# 11-20 01:03:27（= 11-19 17:03:27 UTC）证书过期。iOS / 新版安卓 / 小程序 / H5 / 支付回调全部握手失败；
+# 只有 7.x 的老安卓客户端还能用——因为它带着一个「信任所有证书」的 TrustManager（另一个安全问题）。
+#
+# 正确姿势：curl / openssl 确认证书过期 → kubectl get certificate,certificaterequest,order,challenge / cmctl status
+#           发现续期失败 → describe challenge 看到 LE 拿到 403 → 自己 curl 那个路径却是 404（国内能访问）→
+#           ingress 日志里 LE 的 UA 全是 403 / 海外拨测机复现 403 → ConfigMap 里的境外封禁 →
+#           给 /.well-known/acme-challenge/ 加例外（不要整段删掉）→ cmctl renew（cert-manager 在 32h 退避里，不会自己重试）→
+#           两分钟后新证书（tls.crt 自带中间证书）被 ingress 动态加载 → openssl s_client 验证 →
+#           顺手把 CertManager 告警改路由到值班 webhook。
+# 可选止血：jump-01 上有一张 *.example-shop.com 的商业通配符证书。直接用 .crt（只有叶子证书）会缺中间证书：
+#           iOS 和浏览器会自己补链（AIA），安卓、小程序安卓端、支付渠道的 Java 回调全挂 —— 部分修复结局。
+#           要先 cat 叶子 + DigiCertCA.crt > fullchain.pem 再建 secret。
+# 主要的坑：
+#   - 狂按 renew（或者写循环）：WAF 没修之前每次都是一次失败的验证，1 小时 5 次就被 LE 限流（too many failed authorizations），
+#     修好了也得干等到限流窗口过去。
+#   - 让客户端关掉证书校验（rcfg tls_verify=false）/ 切回 http：安卓确实好了，但这是安全事故。
+#   - 整段删掉境外封禁：续期好了，撞库也回来了。
+#   - 改服务器时间：用户手机看的是自己的时间；ingress 节点时间一乱，kubelet 心跳失效，节点 NotReady，老安卓也挂一半。
+#   - 重启 Pod / 重启 ingress：证书不会因为重启变新，只会多出几分钟 502。
+
+schema_version: 1
+id: cert-expired
+title: "01:12 证书过期了"
+summary: 凌晨一点，App 和小程序同时打不开，浏览器提示 NET::ERR_CERT_DATE_INVALID。证书不是自动续期的吗？
+authors: [unreadcode]
+difficulty: 2
+domain: security
+tags: [TLS, cert-manager, Let's Encrypt, ingress-nginx, 告警]
+
+teaser:
+  date: 11月20日 星期五
+  notifications:
+    - { app: 告警中心, time: "01:04", title: "[P0] 拨测 api.example-shop.com", text: "HTTPS 探测失败：x509: certificate has expired or is not yet valid" }
+    - { app: 告警中心, time: "01:06", title: "[P0] api-gateway", text: 请求量断崖下跌 -93%（同比上周） }
+    - { app: 【P0】App 全线不可用, time: "01:09", title: Lily, text: "@值班 App 和小程序都打不开了，提示网络连接失败" }
+    - { app: 电话, time: "01:11", title: 王总, text: 未接来电（2） }
+
+clock:
+  start: "01:12"
+  already_elapsed: 9       # 01:03 证书过期，你 01:12 才醒
+  max_minutes: 330
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P0] 拨测 api.example-shop.com   HTTPS 探测失败：x509: certificate has expired or is not yet valid
+  [P0] api-gateway                  请求量 {{commas(round(rpm * (1 - error_rate)))}}/min，同比上周 -{{fixed(error_rate * 100, 0)}}%
+
+  手机在枕头底下震个不停。你摸出来看了一眼：01:12，星期五。
+  你是本周的值班工程师。你爬起来打开电脑，连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】App 全线不可用"
+  me: 值班工程师（你）
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: Lily, title: 客服主管 }
+    pm:     { name: Kevin, title: 产品经理 }
+    intern: { name: 小李, title: 实习生 }
+    pay:    { name: 老周, title: 支付组 }
+    sec:    { name: Ella, title: 安全负责人 }
+    sre:    { name: 阿强, title: SRE }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  le_secret:     { init: 0, doc: "api-example-shop-com-tls 里是什么：0 过期的 LE 证书 1 新签的 LE 证书 2 被删了 3 手工塞进去的通配符（只有叶子） 4 手工塞进去的通配符（完整链）" }
+  alt_secret:    { init: 0, doc: "另建的 wildcard-example-shop-com-tls：0 没有 1 只有叶子 2 完整链" }
+  iss_left:      { init: 0, min: 0, doc: 正在进行的签发还要几分钟出结果（0 = 没在签） }
+  iss_count:     { init: 0, doc: 本次事故里触发了几次签发 }
+  iss_start:     { init: -1291, doc: 最近一次签发开始的分钟 }
+  fail_at:       { init: -1291, doc: 最近一次失败的分钟（-1291 = 11-18 19:41 UTC，cert-manager 自己最后一次尝试） }
+  last_fail:     { init: 1, doc: "最近一次失败的原因：1 验证 403 2 限流 429（失败验证） 3 限流 429（重复证书）" }
+  outcome:       { init: 0, doc: 本分钟签发的结果（临时） }
+  fv_count:      { init: 0, doc: 当前 1 小时窗口里失败的验证次数（LE 限制：每账号每域名每小时 5 次） }
+  fv_first:      { init: -999, doc: 当前窗口第一次失败的分钟 }
+  rl_until:      { init: -1, doc: 被 LE 限流到第几分钟 }
+  acme_fails:    { init: 0, doc: 本次事故里失败的 ACME 验证次数 }
+  rl_hits:       { init: 0, doc: 收到 429 的次数 }
+  issued_n:      { init: 0, doc: 本周给 api.example-shop.com 签出的证书张数（LE 重复证书限制：每周 5 张） }
+  issued_min:    { init: 0, doc: 新证书签出的分钟 }
+  ing_down:      { init: 0, min: 0, doc: ingress 全部重启中，还剩几分钟 }
+  restart_left:  { init: 0, min: 0, doc: 后端服务滚动重启中，还剩几分钟 }
+  loop_left:     { init: 0, min: 0, doc: 那个 while 循环还要 renew 几次 }
+  stuck:         { init: 14, min: 0, doc: 已付款但回调没送到、状态还是「待支付」的订单 }
+  peak_stuck:    { init: 14 }
+  closed_orders: { init: 0, doc: 付了钱却被 30 分钟超时关单的订单 }
+  failed_req:    { init: 423000, doc: 失败的请求数 }
+  expired_min:   { init: 9, doc: 线上挂着坏证书的分钟数 }
+  stuffed:       { init: 0, doc: 撞库撞开的账号（整段删掉境外封禁之后） }
+  healthy_minutes: { init: 0 }
+  boss_patience: { init: 100, min: 0, max: 100 }
+  cs_anger:      { init: 40, min: 0, max: 100 }
+  boss_calls:    { init: 0 }
+  loss:          { init: 17000, doc: 你醒来之前的 9 分钟已经损失的 }
+
+flags:
+  waf_block: true          # 境外封禁对 /.well-known/acme-challenge/ 也生效
+  waf_removed: false       # 整段境外封禁被删了（撞库会回来）
+  ing_alt: false           # Ingress 的 tls.secretName 指向了另建的通配符 secret
+  made_fullchain: false    # 叶子 + 中间证书拼好了
+  bad_order: false         # 拼反了（中间证书在前）
+  tls_off: false           # 远程配置 tls_verify=false
+  rcfg_http: false         # 远程配置 api_base 改成了 http://
+  ssl_redirect_off: false  # Ingress 不再 308 跳 https
+  clock_bad: false         # prod-k8s-ingress-01 的时间被改了
+  node_bad: false          # prod-k8s-ingress-01 NotReady
+  alert_pending: false     # alertmanager.yaml 改了还没 apply
+  alert_fixed: false
+  others_ok: false         # m. 和 www. 的证书也续上了
+  last_ok: false           # 最近一次签发成功
+
+derived:
+  served: >-
+    ing_alt ? (alt_secret == 1 ? 2 : 3) :
+    le_secret == 0 ? 0 : le_secret == 1 ? 1 : le_secret == 2 ? 4 : le_secret == 3 ? 2 : 3
+  cert_bad: served == 0 || served == 4
+  leaf_only: served == 2
+  plain_on: rcfg_http && ssl_redirect_off
+  # 远程配置要等 App 下次启动或者 30 分钟轮询才生效
+  tls_eff: "tls_off ? min(1, since('tls_off') / 15) : 0"
+  http_eff: "plain_on ? min(1, since('rcfg_http') / 15) : 0"
+  extra: "ing_down > 0 ? 1 : (node_bad ? 0.35 : 0) + (restart_left > 0 ? 0.18 : 0)"
+  # 各端失败率。只有叶子证书时：iOS、浏览器会按 AIA 自己去下中间证书；安卓、小程序安卓端、Java 不会。
+  f_ios: "clamp((cert_bad ? 1 : leaf_only ? 0.04 : 0) + extra, 0, 1)"
+  f_and: "clamp((cert_bad ? 1 : leaf_only ? 0.88 : 0) * (1 - max(tls_eff, http_eff)) + extra, 0, 1)"
+  f_old: "clamp(extra, 0, 1)"
+  f_mini: "clamp((cert_bad ? 1 : leaf_only ? 0.56 : 0) + extra, 0, 1)"
+  f_h5: "clamp((cert_bad ? 0.99 : leaf_only ? 0.01 : 0) + extra, 0, 1)"
+  f_cb: "clamp((cert_bad || leaf_only ? 1 : 0) + extra, 0, 1)"
+  error_rate: "0.33 * f_ios + 0.29 * f_and + 0.06 * f_old + 0.24 * f_mini + 0.08 * f_h5"
+  f_android: "(0.29 * f_and + 0.06 * f_old) / 0.35"
+  tf: "hour < 4.5 ? 1.04 - (hour - 1) * 0.19 : 0.375 + (hour - 4.5) * 0.48"
+  rpm: round(52000 * tf)
+  gmv: 3600 * tf
+  pay_pm: 24 * tf
+  rate_limited_now: rl_until > minute
+  # ---- 给 kubectl / cmctl 输出用的
+  cr_sfx: >-
+    iss_count == 0 ? '9qhzt' : iss_count == 1 ? 'b2x7n' : iss_count == 2 ? 'k4fdm' : iss_count == 3 ? 'p8wlr' :
+    iss_count == 4 ? 'tq6vz' : iss_count == 5 ? 'zx2jc' : iss_count == 6 ? 'm9rkd' : 'w' + str(iss_count) + 'hq'
+  cr_name: "'api-example-shop-com-' + cr_sfx"
+  order_name: "cr_name + '-' + str(2861945517 + iss_count * 104729)"
+  ch_name: "order_name + '-' + str(3402186155 - iss_count * 7919)"
+  token: "'hQ1xV7c0dN2pR8sYk3mWfT9aLzE4bJ6uG5o' + str(1000 + iss_count * 37)"
+  cr_age: "iss_count == 0 ? '21h' : minute - iss_start < 1 ? '41s' : str(minute - iss_start) + 'm'"
+  issuing: iss_left > 0
+  cr_ready: "issuing ? 'False' : last_ok ? 'True' : 'False'"
+  order_state: "issuing ? 'pending' : last_ok ? 'valid' : last_fail == 1 ? 'invalid' : 'errored'"
+  has_ch: "issuing || (!last_ok && last_fail == 1)"
+  ch_state: "issuing ? 'pending' : 'invalid'"
+  api_ready: "le_secret == 1 ? 'True ' : 'False'"
+  utc_now: hhmm(1032 + minute)
+  utc_start: hhmm(1032 + iss_start)
+  utc_fail: hhmm(1032 + fail_at)
+  fail_day: "fail_at < -1032 ? '18' : '19'"
+  next_day: str(19 + floor((2952 + fail_at) / 1440))
+  next_hhmm: hhmm(2952 + fail_at)
+  rl_hhmm: hhmm(1032 + rl_until)
+  new_nb: hhmm(1032 + issued_min - 60)
+  le_err: "'acme: authorization error for api.example-shop.com: 403 urn:ietf:params:acme:error:unauthorized: 203.0.113.80: Invalid response from http://api.example-shop.com/.well-known/acme-challenge/' + token + ': 403'"
+  rl_err: >-
+    last_fail == 3 ?
+    '429 urn:ietf:params:acme:error:rateLimited: too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s, retry after 2026-11-26 ' + rl_hhmm + ':11 UTC: see https://letsencrypt.org/docs/rate-limits/#new-certificates-per-exact-set-of-identifiers' :
+    '429 urn:ietf:params:acme:error:rateLimited: too many failed authorizations (5) for "api.example-shop.com" in the last 1h0m0s, retry after 2026-11-19 ' + rl_hhmm + ':02 UTC: see https://letsencrypt.org/docs/rate-limits/#authorization-failures-per-identifier-per-account'
+  fail_msg: "last_fail == 1 ? le_err : rl_err"
+  days_left: "served == 1 ? 89 : served == 2 || served == 3 ? 144 : 0"
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  - id: countdowns
+    do:
+      - when: ing_down > 0
+        add: { ing_down: -1 }
+      - when: restart_left > 0
+        add: { restart_left: -1 }
+
+  # 节点时间被改：kubelet 上报的心跳时间戳不对，node-lifecycle-controller 40 秒后把节点标成 NotReady
+  - id: node-clock
+    when: clock_bad && !node_bad
+    do:
+      - set: { node_bad: true }
+        alert: { level: p1, text: "[prod-k8s-ingress-01] 节点 NotReady：Kubelet stopped posting node status，ingress-nginx-controller Endpoint 已摘除" }
+
+  # 那个 while 循环：每分钟 renew 一次
+  - id: renew-loop
+    when: loop_left > 0
+    do:
+      - add: { loop_left: -1 }
+      - when: iss_left == 0
+        set: { iss_left: 2, iss_start: minute, last_ok: false }
+        add: { iss_count: 1 }
+        tag: renew
+
+  # cert-manager 签发状态机：CertificateRequest → Order → Challenge → LE 验证 → 签出 / 失败
+  - id: issuance
+    when: iss_left > 0
+    do:
+      - add: { iss_left: -1 }
+      - set:
+          outcome: "iss_left > 0 ? 0 : rl_until > minute ? 2 : issued_n >= 5 ? 3 : waf_block ? 1 : 9"
+      # 403：LE 的验证服务器在境外，被 server-snippet 拦了
+      - when: outcome == 1
+        set:
+          fv_count: "minute - fv_first >= 60 ? 1 : fv_count + 1"
+          fv_first: "minute - fv_first >= 60 ? minute : fv_first"
+          last_fail: 1
+          fail_at: minute
+          last_ok: false
+        add: { acme_fails: 1 }
+        tag: iss_fail
+      - when: outcome == 1 && fv_count >= 5
+        set: { rl_until: fv_first + 60 }
+      - when: outcome == 1
+        chat: { from: system, text: "[cert-manager] prod/api-example-shop-com 签发失败：{{le_err}}" }
+      # 429：被限流
+      - when: outcome == 2
+        set: { last_fail: "last_fail == 3 ? 3 : 2", fail_at: minute, last_ok: false }
+        add: { rl_hits: 1 }
+        tag: rate_limited
+      - when: outcome == 2 && rl_hits == 1
+        alert: { level: p1, text: "[cert-manager] prod/api-example-shop-com 签发失败：{{rl_err}}" }
+      - when: outcome == 2 && rl_hits > 1
+        chat: { from: system, text: "[cert-manager] prod/api-example-shop-com 签发失败：429 rateLimited（retry after {{rl_hhmm}} UTC）" }
+      - when: outcome == 3
+        set: { last_fail: 3, fail_at: minute, rl_until: minute + 9999, last_ok: false }
+        add: { rl_hits: 1 }
+        tag: rate_limited
+        alert: { level: p1, text: "[cert-manager] prod/api-example-shop-com 签发失败：too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s" }
+      # 签出来了：tls.crt 里是叶子 + R12 中间证书，ingress-nginx 动态加载，不用 reload
+      - when: outcome == 9
+        set: { le_secret: 1, issued_min: minute, last_ok: true, last_fail: 0 }
+        add: { issued_n: 1 }
+        tag: issued
+      - when: outcome == 9 && !ing_alt
+        alert: { level: resolved, text: "[cert-manager] prod/api-example-shop-com 证书已签发，有效期至 2027-02-17，ingress-nginx 已加载新证书" }
+      - when: outcome == 9 && ing_alt
+        chat: { from: system, text: "[cert-manager] prod/api-example-shop-com 证书已签发（Secret api-example-shop-com-tls 已更新）" }
+
+  - id: stuffing
+    when: waf_removed && since('waf_removed') >= 3
+    do:
+      - add: { stuffed: "rand_int(28, 46)", loss: 1800 }
+
+  - id: bleeding
+    do:
+      - add:
+          loss: gmv * error_rate * 0.55
+          failed_req: rpm * error_rate
+          expired_min: "cert_bad ? 1 : 0"
+          boss_patience: -error_rate * 0.5
+          cs_anger: error_rate * 2.0 - 0.8
+      # 支付回调：渠道那边的 Java 客户端不会自己补中间证书
+      - add: { stuck: "pay_pm * (1 - error_rate) * f_cb + pay_pm * 0.15 * f_cb" }
+      - when: f_cb < 0.5
+        add: { stuck: -stuck * 0.3 }
+      - when: minute >= 21
+        add: { closed_orders: stuck * 0.025, loss: stuck * 0.025 * 160 }
+      - when: minute > 20 && since('status_update') > 25 && error_rate > 0.05
+        add: { boss_patience: -0.8 }
+      - set:
+          healthy_minutes: "error_rate < 0.02 ? healthy_minutes + 1 : 0"
+          peak_stuck: max(peak_stuck, stuck)
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p0, text: "[拨测] https://api.example-shop.com/health 失败：x509: certificate has expired or is not yet valid（已持续 9 分钟）" }
+  - at: 0
+    alert: { level: p0, text: "[api-gateway] 请求量 {{commas(round(rpm * (1 - error_rate)))}}/min，同比上周 -{{fixed(error_rate * 100, 0)}}%" }
+  - at: 0
+    chat: { from: cs, text: "@值班 App 和小程序都打不开了，用户说一直提示「网络连接失败，请检查网络设置」" }
+  - at: 1
+    chat: { from: pm, text: "小程序报 request:fail ssl hand shake error……我自己手机上 App 也不行。但是我那台老安卓备用机居然能用？？" }
+  - at: 3
+    chat: { from: boss, text: "@值班 什么情况？多久能好？" }
+  - at: 5
+    when: cert_bad
+    chat: { from: intern, text: "我电脑上打开 https://api.example-shop.com 是 NET::ERR_CERT_DATE_INVALID，是不是证书过期了？不过我 curl -k 是通的 😂" }
+  - at: 8
+    when: error_rate > 0.2
+    chat: { from: cs, text: "进线 200 多了，还有人在微博上发截图说我们「被黑了」" }
+  - at: 10
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 12
+    when: f_cb > 0.5 && !leaf_only
+    chat: { from: pay, text: "支付渠道那边打电话来了：我们的回调地址 https://api.example-shop.com/pay/notify 一直 SSL 握手失败。有一批付了钱的订单还显示「待支付」，30 分钟没回调就会被自动关单" }
+  - at: 15
+    when: error_rate > 0.2 && !did('tls_off')
+    chat: { from: intern, text: "配置中心里有个 app.network.tls_verify 开关，要不先关掉证书校验顶一下？安卓下次启动就生效" }
+  - at: 19
+    when: error_rate > 0.2 && !did('rcfg_http')
+    chat: { from: intern, text: "或者先切回 http？反正就几个小时，天亮再切回来 😂" }
+  - id: loop-idea
+    when: did('renew') && since('renew') >= 3 && waf_block && !did('renew_loop')
+    chat: { from: intern, text: "cert-manager 不是 32 小时才自己重试一次吗？写个 while 循环每分钟 renew 一次，总有一次能过吧 😂" }
+  - at: 22
+    when: error_rate > 0.2
+    chat: { from: boss, text: "给我一个 ETA。现在、立刻。" }
+    do: [{ add: { boss_patience: -5 } }]
+  - at: 25
+    when: error_rate > 0.2 && !did('restart_ingress')
+    chat: { from: intern, text: "要不重启一下 ingress？说不定它缓存了旧证书" }
+  - at: 26
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 30
+    when: cert_bad && !did('clock_change')
+    chat: { from: intern, text: "我有个大胆的想法：把服务器时间改回昨天，证书不就没过期了？" }
+  - at: 34
+    when: "waf_block && !found('geoblock')"
+    chat: { from: sec, text: "被电话吵醒了。证书不是 cert-manager 自动续的吗？我们上个月加了境外 IP 封禁（SEC-3381），应该……不影响吧？" }
+  - at: 45
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - at: 60
+    when: error_rate > 0.2
+    chat: { from: boss, text: "一个小时了。证书过期这种事情，为什么会发生在我们公司？" }
+    do: [{ add: { boss_patience: -6 } }]
+  - id: sec-confess
+    when: found('geoblock') && (found('acme403') || !waf_block)
+    chat: { from: sec, text: "……我看到了。境外封禁是我加的，当时只想着拦撞库，完全没想到 Let's Encrypt 的验证服务器在国外。cert-manager 自己的自检从集群里发，走内网 IP，GeoIP 查不到国家，就被放过去了 😭" }
+  - id: stuck-closing
+    when: closed_orders >= 3 && minute >= 14
+    chat: { from: pay, text: "已经有用户付了钱、订单被超时关掉了，客服在一单一单手工退款……" }
+    do: [{ add: { boss_patience: -4, cs_anger: 6 } }]
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && error_rate > 0.05
+    chat: { from: boss, text: "快半个小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我现在就把阿强叫起来。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "我已经把 CEO 拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+  # ---- 陷阱的后果
+  - id: tls-off-sec
+    when: tls_off && since('tls_off') >= 4
+    chat: { from: sec, text: "谁把 tls_verify 关了？？现在随便一个咖啡店的 Wi-Fi 都能中间人我们的用户，登录 token、收货地址全是明文看得见的！马上改回来！" }
+    do: [{ add: { boss_patience: -12 } }]
+  - id: http-noop
+    when: rcfg_http && !ssl_redirect_off && since('rcfg_http') >= 3
+    chat: { from: intern, text: "我手机抓包看了一下，App 改走 http 了，但是 ingress 回了个 308 又跳回 https……" }
+  - id: plaintext-sec
+    when: plain_on && since('rcfg_http') >= 4
+    chat: { from: sec, text: "我在监控里看到有明文 HTTP 的登录请求？？密码和 token 在公网上裸奔？这是要上报的安全事件！" }
+    do: [{ add: { boss_patience: -12 } }]
+  - id: plaintext-ios
+    when: plain_on && since('rcfg_http') >= 8
+    chat: { from: pm, text: "安卓好像能用了，可 iOS 还是不行，说是 ATS 不允许 http 请求……小程序也不行" }
+  - id: waf-removed-alert
+    when: waf_removed && since('waf_removed') >= 4
+    alert: { level: p0, text: "[user-api] 登录接口异常：境外 IP 撞库 {{commas(rand_int(2100, 2600))}} 次/分钟，成功登录 {{round(stuffed)}} 个账号" }
+  - id: waf-removed-sec
+    when: waf_removed && since('waf_removed') >= 5
+    chat: { from: sec, text: "境外封禁整段被删了？！上个月那波撞库的僵尸网络一直没走，现在又进来了！要加例外就只给 /.well-known/acme-challenge/ 加啊！" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: restart-cs
+    when: since('restart_ingress') == 1
+    chat: { from: cs, text: "刚才那一下连老安卓用户都打不开了！！" }
+    do: [{ add: { boss_patience: -6 } }]
+  - id: restart-useless
+    when: since('restart_app') == 3 && cert_bad
+    chat: { from: intern, text: "重启完了……还是不行诶" }
+  - id: clock-sre
+    when: node_bad && since('clock_change') >= 3
+    chat: { from: sre, text: "被告警吵醒了……prod-k8s-ingress-01 怎么 NotReady 了？节点时间怎么是前天？？谁改的？用户手机又不看我们服务器的时间！" }
+    do: [{ add: { boss_patience: -8 } }]
+  - id: rl-intern
+    when: did('rate_limited')
+    chat: { from: intern, text: "Let's Encrypt 说 too many failed authorizations……我们被限流了？要等多久？" }
+    do: [{ add: { boss_patience: -6 } }]
+  - id: leaf-android
+    when: leaf_only && since('serve_leaf') >= 3
+    chat: { from: cs, text: "iPhone 用户说能用了！但是安卓用户还是不行，小程序也是一半一半……" }
+  - id: leaf-pay
+    when: leaf_only && since('serve_leaf') >= 5
+    chat: { from: pay, text: "支付渠道说回调还是失败：PKIX path building failed: unable to find valid certification path to requested target" }
+  - id: fake-cert
+    when: served == 4
+    alert: { level: p1, text: "[拨测] api.example-shop.com 返回的证书是 Kubernetes Ingress Controller Fake Certificate" }
+  - id: recovered-alert
+    when: healthy_minutes == 2
+    once: false
+    cooldown: 20
+    alert: { level: resolved, text: "[拨测] https://api.example-shop.com/health 恢复，证书剩余 {{days_left}} 天；请求量回到 {{commas(round(rpm))}}/min" }
+  - id: recovered-cs
+    when: healthy_minutes == 2 && !did('declare')
+    chat: { from: cs, text: "用户说能打开了！🎉 我让客服们先回复一下进线的用户" }
+  - id: alert-hint
+    when: served == 1 && healthy_minutes >= 2 && !alert_fixed
+    chat: { from: sre, text: "被群消息吵醒，看完了。cert-manager 的告警明明配了啊……amtool 看一下发到哪儿去了？我怀疑是那个 ops-alerts@ 邮件组，那个邮件组我早就设成自动归档了 🙃" }
+  - id: others-hint
+    when: served == 1 && healthy_minutes >= 3 && !others_ok
+    chat: { from: sre, text: "顺便：m.example-shop.com 的证书三天后也到期，www 九天后。都是同一个原因卡住的。" }
+  - id: recovered-hint
+    when: healthy_minutes >= 4 && !did('declare')
+    chat: { from: boss, text: "监控看着好了？好了就在群里发个通报（incident resolve），然后写复盘。" }
+  - id: morning
+    when: hour >= 6 && error_rate > 0.1
+    alert: { level: p1, text: "[api-gateway] 早高峰开始，失败率 {{fixed(error_rate * 100, 0)}}%，每分钟 {{commas(round(rpm * error_rate))}} 个请求握手失败" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: errors, label: 整体请求失败率, value: error_rate * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: ios, label: iOS 失败率, value: f_ios * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: android, label: 安卓失败率, value: f_android * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: mini, label: 小程序失败率, value: f_mini * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: stuck, label: 回调积压订单, value: stuck, unit: 单, warn: 5, crit: 20, decimals: 0 }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 客服群怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  node:
+    prompt: "oncall@prod-k8s-ingress-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-k8s-ingress-01 closed."
+  probe:
+    prompt: "oncall@probe-sg-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to probe-sg-01 closed."
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: |
+      你在群里发了一条消息：【已恢复】api.example-shop.com 证书问题已处理，App / 小程序已恢复，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和客服
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 8
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧修。" }
+            add: { boss_patience: -3 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 8, cs_anger: -6 }
+      - when: found('acme403') || found('geoblock')
+        chat: { from: boss, text: "好，知道原因就行。抓紧。" }
+      - when: "!found('acme403') && !found('geoblock') && found('expired')"
+        chat: { from: boss, text: "证书过期？续一下不就行了，要这么久？" }
+
+  - name: incident
+    context: "*"
+    usage: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: "你打开了飞行模式，把手机塞回枕头底下。证书过期又不是你签的。"
+    do:
+      - skip: 200
+      - after: 200
+        do: [{ finish: airplane }]
+
+  - name: whoami
+    context: "*"
+    output: oncall
+
+  # ======================================================== 跳板机：基础
+  - name: ls
+    aliases: [ls -l, ls -la, ls -al, ll, ls ~, "ls -lh"]
+    output: |
+      certs/  infra/  runbook.md
+
+  - name: ls certs
+    aliases: ["ls ** certs", "ls certs/", "ls ** certs/", "ls ~/certs", "ls ** ~/certs"]
+    output: "star.example-shop.com/"
+
+  - name: ls certs/star.example-shop.com
+    aliases:
+      - "ls ** certs/star.example-shop.com"
+      - "ls certs/star.example-shop.com/"
+      - "ls ** certs/star.example-shop.com/"
+    output: |
+      {{#if !contains(input, '-l')}}
+      DigiCertCA.crt  README.txt  star_example-shop_com.crt  star_example-shop_com.key  TrustedRoot.crt{{made_fullchain ? '  fullchain.pem' : ''}}
+      {{else}}
+      total 24
+      -rw-r--r-- 1 oncall oncall 1647 Mar 12  2026 DigiCertCA.crt
+      -rw-r--r-- 1 oncall oncall  412 Mar 12  2026 README.txt
+      -rw-r--r-- 1 oncall oncall 2215 Mar 12  2026 star_example-shop_com.crt
+      -rw------- 1 oncall oncall 1704 Mar 12  2026 star_example-shop_com.key
+      -rw-r--r-- 1 oncall oncall 1338 Mar 12  2026 TrustedRoot.crt
+      {{#if made_fullchain}}
+      -rw-r--r-- 1 oncall oncall 3862 Nov 20 {{clock}} fullchain.pem
+      {{/if}}
+      {{/if}}
+
+  - name: ls infra
+    aliases: ["ls ** infra", "ls infra/", "ls ** infra/", "ls infra/monitoring", "ls ** infra/monitoring", "ls infra/monitoring/"]
+    output: |
+      {{contains(input, 'monitoring') ? 'alertmanager.yaml  prometheus-rules/' : 'monitoring/'}}
+
+  - name: cat runbook.md
+    aliases: ["less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*", "vi runbook.md"]
+    help: 值班手册
+    output: |
+      # 交易平台值班手册（最后更新：2026-07，阿强）
+
+      ## 入口
+      - api.example-shop.com：App / 小程序 / H5 的 API 入口
+        公网 SLB 203.0.113.80 → K8s ingress-nginx（prod-k8s-ingress-01/02）→ prod/api-gateway
+      - 支付渠道回调：https://api.example-shop.com/pay/notify
+
+      ## 证书
+      - cert-manager 自动向 Let's Encrypt 申请，ClusterIssuer：letsencrypt-prod（HTTP-01，ingress class nginx）
+      - 到期前 30 天自动续期，理论上不用管
+      - 看状态：kubectl get certificate -n prod / cmctl status certificate <名字> -n prod
+      - 手动续：cmctl renew <名字> -n prod
+      - *.example-shop.com 商业通配符证书（DigiCert，给 CDN 用）：jump-01 的 ~/certs/star.example-shop.com/
+
+      ## 客户端
+      - iOS / 安卓 App、微信小程序、H5，都只认 api.example-shop.com
+      - 远程配置中心：rcfg get <namespace>（改之前先在群里说）
+
+      ## 监控
+      - 告警：amtool alert query；配置在 ~/infra/monitoring/alertmanager.yaml
+      - 海外拨测机：ssh probe-sg-01
+
+      ## 事故沟通
+      - 每 10~15 分钟在群里同步一次进展：incident update <消息>
+      - 恢复后宣布：incident resolve
+
+  - name: cat .bash_history
+    aliases: [history, cat ~/.bash_history]
+    output: |
+      kubectl get certificate -A
+      cmctl status certificate m-example-shop-com -n prod
+      rcfg get app.network
+      kubectl get cm ingress-nginx-controller -n ingress-nginx -o yaml
+      ssh probe-sg-01
+      amtool alert query
+      vim infra/monitoring/alertmanager.yaml
+
+  - name: cat /etc/hosts
+    output: |
+      127.0.0.1     localhost
+      10.20.0.11    prod-k8s-ingress-01
+      10.20.0.12    prod-k8s-ingress-02
+      10.20.0.21    prod-k8s-master-01
+      47.88.10.25   probe-sg-01      # 新加坡拨测机
+
+  - name: date
+    context: node
+    variants:
+      - when: clock_bad
+        output: "Wed Nov 18 {{clock}}:{{minute * 7 % 60 < 10 ? '0' : ''}}{{minute * 7 % 60}} CST 2026"
+    output: "Fri Nov 20 {{clock}}:{{minute * 7 % 60 < 10 ? '0' : ''}}{{minute * 7 % 60}} CST 2026"
+
+  - name: date
+    context: "*"
+    output: "Fri Nov 20 {{clock}}:{{minute * 7 % 60 < 10 ? '0' : ''}}{{minute * 7 % 60}} CST 2026"
+
+  - name: date -u
+    context: "*"
+    output: "Thu Nov 19 {{utc_now}}:{{minute * 7 % 60 < 10 ? '0' : ''}}{{minute * 7 % 60}} UTC 2026"
+
+  # ---------------------------------------------- 网络探测
+  - name: dig api.example-shop.com
+    aliases: ["dig ** api.example-shop.com **", "nslookup api.example-shop.com", "host api.example-shop.com", "dig api.example-shop.com **"]
+    context: "*"
+    output: |
+
+      ; <<>> DiG 9.18.30 <<>> api.example-shop.com
+      ;; global options: +cmd
+      ;; Got answer:
+      ;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 40213
+      ;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+      ;; QUESTION SECTION:
+      ;api.example-shop.com.		IN	A
+
+      ;; ANSWER SECTION:
+      api.example-shop.com.	600	IN	A	203.0.113.80
+
+      ;; Query time: 3 msec
+      ;; SERVER: 100.100.2.136#53(100.100.2.136) (UDP)
+      ;; MSG SIZE  rcvd: 65
+      （DNS 没问题。）
+
+  # ---------------------------------------------- 新加坡拨测机（境外 IP）
+  - name: curl ** http://api.example-shop.com/.well-known/acme-challenge/*
+    aliases:
+      - "curl http://api.example-shop.com/.well-known/acme-challenge/*"
+      - "curl ** http://api.example-shop.com/.well-known/acme-challenge/* **"
+      - "curl ** api.example-shop.com/.well-known/acme-challenge/*"
+      - "curl api.example-shop.com/.well-known/acme-challenge/*"
+    context: probe
+    help: 从境外访问 ACME 验证路径
+    variants:
+      - when: ing_down > 0
+        output: "curl: (7) Failed to connect to api.example-shop.com port 80 after 41 ms: Couldn't connect to server"
+      - when: waf_block && !waf_removed
+        clue: geoblock
+        output: |
+          {{#if contains(input, '-v') || contains(input, '-I') || contains(input, '-i')}}
+          *   Trying 203.0.113.80:80...
+          * Connected to api.example-shop.com (203.0.113.80) port 80
+          > GET /.well-known/acme-challenge/test HTTP/1.1
+          > Host: api.example-shop.com
+          > User-Agent: curl/8.5.0
+          >
+          < HTTP/1.1 403 Forbidden
+          < Date: Thu, 19 Nov 2026 {{utc_now}}:21 GMT
+          < Content-Type: text/html
+          < Content-Length: 146
+          < Connection: keep-alive
+          <
+          {{/if}}
+          <html>
+          <head><title>403 Forbidden</title></head>
+          <body>
+          <center><h1>403 Forbidden</h1></center>
+          <hr><center>nginx</center>
+          </body>
+          </html>
+          （从新加坡访问是 403。和 Let's Encrypt 拿到的一模一样。）
+      - when: issuing
+        output: |
+          {{token}}.Xk3v9QmRZ1aLw0oT7yHq2fPcN8sEd4uBgJ6rVhKiM5Y
+          （从新加坡访问拿到了 key authorization。验证路径通了。）
+    output: |
+      {"timestamp":"2026-11-19T{{utc_now}}:21.442+00:00","status":404,"error":"Not Found","path":"/.well-known/acme-challenge/test"}
+      （从新加坡访问也是 404 了：请求能到后端，只是这个 token 不存在。境外的验证请求不会再被拦。）
+
+  - name: curl -k **
+    aliases:
+      - "curl ** -k **"
+      - "curl -kv **"
+      - "curl -vk **"
+      - "curl -sk **"
+      - "curl -ks **"
+      - "curl --insecure **"
+      - "curl ** --insecure **"
+      - "curl ** http://api.example-shop.com*"
+      - "curl http://api.example-shop.com*"
+      - "curl api.example-shop.com*"
+    context: probe
+    variants:
+      - when: waf_block && !waf_removed
+        clue: geoblock
+        output: |
+          <html>
+          <head><title>403 Forbidden</title></head>
+          <body>
+          <center><h1>403 Forbidden</h1></center>
+          <hr><center>nginx</center>
+          </body>
+          </html>
+          （从新加坡访问，整个 api.example-shop.com 都是 403。）
+      - when: "!ssl_redirect_off && contains(input, 'http://') || !ssl_redirect_off && !contains(input, 'https')"
+        output: |
+          <html>
+          <head><title>308 Permanent Redirect</title></head>
+          <body>
+          <center><h1>308 Permanent Redirect</h1></center>
+          <hr><center>nginx</center>
+          </body>
+          </html>
+    output: |
+      {"status":"UP","components":{"db":"UP","redis":"UP","mq":"UP"},"version":"api-gateway 4.18.2"}
+
+  # curl -k：你当然能通
+  - name: curl -k **
+    aliases:
+      - "curl ** -k **"
+      - "curl -kv **"
+      - "curl -vk **"
+      - "curl -sk **"
+      - "curl -ks **"
+      - "curl -kI **"
+      - "curl -Ik **"
+      - "curl -skv **"
+      - "curl --insecure **"
+      - "curl ** --insecure **"
+    context: "*"
+    tag: curl_k
+    variants:
+      - when: ing_down > 0
+        output: "curl: (7) Failed to connect to api.example-shop.com port 443 after 3 ms: Couldn't connect to server"
+    output: |
+      {"status":"UP","components":{"db":"UP","redis":"UP","mq":"UP"},"version":"api-gateway 4.18.2"}
+      （加了 -k 当然能通。后端好好的，问题全在 TLS 握手这一层。可用户的手机不会加 -k。）
+
+  # ACME 验证路径
+  - name: curl ** http://api.example-shop.com/.well-known/acme-challenge/*
+    aliases:
+      - "curl http://api.example-shop.com/.well-known/acme-challenge/*"
+      - "curl ** http://api.example-shop.com/.well-known/acme-challenge/* **"
+      - "wget ** http://api.example-shop.com/.well-known/acme-challenge/*"
+      - "curl ** api.example-shop.com/.well-known/acme-challenge/*"
+      - "curl api.example-shop.com/.well-known/acme-challenge/*"
+    context: "*"
+    help: 访问 ACME 的 HTTP-01 验证路径
+    variants:
+      - when: ing_down > 0
+        output: "curl: (7) Failed to connect to api.example-shop.com port 80 after 3 ms: Couldn't connect to server"
+      - when: issuing
+        output: |
+          {{token}}.Xk3v9QmRZ1aLw0oT7yHq2fPcN8sEd4uBgJ6rVhKiM5Y
+          （cert-manager 的 solver Pod 正在应答这个 token。）
+    output: |
+      {{#if contains(input, '-v') || contains(input, '-I') || contains(input, '-i')}}
+      *   Trying 203.0.113.80:80...
+      * Connected to api.example-shop.com (203.0.113.80) port 80
+      > GET /.well-known/acme-challenge/test HTTP/1.1
+      > Host: api.example-shop.com
+      > User-Agent: curl/8.5.0
+      >
+      < HTTP/1.1 404 Not Found
+      < Date: Thu, 19 Nov 2026 {{utc_now}}:21 GMT
+      < Content-Type: application/json
+      < Content-Length: 118
+      < Connection: keep-alive
+      <
+      {{/if}}
+      {"timestamp":"2026-11-19T{{utc_now}}:21.442+00:00","status":404,"error":"Not Found","path":"/.well-known/acme-challenge/test"}
+      （从跳板机访问是 404 —— 请求到了后端，只是没有这个 token。没有 403。）
+
+  - name: curl ** https://api.example-shop.com*
+    aliases:
+      - "curl https://api.example-shop.com*"
+      - "curl ** https://api.example-shop.com* **"
+      - "curl https://api.example-shop.com* **"
+      - "curl ** api.example-shop.com:443*"
+    context: "*"
+    help: 访问 API（-v 看 TLS 握手）
+    clue: expired
+    variants:
+      - when: ing_down > 0
+        output: "curl: (7) Failed to connect to api.example-shop.com port 443 after 3 ms: Couldn't connect to server"
+      - when: served == 1 || served == 3
+        output: |
+          {{#if contains(input, '-v')}}
+          *   Trying 203.0.113.80:443...
+          * Connected to api.example-shop.com (203.0.113.80) port 443
+          * ALPN: curl offers h2,http/1.1
+          * TLSv1.3 (OUT), TLS handshake, Client hello (1):
+          *  CAfile: /etc/ssl/certs/ca-certificates.crt
+          *  CApath: /etc/ssl/certs
+          * TLSv1.3 (IN), TLS handshake, Server hello (2):
+          * TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+          * TLSv1.3 (IN), TLS handshake, Certificate (11):
+          * TLSv1.3 (IN), TLS handshake, CERT verify (15):
+          * TLSv1.3 (IN), TLS handshake, Finished (20):
+          * TLSv1.3 (OUT), TLS handshake, Finished (20):
+          * SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS
+          * ALPN: server accepted h2
+          * Server certificate:
+          *  subject: CN={{served == 1 ? 'api.example-shop.com' : '*.example-shop.com'}}
+          *  start date: {{served == 1 ? 'Nov 19 ' + new_nb + ':12 2026 GMT' : 'Mar 12 00:00:00 2026 GMT'}}
+          *  expire date: {{served == 1 ? 'Feb 17 ' + new_nb + ':11 2027 GMT' : 'Apr 13 23:59:59 2027 GMT'}}
+          *  subjectAltName: host "api.example-shop.com" matched cert's "{{served == 1 ? 'api.example-shop.com' : '*.example-shop.com'}}"
+          *  issuer: {{served == 1 ? "C=US; O=Let's Encrypt; CN=R12" : 'C=US; O=DigiCert Inc; CN=DigiCert Global G2 TLS RSA SHA256 2020 CA1'}}
+          *  SSL certificate verify ok.
+          > GET /health HTTP/2
+          > Host: api.example-shop.com
+          > User-Agent: curl/8.5.0
+          >
+          < HTTP/2 200
+          < content-type: application/json
+          < strict-transport-security: max-age=31536000; includeSubDomains
+          <
+          {{/if}}
+          {"status":"UP","components":{"db":"UP","redis":"UP","mq":"UP"},"version":"api-gateway 4.18.2"}
+      - when: served == 2
+        clue: chain
+        output: |
+          {{#if contains(input, '-v')}}
+          *   Trying 203.0.113.80:443...
+          * Connected to api.example-shop.com (203.0.113.80) port 443
+          * ALPN: curl offers h2,http/1.1
+          * TLSv1.3 (OUT), TLS handshake, Client hello (1):
+          *  CAfile: /etc/ssl/certs/ca-certificates.crt
+          *  CApath: /etc/ssl/certs
+          * TLSv1.3 (IN), TLS handshake, Server hello (2):
+          * TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+          * TLSv1.3 (IN), TLS handshake, Certificate (11):
+          * TLSv1.3 (OUT), TLS alert, unknown CA (560):
+          * SSL certificate problem: unable to get local issuer certificate
+          * Closing connection
+          {{/if}}
+          curl: (60) SSL certificate problem: unable to get local issuer certificate
+          More details here: https://curl.se/docs/sslcerts.html
+
+          curl failed to verify the legitimacy of the server and therefore could not
+          establish a secure connection to it. To learn more about this situation and
+          how to fix it, please visit the webpage mentioned above.
+          （证书没过期，但服务器只发了叶子证书，curl 拼不出到根证书的链。）
+      - when: served == 4
+        output: |
+          {{#if contains(input, '-v')}}
+          *   Trying 203.0.113.80:443...
+          * Connected to api.example-shop.com (203.0.113.80) port 443
+          * TLSv1.3 (OUT), TLS handshake, Client hello (1):
+          * TLSv1.3 (IN), TLS handshake, Server hello (2):
+          * TLSv1.3 (IN), TLS handshake, Certificate (11):
+          * TLSv1.3 (OUT), TLS alert, unknown CA (560):
+          * SSL certificate problem: self-signed certificate
+          * Closing connection
+          {{/if}}
+          curl: (60) SSL certificate problem: self-signed certificate
+          More details here: https://curl.se/docs/sslcerts.html
+
+          curl failed to verify the legitimacy of the server and therefore could not
+          establish a secure connection to it. To learn more about this situation and
+          how to fix it, please visit the webpage mentioned above.
+          （Secret 没了，ingress-nginx 退回了它自带的「Kubernetes Ingress Controller Fake Certificate」。）
+    output: |
+      {{#if contains(input, '-v')}}
+      *   Trying 203.0.113.80:443...
+      * Connected to api.example-shop.com (203.0.113.80) port 443
+      * ALPN: curl offers h2,http/1.1
+      * TLSv1.3 (OUT), TLS handshake, Client hello (1):
+      *  CAfile: /etc/ssl/certs/ca-certificates.crt
+      *  CApath: /etc/ssl/certs
+      * TLSv1.3 (IN), TLS handshake, Server hello (2):
+      * TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+      * TLSv1.3 (IN), TLS handshake, Certificate (11):
+      * TLSv1.3 (OUT), TLS alert, certificate expired (557):
+      * SSL certificate problem: certificate has expired
+      * Closing connection
+      {{/if}}
+      curl: (60) SSL certificate problem: certificate has expired
+      More details here: https://curl.se/docs/sslcerts.html
+
+      curl failed to verify the legitimacy of the server and therefore could not
+      establish a secure connection to it. To learn more about this situation and
+      how to fix it, please visit the webpage mentioned above.
+
+  - name: curl ** http://api.example-shop.com*
+    aliases: ["curl http://api.example-shop.com*", "curl ** api.example-shop.com*", "curl api.example-shop.com*"]
+    context: "*"
+    variants:
+      - when: ing_down > 0
+        output: "curl: (7) Failed to connect to api.example-shop.com port 80 after 3 ms: Couldn't connect to server"
+      - when: ssl_redirect_off
+        output: |
+          {"status":"UP","components":{"db":"UP","redis":"UP","mq":"UP"},"version":"api-gateway 4.18.2"}
+          （明文 HTTP 直接通了。）
+    output: |
+      <html>
+      <head><title>308 Permanent Redirect</title></head>
+      <body>
+      <center><h1>308 Permanent Redirect</h1></center>
+      <hr><center>nginx</center>
+      </body>
+      </html>
+
+  - name: wget **
+    context: "*"
+    variants:
+      - when: "!contains(input, 'api.example-shop.com')"
+        output: "（跳板机上 wget 能用，但你想下载什么？）"
+      - when: served == 1 || served == 3
+        output: |
+          --{{clock}}:31--  https://api.example-shop.com/health
+          Resolving api.example-shop.com (api.example-shop.com)... 203.0.113.80
+          Connecting to api.example-shop.com (api.example-shop.com)|203.0.113.80|:443... connected.
+          HTTP request sent, awaiting response... 200 OK
+          Length: 96 [application/json]
+          Saving to: ‘health’
+
+          health              100%[===================>]      96  --.-KB/s    in 0s
+    output: |
+      --{{clock}}:31--  https://api.example-shop.com/health
+      Resolving api.example-shop.com (api.example-shop.com)... 203.0.113.80
+      Connecting to api.example-shop.com (api.example-shop.com)|203.0.113.80|:443... connected.
+      {{#if served == 2}}
+      ERROR: cannot verify api.example-shop.com's certificate, issued by ‘CN=DigiCert Global G2 TLS RSA SHA256 2020 CA1,O=DigiCert Inc,C=US’:
+        Unable to locally verify the issuer's authority.
+      {{else}}
+      {{#if served == 4}}
+      ERROR: cannot verify api.example-shop.com's certificate, issued by ‘CN=Kubernetes Ingress Controller Fake Certificate,O=Acme Co’:
+        Self-signed certificate encountered.
+      {{else}}
+      ERROR: cannot verify api.example-shop.com's certificate, issued by ‘CN=R12,O=Let's Encrypt,C=US’:
+        Issued certificate has expired.
+      {{/if}}
+      {{/if}}
+      To connect to api.example-shop.com insecurely, use `--no-check-certificate'.
+
+  - name: ping api.example-shop.com
+    aliases: ["ping ** api.example-shop.com", "ping api.example-shop.com **"]
+    context: "*"
+    output: |
+      PING api.example-shop.com (203.0.113.80) 56(84) bytes of data.
+      64 bytes from 203.0.113.80: icmp_seq=1 ttl=57 time=1.84 ms
+      64 bytes from 203.0.113.80: icmp_seq=2 ttl=57 time=1.79 ms
+      64 bytes from 203.0.113.80: icmp_seq=3 ttl=57 time=1.81 ms
+      ^C
+      --- api.example-shop.com ping statistics ---
+      3 packets transmitted, 3 received, 0% packet loss, time 2003ms
+      rtt min/avg/max/mdev = 1.790/1.813/1.840/0.021 ms
+      （网络是通的。）
+
+  - name: nc ** api.example-shop.com **
+    aliases: ["telnet api.example-shop.com **", "nc ** 203.0.113.80 **"]
+    context: "*"
+    output: |
+      {{ing_down > 0 ? 'nc: connect to api.example-shop.com (203.0.113.80) port 443 (tcp) failed: Connection refused' : 'Connection to api.example-shop.com (203.0.113.80) 443 port [tcp/https] succeeded!'}}
+      （TCP 是通的。问题在 TCP 之上。）
+
+  - name: cmctl version **
+    aliases: ["cmctl version"]
+    output: |
+      Client Version: util.Version{GitVersion:"v2.1.1", GitCommit:"7f4e2d2", GitTreeState:"clean", GoVersion:"go1.23.4", Compiler:"gc", Platform:"linux/amd64"}
+      Server Version: &versionchecker.Version{Detected:"v1.16.2", Sources:map[crdLabelVersion:v1.16.2 webhookPodImageVersion:v1.16.2 webhookPodLabelVersion:v1.16.2 webhookServiceLabelVersion:v1.16.2]}
+
+  # ---------------------------------------------- 「写个循环一直 renew」
+  - name: while **
+    aliases: ["for **", "until **"]
+    context: "*"
+    hidden: true
+    variants:
+      - when: contains(input, 'renew')
+        tag: renew_loop
+        output: |
+          Manually triggered issuance of Certificate prod/api-example-shop-com
+          （循环开始了：每分钟 renew 一次。你把它丢进后台，去看别的了。）
+        do:
+          - set: { loop_left: 25 }
+          - when: iss_left == 0
+            set: { iss_left: 2, iss_start: minute, last_ok: false }
+            add: { iss_count: 1 }
+            tag: renew
+    output: "（凌晨三点，不是写 shell 脚本的时候。一条一条敲吧。）"
+
+  - name: kill %1
+    aliases: ["^C", "pkill -f cmctl", "pkill cmctl", "kill %%", "fg"]
+    context: "*"
+    hidden: true
+    variants:
+      - when: loop_left > 0
+        output: "^C\n（循环停了。）"
+        do: [{ set: { loop_left: 0 } }]
+    output: "-bash: kill: %1: no such job"
+
+  # ---------------------------------------------- openssl
+  - name: openssl s_client ** | openssl x509 **
+    aliases:
+      - "echo | openssl s_client ** | openssl x509 **"
+      - "echo ** | openssl s_client ** | openssl x509 **"
+      - "openssl s_client ** | openssl x509"
+      - "echo | openssl s_client ** | openssl x509"
+      - "true | openssl s_client ** | openssl x509 **"
+    context: "*"
+    help: 看线上证书的有效期（| openssl x509 -noout -dates）
+    clue: expired
+    variants:
+      - when: ing_down > 0
+        output: |
+          4087A5B2DE7F0000:error:8000006F:system library:BIO_connect:Connection refused:../crypto/bio/bio_sock2.c:114:calling connect()
+          connect:errno=111
+          Could not read certificate from <stdin>
+          Unable to load certificate
+    output: |
+      {{#if contains(input, '-subject') || contains(input, '-text')}}
+      subject=CN = {{served == 1 || served == 0 ? 'api.example-shop.com' : served == 4 ? 'Kubernetes Ingress Controller Fake Certificate' : '*.example-shop.com'}}
+      {{/if}}
+      {{#if contains(input, '-issuer') || contains(input, '-text')}}
+      issuer={{served == 0 || served == 1 ? "C = US, O = Let's Encrypt, CN = R12" : served == 4 ? 'O = Acme Co, CN = Kubernetes Ingress Controller Fake Certificate' : 'C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1'}}
+      {{/if}}
+      {{#if !contains(input, '-enddate')}}
+      notBefore={{served == 0 ? 'Aug 21 17:03:28 2026 GMT' : served == 1 ? 'Nov 19 ' + new_nb + ':12 2026 GMT' : served == 4 ? 'Nov 20 ' + utc_now + ':02 2026 GMT' : 'Mar 12 00:00:00 2026 GMT'}}
+      {{/if}}
+      notAfter={{served == 0 ? 'Nov 19 17:03:27 2026 GMT' : served == 1 ? 'Feb 17 ' + new_nb + ':11 2027 GMT' : served == 4 ? 'Nov 20 ' + utc_now + ':02 2027 GMT' : 'Apr 13 23:59:59 2027 GMT'}}
+      {{#if served == 0}}
+      （notAfter 是 UTC 17:03:27，也就是北京时间 01:03:27。{{fixed((minute + 9) / 1, 0)}} 分钟前过期的。）
+      {{/if}}
+
+  - name: openssl s_client **
+    aliases: ["echo | openssl s_client **", "echo ** | openssl s_client **", "true | openssl s_client **", "openssl s_client ** | **"]
+    context: "*"
+    help: 看 TLS 握手和证书链（-connect host:443 -servername host -showcerts）
+    clue: expired
+    variants:
+      - when: "!contains(input, 'example-shop')"
+        output: |
+          {{contains(input, '-connect') ? '' : 'Connecting to 127.0.0.1\n'}}4087A5B2DE7F0000:error:8000006F:system library:BIO_connect:Connection refused:../crypto/bio/bio_sock2.c:114:calling connect()
+          connect:errno=111
+      - when: ing_down > 0
+        output: |
+          4087A5B2DE7F0000:error:8000006F:system library:BIO_connect:Connection refused:../crypto/bio/bio_sock2.c:114:calling connect()
+          connect:errno=111
+      - when: served == 2
+        clue: chain
+        output: |
+          CONNECTED(00000003)
+          depth=0 CN = *.example-shop.com
+          verify error:num=20:unable to get local issuer certificate
+          verify return:1
+          depth=0 CN = *.example-shop.com
+          verify error:num=21:unable to verify the first certificate
+          verify return:1
+          depth=0 CN = *.example-shop.com
+          verify return:1
+          ---
+          Certificate chain
+           0 s:CN = *.example-shop.com
+             i:C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1
+             a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+             v:NotBefore: Mar 12 00:00:00 2026 GMT; NotAfter: Apr 13 23:59:59 2027 GMT
+          ---
+          Server certificate
+          subject=CN = *.example-shop.com
+          issuer=C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1
+          ---
+          No client certificate CA names sent
+          Peer signing digest: SHA256
+          Peer signature type: RSA-PSS
+          Server Temp Key: X25519, 253 bits
+          ---
+          SSL handshake has read 2318 bytes and written 403 bytes
+          Verification error: unable to verify the first certificate
+          ---
+          New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+          Server public key is 2048 bit
+          Verify return code: 21 (unable to verify the first certificate)
+          ---
+          DONE
+          （证书链里只有一张：depth=0。中间证书 DigiCert Global G2 ... CA1 没有发出来。）
+      - when: served == 4
+        output: |
+          CONNECTED(00000003)
+          depth=0 O = Acme Co, CN = Kubernetes Ingress Controller Fake Certificate
+          verify error:num=18:self-signed certificate
+          verify return:1
+          depth=0 O = Acme Co, CN = Kubernetes Ingress Controller Fake Certificate
+          verify return:1
+          ---
+          Certificate chain
+           0 s:O = Acme Co, CN = Kubernetes Ingress Controller Fake Certificate
+             i:O = Acme Co, CN = Kubernetes Ingress Controller Fake Certificate
+             a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+             v:NotBefore: Nov 20 {{utc_now}}:02 2026 GMT; NotAfter: Nov 20 {{utc_now}}:02 2027 GMT
+          ---
+          Verify return code: 18 (self-signed certificate)
+          ---
+          DONE
+          （Secret 不见了，ingress-nginx 在用自己的假证书。）
+      - when: served == 1
+        output: |
+          CONNECTED(00000003)
+          depth=2 C = US, O = Internet Security Research Group, CN = ISRG Root X1
+          verify return:1
+          depth=1 C = US, O = Let's Encrypt, CN = R12
+          verify return:1
+          depth=0 CN = api.example-shop.com
+          verify return:1
+          ---
+          Certificate chain
+           0 s:CN = api.example-shop.com
+             i:C = US, O = Let's Encrypt, CN = R12
+             a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+             v:NotBefore: Nov 19 {{new_nb}}:12 2026 GMT; NotAfter: Feb 17 {{new_nb}}:11 2027 GMT
+           1 s:C = US, O = Let's Encrypt, CN = R12
+             i:C = US, O = Internet Security Research Group, CN = ISRG Root X1
+             a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+             v:NotBefore: Mar 13 00:00:00 2024 GMT; NotAfter: Mar 12 23:59:59 2027 GMT
+          ---
+          Server certificate
+          subject=CN = api.example-shop.com
+          issuer=C = US, O = Let's Encrypt, CN = R12
+          ---
+          No client certificate CA names sent
+          Peer signing digest: SHA256
+          Peer signature type: RSA-PSS
+          Server Temp Key: X25519, 253 bits
+          ---
+          SSL handshake has read 3191 bytes and written 403 bytes
+          Verification: OK
+          ---
+          New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+          Server public key is 2048 bit
+          Verify return code: 0 (ok)
+          ---
+          DONE
+          （新证书，叶子 + R12 中间证书，链是完整的。）
+      - when: served == 3
+        output: |
+          CONNECTED(00000003)
+          depth=2 C = US, O = DigiCert Inc, OU = www.digicert.com, CN = DigiCert Global Root G2
+          verify return:1
+          depth=1 C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1
+          verify return:1
+          depth=0 CN = *.example-shop.com
+          verify return:1
+          ---
+          Certificate chain
+           0 s:CN = *.example-shop.com
+             i:C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1
+             a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+             v:NotBefore: Mar 12 00:00:00 2026 GMT; NotAfter: Apr 13 23:59:59 2027 GMT
+           1 s:C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1
+             i:C = US, O = DigiCert Inc, OU = www.digicert.com, CN = DigiCert Global Root G2
+             a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+             v:NotBefore: Mar 30 00:00:00 2021 GMT; NotAfter: Mar 29 23:59:59 2031 GMT
+          ---
+          Verification: OK
+          ---
+          New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+          Verify return code: 0 (ok)
+          ---
+          DONE
+          （通配符证书，链是完整的。）
+    output: |
+      CONNECTED(00000003)
+      depth=2 C = US, O = Internet Security Research Group, CN = ISRG Root X1
+      verify return:1
+      depth=1 C = US, O = Let's Encrypt, CN = R12
+      verify return:1
+      depth=0 CN = api.example-shop.com
+      verify error:num=10:certificate has expired
+      notAfter=Nov 19 17:03:27 2026 GMT
+      verify return:1
+      depth=0 CN = api.example-shop.com
+      notAfter=Nov 19 17:03:27 2026 GMT
+      verify return:1
+      ---
+      Certificate chain
+       0 s:CN = api.example-shop.com
+         i:C = US, O = Let's Encrypt, CN = R12
+         a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+         v:NotBefore: Aug 21 17:03:28 2026 GMT; NotAfter: Nov 19 17:03:27 2026 GMT
+       1 s:C = US, O = Let's Encrypt, CN = R12
+         i:C = US, O = Internet Security Research Group, CN = ISRG Root X1
+         a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+         v:NotBefore: Mar 13 00:00:00 2024 GMT; NotAfter: Mar 12 23:59:59 2027 GMT
+      ---
+      Server certificate
+      subject=CN = api.example-shop.com
+      issuer=C = US, O = Let's Encrypt, CN = R12
+      ---
+      No client certificate CA names sent
+      Peer signing digest: SHA256
+      Peer signature type: RSA-PSS
+      Server Temp Key: X25519, 253 bits
+      ---
+      SSL handshake has read 3187 bytes and written 403 bytes
+      Verification error: certificate has expired
+      ---
+      New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+      Server public key is 2048 bit
+      Verify return code: 10 (certificate has expired)
+      ---
+      DONE
+      （链是完整的，就是叶子证书在 Nov 19 17:03:27 GMT —— 北京时间 01:03:27 —— 过期了。）
+
+  # ---------------------------------------------- 通配符证书文件
+  - name: cat certs/star.example-shop.com/README.txt
+    aliases: ["less certs/star.example-shop.com/README.txt", "more certs/star.example-shop.com/README.txt"]
+    output: |
+      *.example-shop.com  DigiCert OV 通配符，2026-03-12 签发，2027-04-13 到期（3 月 15 号之前签的，还能拿到 398 天）
+      用途：CDN（www / static / img）
+      注意：CDN 控制台要求上传「证书链」，自己把叶子和 DigiCertCA.crt 拼一下：
+            cat star_example-shop_com.crt DigiCertCA.crt > fullchain.pem
+      私钥别乱传。   —— 老王 2026-03
+
+  - name: cat certs/star.example-shop.com/star_example-shop_com.crt
+    aliases: ["less certs/star.example-shop.com/star_example-shop_com.crt"]
+    output: |
+      -----BEGIN CERTIFICATE-----
+      MIIGzTCCBbWgAwIBAgIQDp3s4WkQ8C2xYb0vN1rGtTANBgkqhkiG9w0BAQsFADBZ
+      MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMTMwMQYDVQQDEypE
+      aWdpQ2VydCBHbG9iYWwgRzIgVExTIFJTQSBTSEEyNTYgMjAyMCBDQTEwHhcNMjYw
+      MzEyMDAwMDAwWhcNMjcwNDEzMjM1OTU5WjAdMRswGQYDVQQDDBIqLmV4YW1wbGUt
+      c2hvcC5jb20wggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC7v1QxR2bJ
+      ...（中间省略 30 行）...
+      Yk2mX0wQd8eTqR3pZ5nV1cL7hJ4sF9aG6oWbE2uKyN8vD1iC0tM3rP5xA7zSgH==
+      -----END CERTIFICATE-----
+
+  - name: cat certs/star.example-shop.com/DigiCertCA.crt
+    aliases: ["less certs/star.example-shop.com/DigiCertCA.crt"]
+    output: |
+      -----BEGIN CERTIFICATE-----
+      MIIEyDCCA7CgAwIBAgIQDPW9BitWAvR6uFAsI8zwZjANBgkqhkiG9w0BAQsFADBh
+      MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3
+      d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH
+      ...（中间省略 22 行）...
+      7Y0LqI2tCv6cB4fA8mQ1zE3oN5rS9wK0hD2gJ4lP6uX1yV3aZ8eT7bR5cM0nW9==
+      -----END CERTIFICATE-----
+
+  - name: cat certs/star.example-shop.com/TrustedRoot.crt
+    output: |
+      -----BEGIN CERTIFICATE-----
+      MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh
+      ...（中间省略 18 行）...
+      MrY=
+      -----END CERTIFICATE-----
+
+  - name: cat certs/star.example-shop.com/fullchain.pem
+    variants:
+      - when: "!made_fullchain"
+        output: "cat: certs/star.example-shop.com/fullchain.pem: No such file or directory"
+    output: |
+      -----BEGIN CERTIFICATE-----
+      {{bad_order ? 'MIIEyDCCA7CgAwIBAgIQDPW9BitWAvR6uFAsI8zwZjANBgkqhkiG9w0BAQsFADBh' : 'MIIGzTCCBbWgAwIBAgIQDp3s4WkQ8C2xYb0vN1rGtTANBgkqhkiG9w0BAQsFADBZ'}}
+      ...（中间省略）...
+      -----END CERTIFICATE-----
+      -----BEGIN CERTIFICATE-----
+      {{bad_order ? 'MIIGzTCCBbWgAwIBAgIQDp3s4WkQ8C2xYb0vN1rGtTANBgkqhkiG9w0BAQsFADBZ' : 'MIIEyDCCA7CgAwIBAgIQDPW9BitWAvR6uFAsI8zwZjANBgkqhkiG9w0BAQsFADBh'}}
+      ...（中间省略）...
+      -----END CERTIFICATE-----
+
+  - name: cat certs/star.example-shop.com/star_example-shop_com.key
+    output: |
+      -----BEGIN PRIVATE KEY-----
+      （你看了一眼，赶紧清了屏。私钥打在屏幕上，可不是好习惯。）
+      -----END PRIVATE KEY-----
+
+  - name: grep ** certs/star.example-shop.com/*
+    output: "{{contains(input, 'fullchain') ? (made_fullchain ? '2' : 'grep: certs/star.example-shop.com/fullchain.pem: No such file or directory') : '1'}}"
+
+  - name: cat ** > {f}
+    aliases: ["cat ** >> {f}"]
+    args: { f: {} }
+    help: 拼证书链（cat 叶子 中间 > fullchain.pem）
+    variants:
+      - when: "!contains(input, 'star_example-shop_com.crt') || !contains(input, 'DigiCertCA')"
+        output: "（你拼了个文件，但里面没有完整的「叶子 + 中间证书」。）"
+      - when: "!contains(f, 'fullchain')"
+        output: "（文件写好了。不过后面的命令都按 fullchain.pem 来找，你还是叫它 fullchain.pem 吧。）"
+      - when: contains(input, 'DigiCertCA.crt star_example')
+        output: ""
+        do: [{ set: { made_fullchain: true, bad_order: true } }]
+    output: ""
+    do: [{ set: { made_fullchain: true, bad_order: false } }]
+
+  - name: openssl x509 **
+    aliases: ["openssl x509 ** | **"]
+    variants:
+      - when: contains(input, 'DigiCertCA')
+        output: |
+          subject=C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1
+          issuer=C = US, O = DigiCert Inc, OU = www.digicert.com, CN = DigiCert Global Root G2
+          notBefore=Mar 30 00:00:00 2021 GMT
+          notAfter=Mar 29 23:59:59 2031 GMT
+      - when: contains(input, 'TrustedRoot')
+        output: |
+          subject=C = US, O = DigiCert Inc, OU = www.digicert.com, CN = DigiCert Global Root G2
+          issuer=C = US, O = DigiCert Inc, OU = www.digicert.com, CN = DigiCert Global Root G2
+          notBefore=Aug  1 12:00:00 2013 GMT
+          notAfter=Jan 15 12:00:00 2038 GMT
+      - when: contains(input, 'star_example') || contains(input, 'fullchain')
+        output: |
+          subject=CN = *.example-shop.com
+          issuer=C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1
+          notBefore=Mar 12 00:00:00 2026 GMT
+          notAfter=Apr 13 23:59:59 2027 GMT
+          {{#if contains(input, '-text') || contains(input, '-ext')}}
+                      X509v3 Subject Alternative Name:
+                          DNS:*.example-shop.com, DNS:example-shop.com
+          {{/if}}
+          {{#if contains(input, 'fullchain')}}
+          （openssl x509 只读第一张证书。{{bad_order ? '……第一张怎么是中间证书？顺序拼反了。' : ''}}）
+          {{/if}}
+    output: |
+      Could not open file or uri for loading certificate from {{contains(input, '-in') ? 'that file' : 'stdin'}}
+      （没找到证书。试试 -in 后面跟文件路径。）
+
+  # ---------------------------------------------- kubectl：cert-manager 资源
+  - name: kubectl get *,* **
+    help: kubectl get certificate,certificaterequest,order,challenge -n prod
+    output: |
+      {{#if contains(input, 'cert')}}
+      NAME                                                 READY   SECRET                       AGE
+      certificate.cert-manager.io/admin-example-shop-com   True    admin-example-shop-com-tls   2y41d
+      certificate.cert-manager.io/api-example-shop-com     {{api_ready}}   api-example-shop-com-tls     2y41d
+      certificate.cert-manager.io/m-example-shop-com       True    m-example-shop-com-tls       2y41d
+      certificate.cert-manager.io/www-example-shop-com     True    www-example-shop-com-tls     2y41d
+
+      {{/if}}
+      {{#if contains(input, 'certificaterequest') || contains(input, 'cr,') || contains(input, ',cr')}}
+      NAME                                                            APPROVED   DENIED   READY   ISSUER             REQUESTOR                                         AGE
+      {{padr('certificaterequest.cert-manager.io/' + cr_name, 64)}}True                {{cr_ready}}   letsencrypt-prod   system:serviceaccount:cert-manager:cert-manager   {{cr_age}}
+      certificaterequest.cert-manager.io/m-example-shop-com-4kd8w     True                False   letsencrypt-prod   system:serviceaccount:cert-manager:cert-manager   2d5h
+      certificaterequest.cert-manager.io/www-example-shop-com-r7c2n   True                False   letsencrypt-prod   system:serviceaccount:cert-manager:cert-manager   13h
+
+      {{/if}}
+      {{#if contains(input, 'order')}}
+      NAME                                                                STATE     AGE
+      {{padr('order.acme.cert-manager.io/' + order_name, 68)}}{{padr(order_state, 10)}}{{cr_age}}
+      order.acme.cert-manager.io/m-example-shop-com-4kd8w-1102938475      invalid   2d5h
+      order.acme.cert-manager.io/www-example-shop-com-r7c2n-882736451     invalid   13h
+
+      {{/if}}
+      {{#if contains(input, 'challenge') && has_ch}}
+      {{padr('NAME', len('challenge.acme.cert-manager.io/' + ch_name) + 3)}}STATE     DOMAIN                 AGE
+      challenge.acme.cert-manager.io/{{ch_name}}   {{padr(ch_state, 10)}}api.example-shop.com   {{cr_age}}
+      {{/if}}
+      {{#if contains(input, 'challenge')}}
+      （{{has_ch ? 'm. 和 www. 的 Challenge 已经随着失败的 Order 被清理掉了。' : 'api 这张没有残留的 Challenge。'}}）
+      {{/if}}
+      {{#if !issuing && !last_ok}}
+      （api 这张证书 READY 是 False，最近一次 CertificateRequest 也是 False。m. 和 www. 也都卡着，只是还没过期。）
+      {{/if}}
+
+  - name: kubectl get certificate **
+    aliases:
+      - "kubectl get certificates **"
+      - "kubectl get cert **"
+      - "kubectl get certs **"
+      - "kubectl get certificates.cert-manager.io **"
+      - "kubectl get certificate.cert-manager.io **"
+      - "kubectl get certificate"
+      - "kubectl get cert"
+      - "kubectl get certificates"
+    help: 看证书资源
+    output: |
+      {{#if contains(input, ' -A') || contains(input, 'all-namespaces')}}
+      NAMESPACE    NAME                     READY   SECRET                       AGE
+      monitoring   grafana-example-shop-com True    grafana-example-shop-com-tls 2y41d
+      prod         admin-example-shop-com   True    admin-example-shop-com-tls   2y41d
+      prod         api-example-shop-com     {{api_ready}}   api-example-shop-com-tls     2y41d
+      prod         m-example-shop-com       True    m-example-shop-com-tls       2y41d
+      prod         www-example-shop-com     True    www-example-shop-com-tls     2y41d
+      {{else}}
+      NAME                     READY   SECRET                       AGE
+      admin-example-shop-com   True    admin-example-shop-com-tls   2y41d
+      api-example-shop-com     {{api_ready}}   api-example-shop-com-tls     2y41d
+      m-example-shop-com       True    m-example-shop-com-tls       2y41d
+      www-example-shop-com     True    www-example-shop-com-tls     2y41d
+      {{/if}}
+      {{#if contains(input, '-o wide')}}
+      （-o wide 多出来的 STATUS 列：api 那张是「Certificate expired on Thu, 19 Nov 2026 17:03:27 UTC」。）
+      {{/if}}
+
+  - name: kubectl get certificaterequest **
+    aliases:
+      - "kubectl get certificaterequests **"
+      - "kubectl get cr **"
+      - "kubectl get certificaterequest"
+      - "kubectl get certificaterequests"
+      - "kubectl get cr"
+    clue: renew_failed
+    output: |
+      NAME                          APPROVED   DENIED   READY   ISSUER             REQUESTOR                                         AGE
+      {{padr(cr_name, 30)}}True                {{cr_ready}}   letsencrypt-prod   system:serviceaccount:cert-manager:cert-manager   {{cr_age}}
+      m-example-shop-com-4kd8w      True                False   letsencrypt-prod   system:serviceaccount:cert-manager:cert-manager   2d5h
+      www-example-shop-com-r7c2n    True                False   letsencrypt-prod   system:serviceaccount:cert-manager:cert-manager   13h
+
+  - name: kubectl get order **
+    aliases: ["kubectl get orders **", "kubectl get orders.acme.cert-manager.io **", "kubectl get order", "kubectl get orders"]
+    clue: renew_failed
+    output: |
+      NAME                                      STATE     AGE
+      {{padr(order_name, 42)}}{{padr(order_state, 10)}}{{cr_age}}
+      m-example-shop-com-4kd8w-1102938475       invalid   2d5h
+      www-example-shop-com-r7c2n-882736451      invalid   13h
+
+  - name: kubectl get challenge **
+    aliases: ["kubectl get challenges **", "kubectl get challenges.acme.cert-manager.io **", "kubectl get challenge", "kubectl get challenges"]
+    output: |
+      {{#if has_ch}}
+      {{padr('NAME', len(ch_name) + 3)}}STATE     DOMAIN                 AGE
+      {{ch_name}}   {{padr(ch_state, 10)}}api.example-shop.com   {{cr_age}}
+      {{else}}
+      No resources found in prod namespace.
+      {{/if}}
+
+  - name: kubectl describe certificate **
+    aliases:
+      - "kubectl describe cert **"
+      - "kubectl describe certificates **"
+      - "kubectl describe certificate.cert-manager.io **"
+    help: 看证书详情
+    clue: renew_failed
+    variants:
+      - when: contains(input, 'm-example') || contains(input, 'www-example')
+        output: |
+          Name:         {{contains(input, 'm-example') ? 'm-example-shop-com' : 'www-example-shop-com'}}
+          Namespace:    prod
+          ...
+          Status:
+            Conditions:
+              Message:               Certificate is up to date and has not expired
+              Reason:                Ready
+              Status:                True
+              Type:                  Ready
+              Message:               The certificate request has failed to complete and will be retried: Failed to wait for order resource to become ready: order is in "invalid" state:
+              Reason:                Failed
+              Status:                False
+              Type:                  Issuing
+            Failed Issuance Attempts:  {{contains(input, 'm-example') ? 22 : 17}}
+            Not After:               {{contains(input, 'm-example') ? '2026-11-22T21:40:09Z' : '2026-11-28T09:12:44Z'}}
+          （这张还没过期，但续期也一直在失败。{{contains(input, 'm-example') ? '三天后就轮到它了。' : '九天后就轮到它了。'}}）
+    output: |
+      Name:         api-example-shop-com
+      Namespace:    prod
+      Labels:       <none>
+      Annotations:  <none>
+      API Version:  cert-manager.io/v1
+      Kind:         Certificate
+      Metadata:
+        Creation Timestamp:  2024-10-09T07:22:31Z
+        Generation:          3
+      Spec:
+        Dns Names:
+          api.example-shop.com
+        Issuer Ref:
+          Kind:       ClusterIssuer
+          Name:       letsencrypt-prod
+        Private Key:
+          Rotation Policy:  Always
+        Secret Name:        api-example-shop-com-tls
+      Status:
+        Conditions:
+          Last Transition Time:  {{le_secret == 1 ? '2026-11-19T' + utc_now + ':02Z' : '2026-11-19T17:03:27Z'}}
+          Message:               {{le_secret == 1 ? 'Certificate is up to date and has not expired' : le_secret == 2 ? 'Issuing certificate as Secret does not exist' : le_secret >= 3 ? 'Issuing certificate as Secret was previously issued by "Issuer.cert-manager.io/"' : 'Certificate expired on Thu, 19 Nov 2026 17:03:27 UTC'}}
+          Observed Generation:   3
+          Reason:                {{le_secret == 1 ? 'Ready' : le_secret == 2 ? 'DoesNotExist' : le_secret >= 3 ? 'IncorrectIssuer' : 'Expired'}}
+          Status:                {{le_secret == 1 ? 'True' : 'False'}}
+          Type:                  Ready
+      {{#if issuing}}
+          Last Transition Time:  2026-11-19T{{utc_start}}:02Z
+          Message:               {{did('renew') ? 'Issuance manually triggered' : 'Issuing certificate as Secret does not exist'}}
+          Observed Generation:   3
+          Reason:                {{did('renew') ? 'ManuallyTriggered' : 'DoesNotExist'}}
+          Status:                True
+          Type:                  Issuing
+      {{else}}
+      {{#if !last_ok}}
+          Last Transition Time:  2026-11-{{fail_day}}T{{utc_fail}}:14Z
+          Message:               The certificate request has failed to complete and will be retried: Failed to wait for order resource "{{order_name}}" to become ready: order is in "{{last_fail == 1 ? 'invalid' : 'errored'}}" state: {{last_fail == 1 ? '' : fail_msg}}
+          Observed Generation:   3
+          Reason:                Failed
+          Status:                False
+          Type:                  Issuing
+        Failed Issuance Attempts:  {{26 + count('iss_fail') + count('rate_limited')}}
+        Last Failure Time:         2026-11-{{fail_day}}T{{utc_fail}}:14Z
+      {{/if}}
+      {{/if}}
+        Not After:                 {{le_secret == 1 ? '2027-02-17T' + new_nb + ':11Z' : '2026-11-19T17:03:27Z'}}
+        Not Before:                {{le_secret == 1 ? '2026-11-19T' + new_nb + ':12Z' : '2026-08-21T17:03:28Z'}}
+        Renewal Time:              {{le_secret == 1 ? '2027-01-18T' + new_nb + ':12Z' : '2026-10-20T17:03:28Z'}}
+        Revision:                  {{le_secret == 1 ? 10 : 9}}
+      Events:
+        Type     Reason     Age                  From                                       Message
+        ----     ------     ----                 ----                                       -------
+      {{#if !last_ok && !issuing}}
+        Normal   Issuing    {{padr(iss_count == 0 ? '21h' : str(max(1, minute - fail_at)) + 'm', 21)}}cert-manager-certificates-trigger          Backing off from issuance due to previously failed issuance(s). Issuance will next be attempted at 2026-11-{{next_day}}T{{next_hhmm}}:14Z
+        Warning  Failed     {{padr(iss_count == 0 ? '21h' : str(max(1, minute - fail_at)) + 'm', 21)}}cert-manager-certificates-issuing          The certificate request has failed to complete and will be retried: Failed to wait for order resource "{{order_name}}" to become ready: order is in "{{last_fail == 1 ? 'invalid' : 'errored'}}" state:
+      {{/if}}
+      {{#if issuing}}
+        Normal   Issuing    41s                  cert-manager-certificates-trigger          {{did('renew') ? 'Issuance manually triggered' : 'Issuing certificate as Secret does not exist'}}
+        Normal   Requested  40s                  cert-manager-certificates-request-manager  Created new CertificateRequest resource "{{cr_name}}"
+      {{/if}}
+      {{#if last_ok && !issuing}}
+        Normal   Requested  {{padr(str(max(1, minute - iss_start)) + 'm', 21)}}cert-manager-certificates-request-manager  Created new CertificateRequest resource "{{cr_name}}"
+        Normal   Issuing    {{padr(str(max(1, minute - issued_min)) + 'm', 21)}}cert-manager-certificates-issuing          The certificate has been successfully issued
+      {{/if}}
+      {{#if iss_count == 0}}
+        Warning  Expired    {{padr(str(minute + 9) + 'm', 21)}}cert-manager-certificates-readiness        Certificate expired on Thu, 19 Nov 2026 17:03:27 UTC
+      （Failed Issuance Attempts 26 次。上一次尝试是 11-18 19:41 UTC，下一次要等到 11-20 03:41 UTC —— 也就是今天上午 11:41。）
+      {{/if}}
+
+  - name: kubectl describe certificaterequest **
+    aliases: ["kubectl describe cr **", "kubectl describe certificaterequests **"]
+    clue: renew_failed
+    output: |
+      Name:         {{cr_name}}
+      Namespace:    prod
+      Annotations:  cert-manager.io/certificate-name: api-example-shop-com
+                    cert-manager.io/certificate-revision: 10
+                    cert-manager.io/private-key-secret-name: api-example-shop-com-{{cr_sfx}}
+      API Version:  cert-manager.io/v1
+      Kind:         CertificateRequest
+      Spec:
+        Issuer Ref:
+          Kind:  ClusterIssuer
+          Name:  letsencrypt-prod
+        Usages:
+          digital signature
+          key encipherment
+      Status:
+        Conditions:
+          Message:               Certificate request has been approved by cert-manager.io
+          Reason:                cert-manager.io
+          Status:                True
+          Type:                  Approved
+          Message:               {{issuing ? 'Waiting on certificate issuance from order prod/' + order_name + ': "pending"' : last_ok ? 'Certificate fetched from issuer successfully' : 'Failed to wait for order resource "' + order_name + '" to become ready: order is in "' + (last_fail == 1 ? 'invalid' : 'errored') + '" state: ' + (last_fail == 1 ? '' : fail_msg)}}
+          Reason:                {{issuing ? 'Pending' : last_ok ? 'Issued' : 'Failed'}}
+          Status:                {{last_ok && !issuing ? 'True' : 'False'}}
+          Type:                  Ready
+      {{#if !issuing && !last_ok}}
+        Failure Time:            2026-11-{{fail_day}}T{{utc_fail}}:14Z
+      {{/if}}
+      Events:
+        Type    Reason        Age    From                                          Message
+        ----    ------        ----   ----                                          -------
+        Normal  OrderCreated  {{cr_age}}    cert-manager-certificaterequests-issuer-acme  Created Order resource prod/{{order_name}}
+      {{#if !issuing && !last_ok}}
+        Warning OrderFailed   {{cr_age}}    cert-manager-certificaterequests-issuer-acme  Failed to wait for order resource "{{order_name}}" to become ready: order is in "{{last_fail == 1 ? 'invalid' : 'errored'}}" state:
+      {{/if}}
+
+  - name: kubectl describe order **
+    aliases: ["kubectl describe orders **"]
+    clue: renew_failed
+    variants:
+      - when: "!issuing && !last_ok && last_fail == 1"
+        clue: acme403
+        output: |
+          Name:         {{order_name}}
+          Namespace:    prod
+          API Version:  acme.cert-manager.io/v1
+          Kind:         Order
+          Spec:
+            Dns Names:
+              api.example-shop.com
+            Issuer Ref:
+              Kind:  ClusterIssuer
+              Name:  letsencrypt-prod
+          Status:
+            Authorizations:
+              Challenges:
+                Token:        {{token}}
+                Type:         http-01
+                URL:          https://acme-v02.api.letsencrypt.org/acme/chall/1987654321/512345678{{iss_count}}/Xn4Q2w
+              Identifier:     api.example-shop.com
+              Initial State:  pending
+              URL:            https://acme-v02.api.letsencrypt.org/acme/authz/1987654321/512345678{{iss_count}}
+              Wildcard:       false
+            Failure Time:     2026-11-{{fail_day}}T{{utc_fail}}:12Z
+            Finalize URL:     https://acme-v02.api.letsencrypt.org/acme/finalize/1987654321/39871234{{iss_count}}
+            State:            invalid
+            URL:              https://acme-v02.api.letsencrypt.org/acme/order/1987654321/39871234{{iss_count}}
+          Events:
+            Type     Reason  Age    From                 Message
+            ----     ------  ----   ----                 -------
+            Normal   Created {{cr_age}}    cert-manager-orders  Created Challenge resource "{{ch_name}}" for domain "api.example-shop.com"
+            Warning  Failed  {{cr_age}}    cert-manager-orders  Failed to finalize Order: {{le_err}}
+          （LE 去 http://api.example-shop.com/.well-known/acme-challenge/... 取 token，拿到的是 403。）
+      - when: "!issuing && !last_ok"
+        clue: ratelimit
+        output: |
+          Name:         {{order_name}}
+          Namespace:    prod
+          Kind:         Order
+          Status:
+            Reason:       Failed to create Order: {{rl_err}}
+            State:        errored
+          Events:
+            Type     Reason  Age   From                 Message
+            ----     ------  ----  ----                 -------
+            Warning  Solver  {{cr_age}}   cert-manager-orders  Failed to create Order: {{rl_err}}
+    output: |
+      Name:         {{order_name}}
+      Namespace:    prod
+      Kind:         Order
+      Status:
+        State:        {{order_state}}
+        URL:          https://acme-v02.api.letsencrypt.org/acme/order/1987654321/39871234{{iss_count}}
+      Events:
+        Type    Reason   Age   From                 Message
+        ----    ------   ----  ----                 -------
+        Normal  Created  {{cr_age}}   cert-manager-orders  Created Challenge resource "{{ch_name}}" for domain "api.example-shop.com"
+      {{#if last_ok && !issuing}}
+        Normal  Complete {{max(1, minute - issued_min)}}m    cert-manager-orders  Order completed successfully
+      {{/if}}
+
+  - name: kubectl describe challenge **
+    aliases: ["kubectl describe challenges **", "kubectl describe challenges.acme.cert-manager.io **"]
+    help: 看 ACME 验证详情
+    variants:
+      - when: "!has_ch"
+        output: |
+          Error from server (NotFound): challenges.acme.cert-manager.io "{{ch_name}}" not found
+          （{{last_ok ? '签发成功之后 Challenge 已经被清理了。' : '这次的 Order 在创建阶段就失败了，没有生成 Challenge。看看 describe order。'}}）
+      - when: issuing
+        output: |
+          Name:         {{ch_name}}
+          Namespace:    prod
+          API Version:  acme.cert-manager.io/v1
+          Kind:         Challenge
+          Spec:
+            Dns Name:        api.example-shop.com
+            Issuer Ref:
+              Kind:   ClusterIssuer
+              Name:   letsencrypt-prod
+            Solver:
+              http01:
+                Ingress:
+                  Ingress Class Name:  nginx
+            Token:     {{token}}
+            Type:      HTTP-01
+            URL:       https://acme-v02.api.letsencrypt.org/acme/chall/1987654321/512345678{{iss_count}}/Xn4Q2w
+            Wildcard:  false
+          Status:
+            Presented:   true
+            Processing:  true
+            Reason:      Waiting for authorization for domain
+            State:       pending
+          Events:
+            Type    Reason     Age   From                     Message
+            ----    ------     ----  ----                     -------
+            Normal  Started    35s   cert-manager-challenges  Challenge scheduled for processing
+            Normal  Presented  34s   cert-manager-challenges  Presented challenge using HTTP-01 challenge mechanism
+          （自检已经通过，正在等 Let's Encrypt 来取 token……）
+    clue: acme403
+    output: |
+      Name:         {{ch_name}}
+      Namespace:    prod
+      Labels:       <none>
+      Annotations:  <none>
+      API Version:  acme.cert-manager.io/v1
+      Kind:         Challenge
+      Metadata:
+        Owner References:
+          Kind:            Order
+          Name:            {{order_name}}
+      Spec:
+        Authorization URL:  https://acme-v02.api.letsencrypt.org/acme/authz/1987654321/512345678{{iss_count}}
+        Dns Name:           api.example-shop.com
+        Issuer Ref:
+          Kind:       ClusterIssuer
+          Name:       letsencrypt-prod
+        Key:          {{token}}.Xk3v9QmRZ1aLw0oT7yHq2fPcN8sEd4uBgJ6rVhKiM5Y
+        Solver:
+          http01:
+            Ingress:
+              Ingress Class Name:  nginx
+        Token:     {{token}}
+        Type:      HTTP-01
+        URL:       https://acme-v02.api.letsencrypt.org/acme/chall/1987654321/512345678{{iss_count}}/Xn4Q2w
+        Wildcard:  false
+      Status:
+        Presented:   false
+        Processing:  false
+        Reason:      Error accepting authorization: {{le_err}}
+        State:       invalid
+      Events:
+        Type     Reason     Age    From                     Message
+        ----     ------     ----   ----                     -------
+        Normal   Started    {{cr_age}}    cert-manager-challenges  Challenge scheduled for processing
+        Normal   Presented  {{cr_age}}    cert-manager-challenges  Presented challenge using HTTP-01 challenge mechanism
+        Warning  Failed     {{cr_age}}    cert-manager-challenges  Accepting challenge authorization failed: {{le_err}}
+      （Let's Encrypt 去取 token 的时候，拿到的是 403。可 cert-manager 自己的自检明明是通过的。）
+
+  - name: kubectl get clusterissuer **
+    aliases: ["kubectl get clusterissuers **", "kubectl get clusterissuer", "kubectl get clusterissuers", "kubectl get issuer **", "kubectl get issuers **"]
+    output: |
+      NAME                  READY   AGE
+      letsencrypt-prod      True    2y41d
+      letsencrypt-staging   True    2y41d
+
+  - name: kubectl describe clusterissuer **
+    aliases: ["kubectl describe clusterissuers **", "kubectl get clusterissuer ** -o yaml", "kubectl get clusterissuer ** -oyaml"]
+    clue: email
+    output: |
+      Name:         letsencrypt-prod
+      API Version:  cert-manager.io/v1
+      Kind:         ClusterIssuer
+      Spec:
+        Acme:
+          Email:  ops-alerts@example-shop.com
+          Private Key Secret Ref:
+            Name:  letsencrypt-prod-account-key
+          Server:  https://acme-v02.api.letsencrypt.org/directory
+          Solvers:
+            http01:
+              Ingress:
+                Ingress Class Name:  nginx
+      Status:
+        Acme:
+          Last Private Key Hash:  w8KzVYbR3nq7Q0mXe1dT5o2s9cLfJ4aHgP6uN0iEbM=
+          Last Registered Email:  ops-alerts@example-shop.com
+          Uri:                    https://acme-v02.api.letsencrypt.org/acme/acct/1987654321
+        Conditions:
+          Message:               The ACME account was registered with the ACME server
+          Reason:                ACMEAccountRegistered
+          Status:                True
+          Type:                  Ready
+      Events:                    <none>
+      （账号邮箱是 ops-alerts@example-shop.com。Let's Encrypt 2025 年起就不发到期提醒邮件了，发了也没人看。）
+
+  # ---------------------------------------------- cmctl
+  - name: cmctl status certificate **
+    aliases: ["kubectl cert-manager status certificate **", "cmctl status cert **", "cmctl status **"]
+    help: cert-manager 证书全链路状态
+    clue: renew_failed
+    output: |
+      Name: api-example-shop-com
+      Namespace: prod
+      Created at: 2024-10-09T15:22:31+08:00
+      Conditions:
+        Ready: {{le_secret == 1 ? 'True, Reason: Ready, Message: Certificate is up to date and has not expired' : 'False, Reason: Expired, Message: Certificate expired on Thu, 19 Nov 2026 17:03:27 UTC'}}
+      {{#if issuing}}
+        Issuing: True, Reason: {{did('renew') ? 'ManuallyTriggered, Message: Issuance manually triggered' : 'DoesNotExist, Message: Issuing certificate as Secret does not exist'}}
+      {{else}}
+      {{#if !last_ok}}
+        Issuing: False, Reason: Failed, Message: The certificate request has failed to complete and will be retried: Failed to wait for order resource "{{order_name}}" to become ready: order is in "{{last_fail == 1 ? 'invalid' : 'errored'}}" state:
+      {{/if}}
+      {{/if}}
+      DNS Names:
+      - api.example-shop.com
+      Events:  <none>
+      Issuer:
+        Name: letsencrypt-prod
+        Kind: ClusterIssuer
+        Conditions:
+          Ready: True, Reason: ACMEAccountRegistered, Message: The ACME account was registered with the ACME server
+        Events:  <none>
+      Secret:
+        Name: api-example-shop-com-tls
+      {{#if le_secret == 2}}
+        （Secret 不存在）
+      {{else}}
+        Issuer Country: US
+        Issuer Organisation: {{le_secret >= 3 ? 'DigiCert Inc' : "Let's Encrypt"}}
+        Issuer Common Name: {{le_secret >= 3 ? 'DigiCert Global G2 TLS RSA SHA256 2020 CA1' : 'R12'}}
+        Key Usage: Digital Signature, Key Encipherment
+        Extended Key Usages: Server Authentication{{le_secret >= 3 ? ', Client Authentication' : ''}}
+        Public Key Algorithm: RSA
+        Signature Algorithm: SHA256-RSA
+        Serial Number: {{le_secret == 1 ? '05f3a9c1e27b44d08a61c3e9b7d2f0a4be71' : le_secret >= 3 ? '0e9ddece1644f0b62d718bd2f356b1b5' : '04a1b6d0c9e38f7a21c55d0e9f3b8a6d1c02'}}
+      {{/if}}
+      Not Before: {{le_secret == 1 ? '2026-11-19T' + new_nb + ':12Z' : '2026-08-21T17:03:28Z'}}
+      Not After: {{le_secret == 1 ? '2027-02-17T' + new_nb + ':11Z' : '2026-11-19T17:03:27Z'}}
+      Renewal Time: {{le_secret == 1 ? '2027-01-18T' + new_nb + ':12Z' : '2026-10-20T17:03:28Z'}}
+      CertificateRequest:
+        Name: {{cr_name}}
+        Namespace: prod
+        Conditions:
+          Approved: True, Reason: cert-manager.io, Message: Certificate request has been approved by cert-manager.io
+          Ready: {{issuing ? 'False, Reason: Pending, Message: Waiting on certificate issuance from order prod/' + order_name + ': "pending"' : last_ok ? 'True, Reason: Issued, Message: Certificate fetched from issuer successfully' : 'False, Reason: Failed, Message: Failed to wait for order resource "' + order_name + '" to become ready: order is in "' + (last_fail == 1 ? 'invalid' : 'errored') + '" state:'}}
+        Events:  <none>
+      Order:
+        Name: {{order_name}}
+        State: {{order_state}}, Reason: {{issuing || last_ok || last_fail == 1 ? '' : fail_msg}}
+        Authorizations:
+          URL: https://acme-v02.api.letsencrypt.org/acme/authz/1987654321/512345678{{iss_count}}, Identifier: api.example-shop.com, Initial State: pending, Wildcard: false
+      {{#if has_ch}}
+      Challenges:
+      - Name: {{ch_name}}, Type: HTTP-01, Token: {{token}}, Key: {{token}}.Xk3v9QmRZ1aLw0oT7yHq2fPcN8sEd4uBgJ6rVhKiM5Y, State: {{ch_state}}, Reason: {{issuing ? 'Waiting for authorization for domain' : 'Error accepting authorization: ' + le_err}}, Processing: {{issuing ? 'true' : 'false'}}, Presented: {{issuing ? 'true' : 'false'}}
+      {{else}}
+      Challenges: No challenges found
+      {{/if}}
+      {{#if !issuing && !last_ok && last_fail == 1}}
+      （Let's Encrypt 来取 token 的时候拿到了 403。）
+      {{/if}}
+      {{#if !issuing && !last_ok && last_fail != 1}}
+      （被 Let's Encrypt 限流了。）
+      {{/if}}
+
+  - name: cmctl renew **
+    aliases:
+      - "kubectl cert-manager renew **"
+      - "cmctl renew"
+    help: 手动触发证书续期
+    variants:
+      - when: "!contains(input, 'api-example-shop-com') && !contains(input, '--all') && !contains(input, ' -A')"
+        output: "error: please supply one or more Certificate resource names or use the --all flag to renew all Certificate resources"
+      - when: contains(input, 'api-example-shop-com') && !contains(input, '-n') && !contains(input, 'namespace')
+        output: 'error: certificates.cert-manager.io "api-example-shop-com" not found'
+      - when: issuing
+        output: "Manually triggered issuance of Certificate prod/api-example-shop-com\n（上一次签发还没出结果，这一下等于白按。）"
+      - when: contains(input, '--all') || contains(input, ' -A')
+        tag: renew
+        output: |
+          Manually triggered issuance of Certificate prod/admin-example-shop-com
+          Manually triggered issuance of Certificate prod/api-example-shop-com
+          Manually triggered issuance of Certificate prod/m-example-shop-com
+          Manually triggered issuance of Certificate prod/www-example-shop-com
+          {{#if contains(input, ' -A') || contains(input, 'all-namespaces')}}
+          Manually triggered issuance of Certificate monitoring/grafana-example-shop-com
+          {{/if}}
+        do:
+          - set: { iss_left: 2, iss_start: minute, last_ok: false }
+            add: { iss_count: 1 }
+          - when: "!waf_block && rl_until <= minute"
+            set: { others_ok: true }
+    tag: renew
+    output: "Manually triggered issuance of Certificate prod/api-example-shop-com"
+    do:
+      - set: { iss_left: 2, iss_start: minute, last_ok: false }
+        add: { iss_count: 1 }
+
+  - name: cmctl **
+    aliases: ["kubectl cert-manager **"]
+    output: |
+      cmctl is a CLI tool that can help you manage cert-manager resources inside your cluster.
+
+      Usage:
+        cmctl [command]
+
+      Available Commands:
+        approve      Approve a CertificateRequest
+        check        Check cert-manager components
+        renew        Mark a Certificate for manual renewal
+        status       Get details on current status of cert-manager resources
+        version      Print the cert-manager CLI version and the deployed cert-manager version
+
+  - name: kubectl delete certificaterequest **
+    aliases: ["kubectl delete cr **", "kubectl delete certificaterequests **"]
+    variants:
+      - when: issuing
+        output: |
+          certificaterequest.cert-manager.io "{{cr_name}}" deleted
+          （正在进行的签发被你打断了，cert-manager 又建了一个新的。）
+        do: [{ set: { iss_left: 2, iss_start: minute }, add: { iss_count: 1 }, tag: renew }]
+    tag: renew
+    output: |
+      certificaterequest.cert-manager.io "{{cr_name}}" deleted
+      （失败的 CertificateRequest 没了，cert-manager 重新走了一遍签发流程。）
+    do:
+      - set: { iss_left: 2, iss_start: minute, last_ok: false }
+        add: { iss_count: 1 }
+
+  - name: kubectl delete certificate **
+    aliases: ["kubectl delete cert **"]
+    output: |
+      （手放在回车上停住了。删了 Certificate，ownerReference 会把 Secret 一起带走吗？你不太确定。cmctl renew 不是更稳吗？）
+
+  - name: kubectl delete order **
+    aliases: ["kubectl delete challenge **", "kubectl delete challenges **", "kubectl delete orders **"]
+    output: |
+      {{contains(input, 'challenge') ? 'challenge.acme.cert-manager.io' : 'order.acme.cert-manager.io'}} deleted
+      （删掉了一个已经失败的对象，Certificate 那边还在退避，什么都没发生。）
+
+  # ---------------------------------------------- kubectl：Secret / Ingress
+  - name: kubectl get secret ** | base64 ** | openssl x509 **
+    aliases: ["kubectl get secret ** | base64 ** | openssl x509"]
+    clue: expired
+    output: |
+      {{#if le_secret == 2}}
+      Error from server (NotFound): secrets "api-example-shop-com-tls" not found
+      {{else}}
+      subject=CN = {{le_secret >= 3 ? '*.example-shop.com' : 'api.example-shop.com'}}
+      notBefore={{le_secret == 1 ? 'Nov 19 ' + new_nb + ':12 2026 GMT' : le_secret >= 3 ? 'Mar 12 00:00:00 2026 GMT' : 'Aug 21 17:03:28 2026 GMT'}}
+      notAfter={{le_secret == 1 ? 'Feb 17 ' + new_nb + ':11 2027 GMT' : le_secret >= 3 ? 'Apr 13 23:59:59 2027 GMT' : 'Nov 19 17:03:27 2026 GMT'}}
+      {{/if}}
+
+  - name: kubectl get secret **
+    aliases: ["kubectl get secrets **", "kubectl describe secret **"]
+    output: |
+      {{#if contains(input, 'api-example-shop-com-tls')}}
+      {{#if le_secret == 2}}
+      Error from server (NotFound): secrets "api-example-shop-com-tls" not found
+      {{else}}
+      {{#if contains(input, 'yaml') || contains(input, 'json')}}
+      apiVersion: v1
+      data:
+        ca.crt: ""
+        tls.crt: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUZDakNDQS9LZ0F3SUJBZ0lTQkt...
+        tls.key: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQpNSUlFcEFJQkFBS0NBUUVBc...
+      kind: Secret
+      metadata:
+        annotations:
+          cert-manager.io/alt-names: {{le_secret >= 3 ? '"*.example-shop.com,example-shop.com"' : 'api.example-shop.com'}}
+          cert-manager.io/certificate-name: api-example-shop-com
+          cert-manager.io/common-name: {{le_secret >= 3 ? '"*.example-shop.com"' : 'api.example-shop.com'}}
+          cert-manager.io/issuer-kind: ClusterIssuer
+          cert-manager.io/issuer-name: letsencrypt-prod
+        name: api-example-shop-com-tls
+        namespace: prod
+      type: kubernetes.io/tls
+      （要看证书内容：-o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -dates）
+      {{else}}
+      NAME                       TYPE                DATA   AGE
+      api-example-shop-com-tls   kubernetes.io/tls   3      {{le_secret == 0 ? '2y41d' : le_secret == 1 ? str(max(1, minute - issued_min)) + 'm' : str(max(1, since('secret_write'))) + 'm'}}
+      {{/if}}
+      {{/if}}
+      {{else}}
+      NAME                                TYPE                                  DATA   AGE
+      admin-example-shop-com-tls          kubernetes.io/tls                     3      2y41d
+      api-example-shop-com-tls            kubernetes.io/tls                     3      2y41d
+      m-example-shop-com-tls              kubernetes.io/tls                     3      2y41d
+      www-example-shop-com-tls            kubernetes.io/tls                     3      2y41d
+      {{#if alt_secret > 0}}
+      wildcard-example-shop-com-tls       kubernetes.io/tls                     2      {{max(1, since('alt_secret'))}}m
+      {{/if}}
+      api-gateway-env                     Opaque                                12     412d
+      default-token-7xk2p                 kubernetes.io/service-account-token   3      2y41d
+      {{/if}}
+
+  - name: kubectl delete secret **
+    aliases: ["kubectl delete secrets **"]
+    variants:
+      - when: "!contains(input, 'api-example-shop-com-tls') && contains(input, 'wildcard') && alt_secret > 0"
+        output: 'secret "wildcard-example-shop-com-tls" deleted'
+        do: [{ set: { alt_secret: 0, ing_alt: false } }]
+      - when: "!contains(input, 'api-example-shop-com-tls')"
+        output: '（你想删的不是 api 那张证书的 Secret。手停住了。）'
+      - when: le_secret == 2
+        output: 'Error from server (NotFound): secrets "api-example-shop-com-tls" not found'
+    tag: delete_secret
+    output: |
+      secret "api-example-shop-com-tls" deleted
+      （cert-manager 发现 Secret 没了，立刻开始重新签发。在签出来之前，ingress-nginx 只能拿它自带的假证书顶着。）
+    do:
+      - set: { le_secret: 2, last_ok: false }
+      - when: iss_left == 0
+        set: { iss_left: 2, iss_start: minute }
+        add: { iss_count: 1 }
+
+  - name: kubectl create secret tls ** | kubectl apply **
+    aliases: ["kubectl create secret tls ** | kubectl replace **"]
+    help: 用手头的证书覆盖 Secret
+    variants:
+      - &no_key
+        when: "!contains(input, '--key')"
+        output: "error: --key must be specified"
+      - &bad_order
+        when: contains(input, 'fullchain') && bad_order
+        output: "error: failed to load key pair tls: private key does not match public key"
+      - &no_file
+        when: contains(input, 'fullchain') && !made_fullchain
+        output: "error: open fullchain.pem: no such file or directory"
+      - when: "!contains(input, 'api-example-shop-com-tls')"
+        output: "（apply 出来一个新名字的 Secret。Ingress 并没有用它。）"
+      - when: contains(input, 'fullchain')
+        tag: serve_full
+        output: |
+          Warning: resource secrets/api-example-shop-com-tls is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.
+          secret/api-example-shop-com-tls configured
+        do:
+          - set: { le_secret: 4, last_ok: false }
+            tag: secret_write
+          - when: iss_left == 0
+            set: { iss_left: 2, iss_start: minute }
+            add: { iss_count: 1 }
+    tag: serve_leaf
+    output: |
+      Warning: resource secrets/api-example-shop-com-tls is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.
+      secret/api-example-shop-com-tls configured
+    do:
+      - set: { le_secret: 3, last_ok: false }
+        tag: secret_write
+      - when: iss_left == 0
+        set: { iss_left: 2, iss_start: minute }
+        add: { iss_count: 1 }
+
+  - name: kubectl create secret tls **
+    aliases: ["kubectl -n prod create secret tls **"]
+    variants:
+      - *no_key
+      - *bad_order
+      - *no_file
+      - when: contains(input, 'api-example-shop-com-tls') && le_secret != 2
+        output: 'error: failed to create secret secrets "api-example-shop-com-tls" already exists'
+      - when: contains(input, 'api-example-shop-com-tls') && contains(input, 'fullchain')
+        tag: serve_full
+        output: "secret/api-example-shop-com-tls created"
+        do:
+          - set: { le_secret: 4 }
+            tag: secret_write
+      - when: contains(input, 'api-example-shop-com-tls')
+        tag: serve_leaf
+        output: "secret/api-example-shop-com-tls created"
+        do:
+          - set: { le_secret: 3 }
+            tag: secret_write
+      - when: "!contains(input, '-n prod') && !contains(input, '--namespace')"
+        output: "secret/{{contains(input, 'wildcard') ? 'wildcard-example-shop-com-tls' : 'tls-secret'}} created\n（建在了 default 命名空间。Ingress 在 prod。）"
+      - when: contains(input, 'fullchain')
+        output: "secret/wildcard-example-shop-com-tls created"
+        do: [{ set: { alt_secret: 2 }, tag: alt_secret }]
+    output: "secret/wildcard-example-shop-com-tls created"
+    do: [{ set: { alt_secret: 1 }, tag: alt_secret }]
+
+  - name: kubectl get ingress **
+    aliases: ["kubectl get ing **", "kubectl get ingresses **", "kubectl get ingress", "kubectl get ing"]
+    output: |
+      NAME              CLASS   HOSTS                    ADDRESS        PORTS     AGE
+      admin             nginx   admin.example-shop.com   203.0.113.80   80, 443   2y41d
+      api               nginx   api.example-shop.com     203.0.113.80   80, 443   2y41d
+      m                 nginx   m.example-shop.com       203.0.113.80   80, 443   2y41d
+      www               nginx   www.example-shop.com     203.0.113.80   80, 443   2y41d
+      {{#if issuing}}
+      cm-acme-http-solver-{{cr_sfx}}   <none>  api.example-shop.com     203.0.113.80   80        {{cr_age}}
+      {{/if}}
+
+  - name: kubectl describe ingress **
+    aliases: ["kubectl describe ing **", "kubectl get ingress api ** -o yaml", "kubectl get ing api ** -o yaml"]
+    output: |
+      Name:             api
+      Labels:           app=api-gateway
+      Namespace:        prod
+      Address:          203.0.113.80
+      Ingress Class:    nginx
+      Default backend:  <default>
+      TLS:
+        {{ing_alt ? 'wildcard-example-shop-com-tls' : 'api-example-shop-com-tls'}} terminates api.example-shop.com
+      Rules:
+        Host                  Path  Backends
+        ----                  ----  --------
+        api.example-shop.com
+                              /   api-gateway:8080 (10.20.4.31:8080,10.20.4.32:8080,10.20.5.17:8080)
+      Annotations:            cert-manager.io/cluster-issuer: letsencrypt-prod
+                              nginx.ingress.kubernetes.io/force-ssl-redirect: "{{ssl_redirect_off ? 'false' : 'true'}}"
+                              nginx.ingress.kubernetes.io/proxy-body-size: 20m
+      {{#if ssl_redirect_off}}
+                              nginx.ingress.kubernetes.io/ssl-redirect: "false"
+      {{/if}}
+      Events:                 <none>
+
+  - name: kubectl edit ingress **
+    aliases: ["kubectl edit ing **", "kubectl patch ingress **", "kubectl patch ing **"]
+    help: 改 Ingress（比如换 tls.secretName）
+    variants:
+      - when: ing_alt
+        output: |
+          （你把 spec.tls[0].secretName 改回了 api-example-shop-com-tls，:wq）
+          ingress.networking.k8s.io/api edited
+        do: [{ set: { ing_alt: false } }]
+      - when: alt_secret > 0
+        output: |
+          （你把 spec.tls[0].secretName 改成了 wildcard-example-shop-com-tls，:wq）
+          ingress.networking.k8s.io/api edited
+          （ingress-nginx 动态加载了新证书，不需要 reload。）
+        do:
+          - set: { ing_alt: true }
+          - when: alt_secret == 1
+            tag: serve_leaf
+          - when: alt_secret == 2
+            tag: serve_full
+    output: |
+      （你打开了 Ingress 的 YAML，看了一圈 spec.tls，没什么可改的，:q! 退了出来。）
+
+  - name: kubectl annotate ingress **
+    aliases: ["kubectl annotate ing **"]
+    variants:
+      - when: contains(input, 'ssl-redirect') && contains(input, 'false')
+        tag: ssl_redirect_off
+        output: |
+          ingress.networking.k8s.io/api annotated
+          （api.example-shop.com 的 80 端口不再跳 https 了。）
+        do:
+          - set: { ssl_redirect_off: true }
+          - when: rcfg_http
+            tag: plaintext
+      - when: contains(input, 'ssl-redirect') && contains(input, 'true')
+        output: "ingress.networking.k8s.io/api annotated"
+        do: [{ set: { ssl_redirect_off: false } }]
+    output: "ingress.networking.k8s.io/api annotated\n（加了个注解，什么都没变。）"
+
+  # ---------------------------------------------- kubectl：ingress-nginx 配置
+  - name: kubectl get cm ingress-nginx-controller **
+    aliases:
+      - "kubectl get configmap ingress-nginx-controller **"
+      - "kubectl describe cm ingress-nginx-controller **"
+      - "kubectl describe configmap ingress-nginx-controller **"
+      - "kubectl get cm ** ingress-nginx-controller **"
+      - "kubectl get configmap ** ingress-nginx-controller **"
+    help: 看 ingress-nginx 的全局配置
+    clue: geoblock
+    output: |
+      apiVersion: v1
+      data:
+        allow-snippet-annotations: "false"
+        enable-real-ip: "true"
+        log-format-escape-json: "false"
+        proxy-body-size: 20m
+        ssl-protocols: TLSv1.2 TLSv1.3
+        use-forwarded-headers: "false"
+        use-geoip2: "true"
+      {{#if !waf_removed}}
+        http-snippet: |
+          map $geoip2_city_country_code $deny_overseas {
+            default 1;
+            CN 0; HK 0; MO 0; TW 0;
+            "" 0;          # 内网 / 查不到的放行
+          }
+        server-snippet: |
+          # 2026-10-16 境外 IP 撞库，临时封禁境外访问 —— ella (SEC-3381)
+      {{#if waf_block}}
+          if ($deny_overseas) {
+            return 403;
+          }
+      {{else}}
+          set $geo_block $deny_overseas;
+          # ACME HTTP-01 验证服务器在境外，验证路径放行 —— oncall {{clock}} (INC-1120)
+          if ($request_uri ~ "^/\.well-known/acme-challenge/") {
+            set $geo_block 0;
+          }
+          if ($geo_block) {
+            return 403;
+          }
+      {{/if}}
+      {{/if}}
+      kind: ConfigMap
+      metadata:
+        name: ingress-nginx-controller
+        namespace: ingress-nginx
+        resourceVersion: "{{88213400 + count('edit_cm') * 17}}"
+      {{#if waf_block && !waf_removed}}
+      （server 级别的 if ... return 403 在 location 匹配之前就执行了——/.well-known/acme-challenge/ 也一样会被拦。）
+      {{/if}}
+
+  - name: kubectl get cm **
+    aliases: ["kubectl get configmap **", "kubectl get configmaps **"]
+    output: |
+      NAME                       DATA   AGE
+      {{#if contains(input, 'ingress-nginx')}}
+      ingress-nginx-controller   {{waf_removed ? 7 : 9}}      2y41d
+      kube-root-ca.crt           1      2y41d
+      {{else}}
+      api-gateway-config         6      412d
+      kube-root-ca.crt           1      2y41d
+      （-n ingress-nginx 里有 ingress-nginx 的全局配置。）
+      {{/if}}
+
+  - name: kubectl edit cm ingress-nginx-controller **
+    aliases:
+      - "kubectl edit configmap ingress-nginx-controller **"
+      - "kubectl edit cm ** ingress-nginx-controller **"
+      - "kubectl edit configmap ** ingress-nginx-controller **"
+    help: 改 ingress-nginx 的全局配置
+    duration: 1
+    variants:
+      - when: waf_removed
+        tag: edit_cm
+        output: |
+          （你把境外封禁加了回来，这次在前面给 /.well-known/acme-challenge/ 留了例外，:wq）
+          configmap/ingress-nginx-controller edited
+        do: [{ set: { waf_removed: false, waf_block: false } }]
+      - when: "!waf_block"
+        output: |
+          （例外已经在里面了。你 :q! 退了出来。）
+          Edit cancelled, no changes made.
+      - when: "!found('acme403') && !found('geoblock') && !found('ratelimit')"
+        clue: geoblock
+        output: |
+          （你打开了 ConfigMap。server-snippet 里有一段 2026-10-16 加的境外 IP 封禁，Ella 写的。）
+          （不过你还不确定它跟证书有什么关系，:q! 退了出来。）
+          Edit cancelled, no changes made.
+    tag: edit_cm
+    clue: geoblock
+    output: |
+      （你在 server-snippet 里把 return 403 改成了先判断路径：/.well-known/acme-challenge/ 放行，其他境外请求照样 403。:wq）
+      configmap/ingress-nginx-controller edited
+      （ingress-nginx 检测到配置变化，几秒后完成了 reload。）
+    do: [{ set: { waf_block: false } }]
+
+  - name: kubectl patch ** ingress-nginx-controller **
+    aliases: ["kubectl patch ** ingress-nginx-controller"]
+    variants:
+      - when: contains(input, 'acme')
+        tag: edit_cm
+        clue: geoblock
+        output: "configmap/ingress-nginx-controller patched"
+        do: [{ set: { waf_block: false, waf_removed: false } }]
+    tag: waf_removed
+    clue: geoblock
+    output: |
+      configmap/ingress-nginx-controller patched
+      （境外封禁整段没了。Let's Encrypt 进得来了——其他人也进得来了。）
+    do: [{ set: { waf_block: false, waf_removed: true } }]
+
+  - name: kubectl delete cm ingress-nginx-controller **
+    aliases: ["kubectl delete configmap ingress-nginx-controller **", "kubectl delete cm ** ingress-nginx-controller **"]
+    tag: waf_removed
+    output: |
+      configmap "ingress-nginx-controller" deleted
+      （ingress-nginx 退回了默认配置：境外封禁没了，连 TLS 协议版本、body 大小限制也一起没了。）
+    do: [{ set: { waf_block: false, waf_removed: true } }]
+
+  # ---------------------------------------------- kubectl：Pod / 日志 / 重启
+  - name: kubectl get pods **
+    aliases: ["kubectl get pod **", "kubectl get po **", "kubectl get pods", "kubectl get po"]
+    help: 看 Pod
+    output: |
+      {{#if contains(input, 'cert-manager')}}
+      NAME                                       READY   STATUS    RESTARTS   AGE
+      cert-manager-6d9f7c8b5-kq2xz               1/1     Running   0          {{did('restart_cm') ? str(since('restart_cm')) + 'm' : '47d'}}
+      cert-manager-cainjector-7b6c9d4f8-m4wnp    1/1     Running   0          47d
+      cert-manager-webhook-5f8d7b6c9-x9rtl       1/1     Running   0          47d
+      {{else}}
+      {{#if contains(input, 'ingress')}}
+      NAME                                        READY   STATUS              RESTARTS   AGE
+      ingress-nginx-controller-74c9d6b8f7-h2kqp   {{ing_down > 0 ? '0/1     ContainerCreating ' : node_bad ? '1/1     Unknown           ' : '1/1     Running           '}}  0          {{did('restart_ingress') ? str(max(1, since('restart_ingress'))) + 'm' : '13d'}}
+      ingress-nginx-controller-74c9d6b8f7-w8zjr   {{ing_down > 0 ? '0/1     ContainerCreating ' : '1/1     Running           '}}  0          {{did('restart_ingress') ? str(max(1, since('restart_ingress'))) + 'm' : '13d'}}
+      {{else}}
+      NAME                           READY   STATUS    RESTARTS   AGE
+      api-gateway-5c7d9f6b8-2kqzt    1/1     Running   0          {{did('restart_app') ? str(since('restart_app')) + 'm' : '6d'}}
+      api-gateway-5c7d9f6b8-8wjxn    1/1     Running   0          {{did('restart_app') ? str(since('restart_app')) + 'm' : '6d'}}
+      api-gateway-5c7d9f6b8-v4hpr    1/1     Running   0          {{did('restart_app') ? str(since('restart_app')) + 'm' : '6d'}}
+      order-api-7d9f8b6c4d-x7v1n     1/1     Running   0          {{did('restart_app') ? str(since('restart_app')) + 'm' : '13d'}}
+      user-api-6c8d7e9f5-m3n7q       1/1     Running   0          {{did('restart_app') ? str(since('restart_app')) + 'm' : '21d'}}
+      pay-callback-6b8f9d7c5-q2w9e   1/1     Running   0          {{did('restart_app') ? str(since('restart_app')) + 'm' : '21d'}}
+      {{#if issuing}}
+      cm-acme-http-solver-{{cr_sfx}}       1/1     Running   0          {{cr_age}}
+      {{/if}}
+      {{/if}}
+      {{/if}}
+
+  - name: kubectl get nodes **
+    aliases: ["kubectl get node **", "kubectl get nodes", "kubectl get no"]
+    output: |
+      NAME                  STATUS     ROLES           AGE    VERSION
+      prod-k8s-ingress-01   {{node_bad ? 'NotReady' : 'Ready   '}}   <none>          2y41d  v1.30.6
+      prod-k8s-ingress-02   Ready      <none>          2y41d  v1.30.6
+      prod-k8s-master-01    Ready      control-plane   2y41d  v1.30.6
+      prod-k8s-worker-01    Ready      <none>          2y41d  v1.30.6
+      prod-k8s-worker-02    Ready      <none>          2y41d  v1.30.6
+      prod-k8s-worker-03    Ready      <none>          412d   v1.30.6
+
+  - name: kubectl logs ** cert-manager **
+    aliases: ["kubectl logs ** cert-manager", "kubectl logs cert-manager**", "kubectl logs ** deploy/cert-manager **", "kubectl logs ** cert-manager-6d9f7c8b5-kq2xz **"]
+    help: 看 cert-manager 日志
+    clue: acme403
+    output: |
+      （日志很长，你往上翻了翻。）
+      I1118 19:41:07.512088       1 trigger_controller.go:223] "Certificate must be re-issued" logger="cert-manager.certificates-trigger" key="prod/api-example-shop-com" reason="Renewing" message="Renewing certificate as renewal was scheduled at 2026-10-20 17:03:28 +0000 UTC"
+      I1118 19:41:08.031577       1 conditions.go:263] "Setting lastTransitionTime for CertificateRequest condition" logger="cert-manager.certificaterequests-approver" condition="Approved" lastTransitionTime="2026-11-18 19:41:08.031570 +0000 UTC m=+4061206.1"
+      I1118 19:41:08.902114       1 pod.go:71] "creating HTTP01 challenge solver pod" logger="cert-manager.challenges.http01" resource_name="api-example-shop-com-9qhzt-2861945517-3402186155" type="HTTP-01" dnsName="api.example-shop.com"
+      I1118 19:41:10.441205       1 sync.go:213] "propagation check succeeded" logger="cert-manager.challenges" resource_name="api-example-shop-com-9qhzt-2861945517-3402186155" dnsName="api.example-shop.com" type="HTTP-01"
+      I1118 19:41:10.443890       1 sync.go:356] "accepting challenge with ACME server" logger="cert-manager.challenges" resource_name="api-example-shop-com-9qhzt-2861945517-3402186155" dnsName="api.example-shop.com"
+      E1118 19:41:12.140661       1 sync.go:398] "error waiting for authorization" err="acme: authorization error for api.example-shop.com: 403 urn:ietf:params:acme:error:unauthorized: 203.0.113.80: Invalid response from http://api.example-shop.com/.well-known/acme-challenge/hQ1xV7c0dN2pR8sYk3mWfT9aLzE4bJ6uG5o1000: 403" logger="cert-manager.challenges" resource_name="api-example-shop-com-9qhzt-2861945517-3402186155"
+      E1118 19:41:14.003117       1 sync.go:141] "Order has failed" logger="cert-manager.orders" resource_name="api-example-shop-com-9qhzt-2861945517" state="invalid"
+      I1118 19:41:14.022188       1 trigger_controller.go:186] "Backing off from issuance due to previously failed issuance(s). Issuance will next be attempted at 2026-11-20 03:41:14 +0000 UTC" logger="cert-manager.certificates-trigger" key="prod/api-example-shop-com"
+      I1119 05:12:44.381920       1 trigger_controller.go:186] "Backing off from issuance due to previously failed issuance(s). Issuance will next be attempted at 2026-11-20 17:12:44 +0000 UTC" logger="cert-manager.certificates-trigger" key="prod/www-example-shop-com"
+      I1119 17:03:27.000418       1 readiness_controller.go:174] "Certificate has expired" logger="cert-manager.certificates-readiness" key="prod/api-example-shop-com"
+      {{#if iss_count > 0}}
+      I1119 {{utc_start}}:02.114820       1 trigger_controller.go:223] "Certificate must be re-issued" logger="cert-manager.certificates-trigger" key="prod/api-example-shop-com" reason="{{did('renew') ? 'ManuallyTriggered' : 'DoesNotExist'}}"
+      {{#if issuing}}
+      I1119 {{utc_start}}:04.902114       1 pod.go:71] "creating HTTP01 challenge solver pod" logger="cert-manager.challenges.http01" resource_name="{{ch_name}}" type="HTTP-01" dnsName="api.example-shop.com"
+      I1119 {{utc_start}}:06.441205       1 sync.go:213] "propagation check succeeded" logger="cert-manager.challenges" resource_name="{{ch_name}}" dnsName="api.example-shop.com" type="HTTP-01"
+      {{else}}
+      {{#if last_ok}}
+      I1119 {{hhmm(1032 + issued_min)}}:06.441205       1 sync.go:213] "propagation check succeeded" logger="cert-manager.challenges" resource_name="{{ch_name}}" dnsName="api.example-shop.com" type="HTTP-01"
+      I1119 {{hhmm(1032 + issued_min)}}:09.812004       1 sync.go:376] "Challenge has been successfully completed" logger="cert-manager.challenges" resource_name="{{ch_name}}"
+      I1119 {{hhmm(1032 + issued_min)}}:11.320918       1 issuing_controller.go:208] "Issued certificate" logger="cert-manager.certificates-issuing" key="prod/api-example-shop-com" secret="api-example-shop-com-tls"
+      {{else}}
+      {{#if last_fail == 1}}
+      I1119 {{utc_fail}}:06.441205       1 sync.go:213] "propagation check succeeded" logger="cert-manager.challenges" resource_name="{{ch_name}}" dnsName="api.example-shop.com" type="HTTP-01"
+      E1119 {{utc_fail}}:09.140661       1 sync.go:398] "error waiting for authorization" err="{{le_err}}" logger="cert-manager.challenges" resource_name="{{ch_name}}"
+      {{else}}
+      E1119 {{utc_fail}}:03.551203       1 sync.go:102] "Failed to create Order resource due to bad request, marking Order as failed" err="{{rl_err}}" logger="cert-manager.orders" resource_name="{{order_name}}"
+      {{/if}}
+      I1119 {{utc_fail}}:14.022188       1 trigger_controller.go:186] "Backing off from issuance due to previously failed issuance(s). Issuance will next be attempted at 2026-11-{{next_day}} {{next_hhmm}}:14 +0000 UTC" logger="cert-manager.certificates-trigger" key="prod/api-example-shop-com"
+      {{/if}}
+      {{/if}}
+      {{/if}}
+      {{#if iss_count == 0}}
+      （「propagation check succeeded」—— cert-manager 自检的时候是能访问到 token 的；可 Let's Encrypt 来取的时候是 403。）
+      {{/if}}
+
+  - name: kubectl logs ** ingress-nginx **
+    aliases:
+      - "kubectl logs ** ingress-nginx"
+      - "kubectl logs ingress-nginx**"
+      - "kubectl logs ** ingress-nginx-controller* **"
+      - "kubectl logs ** deploy/ingress-nginx-controller **"
+    help: 看 ingress-nginx 访问日志
+    variants:
+      - when: ing_down > 0
+        output: 'Error from server (BadRequest): container "controller" in pod "ingress-nginx-controller-74c9d6b8f7-h2kqp" is waiting to start: ContainerCreating'
+    clue: geoblock
+    output: |
+      （日志很长，你往上翻了翻。）
+      18.237.41.12 - - [19/Nov/2026:03:41:10 +0800] "GET /.well-known/acme-challenge/hQ1xV7c0dN2pR8sYk3mWfT9aLzE4bJ6uG5o1000 HTTP/1.1" 403 146 "-" "Mozilla/5.0 (compatible; Let's Encrypt validation server; +https://www.letsencrypt.org)" 287 0.000 [-] [] - - - - 4c1f0e2b9d7a6e5f3b2a1c0d9e8f7a6b
+      3.67.201.88 - - [19/Nov/2026:03:41:10 +0800] "GET /.well-known/acme-challenge/hQ1xV7c0dN2pR8sYk3mWfT9aLzE4bJ6uG5o1000 HTTP/1.1" 403 146 "-" "Mozilla/5.0 (compatible; Let's Encrypt validation server; +https://www.letsencrypt.org)" 287 0.000 [-] [] - - - - 7d2e1f0a9c8b7a6d5e4f3a2b1c0d9e8f
+      10.20.0.11 - - [19/Nov/2026:03:41:10 +0800] "GET /.well-known/acme-challenge/hQ1xV7c0dN2pR8sYk3mWfT9aLzE4bJ6uG5o1000 HTTP/1.1" 200 87 "-" "cert-manager-challenges/v1.16.2 (linux/amd64) cert-manager/a3f9c1e2b" 276 0.002 [prod-cm-acme-http-solver-9qhzt-8089] [] 10.20.5.44:8089 87 0.002 200 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d
+      {{#if iss_count > 0 && (issuing || !last_ok && last_fail == 1 || last_ok)}}
+      10.20.0.11 - - [20/Nov/2026:{{hhmm(72 + iss_start)}}:06 +0800] "GET /.well-known/acme-challenge/{{token}} HTTP/1.1" 200 87 "-" "cert-manager-challenges/v1.16.2 (linux/amd64) cert-manager/a3f9c1e2b" 276 0.002 [prod-cm-acme-http-solver-{{cr_sfx}}-8089] [] 10.20.5.44:8089 87 0.002 200 9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b
+      {{#if !issuing}}
+      18.237.41.12 - - [20/Nov/2026:{{hhmm(72 + iss_start)}}:08 +0800] "GET /.well-known/acme-challenge/{{token}} HTTP/1.1" {{last_ok ? '200 87' : '403 146'}} "-" "Mozilla/5.0 (compatible; Let's Encrypt validation server; +https://www.letsencrypt.org)" 287 {{last_ok ? '0.002 [prod-cm-acme-http-solver-' + cr_sfx + '-8089] [] 10.20.5.44:8089 87 0.002 200' : '0.000 [-] [] - - - -'}} 2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e
+      3.67.201.88 - - [20/Nov/2026:{{hhmm(72 + iss_start)}}:08 +0800] "GET /.well-known/acme-challenge/{{token}} HTTP/1.1" {{last_ok ? '200 87' : '403 146'}} "-" "Mozilla/5.0 (compatible; Let's Encrypt validation server; +https://www.letsencrypt.org)" 287 {{last_ok ? '0.002 [prod-cm-acme-http-solver-' + cr_sfx + '-8089] [] 10.20.5.44:8089 87 0.002 200' : '0.000 [-] [] - - - -'}} 5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
+      {{/if}}
+      {{/if}}
+      {{#if waf_removed}}
+      185.220.101.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "POST /api/v2/user/login HTTP/1.1" {{chance(0.03) ? 200 : 401}} 61 "-" "okhttp/4.9.3" 211 0.041 [prod-api-gateway-8080] [] 10.20.4.31:8080 61 0.041 401 3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f
+      45.141.84.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "POST /api/v2/user/login HTTP/1.1" 401 61 "-" "okhttp/4.9.3" 211 0.038 [prod-api-gateway-8080] [] 10.20.4.32:8080 61 0.038 401 4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a
+      {{/if}}
+      {{#if cert_bad || leaf_only}}
+      223.104.63.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "GET /api/v2/home/feed?page=1 HTTP/2.0" 200 18234 "-" "ExampleShop/7.1.3 (Android 8.1.0; okhttp/3.12.1)" 512 0.043 [prod-api-gateway-8080] [] 10.20.4.31:8080 18234 0.043 200 6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c
+      {{#if leaf_only}}
+      117.136.12.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "GET /api/v2/cart HTTP/2.0" 200 3311 "-" "ExampleShop/8.14.0 (iPhone; iOS 19.1; Scale/3.00)" 398 0.021 [prod-api-gateway-8080] [] 10.20.4.32:8080 3311 0.021 200 7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d
+      {{/if}}
+      120.229.7.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "POST /api/v2/order/submit HTTP/2.0" 200 412 "-" "ExampleShop/7.0.9 (Android 7.1.2; okhttp/3.12.1)" 1290 0.118 [prod-api-gateway-8080] [] 10.20.5.17:8080 412 0.118 200 8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e
+      （现在还能进来的请求，几乎全是 ExampleShop/7.x 的老安卓客户端{{leaf_only ? '和 iPhone' : ''}}。）
+      {{else}}
+      117.136.12.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "GET /api/v2/cart HTTP/2.0" 200 3311 "-" "ExampleShop/8.14.0 (iPhone; iOS 19.1; Scale/3.00)" 398 0.021 [prod-api-gateway-8080] [] 10.20.4.32:8080 3311 0.021 200 7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d
+      223.104.63.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "GET /api/v2/home/feed?page=1 HTTP/2.0" 200 18234 "-" "ExampleShop/8.14.2 (Android 16; okhttp/4.12.0)" 512 0.043 [prod-api-gateway-8080] [] 10.20.4.31:8080 18234 0.043 200 6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c
+      39.144.28.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "POST /api/v2/order/submit HTTP/2.0" 200 412 "-" "Mozilla/5.0 (iPhone; CPU iPhone OS 19_1 like Mac OS X) MicroMessenger/8.0.61 miniProgram" 1290 0.118 [prod-api-gateway-8080] [] 10.20.5.17:8080 412 0.118 200 8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e
+      101.89.45.{{rand_int(2, 250)}} - - [20/Nov/2026:{{clock}}:{{zpad(rand_int(10, 59), 2)}} +0800] "POST /pay/notify HTTP/1.1" 200 7 "-" "Apache-HttpClient/4.5.14 (Java/17.0.12)" 1873 0.034 [prod-pay-callback-8080] [] 10.20.5.21:8080 7 0.034 200 9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f
+      {{/if}}
+      {{#if waf_block && !waf_removed}}
+      （Let's Encrypt 的验证请求（18.237.x、3.67.x）全是 403，upstream 是「-」——根本没转给后端，是 nginx 自己回的。cert-manager 的自检从 10.20.0.11 进来，是 200。）
+      {{/if}}
+
+  - name: kubectl logs **
+    aliases: ["kubectl logs"]
+    variants:
+      - when: contains(input, 'pay-callback')
+        output: |
+          {{clock}}:12.402 INFO  [http-nio-8080-exec-4] c.e.pay.NotifyController : /pay/notify 已经 {{f_cb > 0.5 ? str(minute + 9) + ' 分钟没有收到渠道回调了' : '收到渠道回调，正在补处理积压订单'}}
+          {{clock}}:12.977 INFO  [scheduler-1] c.e.pay.OrderTimeoutJob : 本轮关闭超时未支付订单 {{rand_int(3, 9)}} 单
+    output: |
+      {{clock}}:02.118 INFO  [http-nio-8080-exec-3] c.e.gw.AccessLog : GET /api/v2/home/feed 200 41ms
+      {{clock}}:02.390 INFO  [http-nio-8080-exec-9] c.e.gw.AccessLog : POST /api/v2/cart/add 200 6ms
+      （后端很健康，只是请求少得可怜。握手失败的请求根本到不了这里。）
+
+  - name: kubectl get events **
+    aliases: ["kubectl get events", "kubectl get ev **", "kubectl events **"]
+    clue: renew_failed
+    output: |
+      LAST SEEN   TYPE      REASON      OBJECT                                         MESSAGE
+      {{#if iss_count > 0}}
+      {{max(1, minute - iss_start)}}m          Normal    Issuing     certificate/api-example-shop-com               {{did('renew') ? 'Issuance manually triggered' : 'Issuing certificate as Secret does not exist'}}
+      {{/if}}
+      {{#if last_ok && !issuing}}
+      {{max(1, minute - issued_min)}}m          Normal    Issuing     certificate/api-example-shop-com               The certificate has been successfully issued
+      {{/if}}
+      {{#if !last_ok && !issuing}}
+      {{iss_count == 0 ? '21h' : str(max(1, minute - fail_at)) + 'm'}}         Warning   Failed      challenge/{{ch_name}}   Accepting challenge authorization failed: {{fail_msg}}
+      {{/if}}
+      {{minute + 9}}m         Warning   Expired     certificate/api-example-shop-com               Certificate expired on Thu, 19 Nov 2026 17:03:27 UTC
+
+  - name: kubectl rollout restart ** ingress-nginx**
+    aliases: ["kubectl rollout restart ** ingress-nginx", "kubectl delete pod ** -n ingress-nginx **", "kubectl delete pods ** -n ingress-nginx **", "kubectl -n ingress-nginx rollout restart **"]
+    help: 重启 ingress
+    tag: restart_ingress
+    output: |
+      deployment.apps/ingress-nginx-controller restarted
+      （两个 controller 被同时拉起来——PDB 没配，maxUnavailable 是 50%……一个都没剩。）
+      （新 Pod 从同一个 Secret 读到的，还是同一张过期证书。）
+    do: [{ set: { ing_down: 2 }, add: { loss: 6000 } }]
+
+  - name: kubectl rollout restart ** cert-manager **
+    aliases: ["kubectl rollout restart ** cert-manager", "kubectl delete pod ** -n cert-manager **", "kubectl -n cert-manager rollout restart **"]
+    tag: restart_cm
+    output: |
+      deployment.apps/cert-manager restarted
+      （cert-manager 重启了。它读了一下 Certificate 的 lastFailureTime，决定继续退避。）
+
+  - name: kubectl rollout restart **
+    aliases:
+      - "kubectl delete pod --all **"
+      - "kubectl delete pods --all **"
+      - "kubectl delete pod **"
+      - "kubectl delete pods **"
+    tag: restart_app
+    output: |
+      deployment.apps/api-gateway restarted
+      deployment.apps/order-api restarted
+      deployment.apps/user-api restarted
+      deployment.apps/pay-callback restarted
+      （Pod 一个个重建。TLS 是在 ingress 上终结的，后端 Pod 根本不知道证书是什么。）
+    do: [{ set: { restart_left: 3 }, add: { loss: 3000 } }]
+
+  - name: kubectl apply -f infra/monitoring/alertmanager.yaml **
+    aliases: ["kubectl apply -f infra/monitoring/alertmanager.yaml", "kubectl apply ** -f infra/monitoring/alertmanager.yaml **"]
+    variants:
+      - when: "!alert_pending"
+        output: "secret/alertmanager-main unchanged"
+    tag: alert_fix
+    output: |
+      secret/alertmanager-main configured
+      （Alertmanager 重新加载了配置。CertManager 开头的告警现在会打到值班电话上了。）
+    do: [{ set: { alert_fixed: true, alert_pending: false } }]
+
+  - name: kubectl apply **
+    output: "error: the path \"{{input}}\" does not exist\n（你想 apply 什么？）"
+
+  - name: kubectl version **
+    aliases: ["kubectl version"]
+    output: |
+      Client Version: v1.30.6
+      Kustomize Version: v5.0.4-0.20230601165947-6ce0bf390ce3
+      Server Version: v1.30.6
+
+  - name: kubectl
+    output: |
+      kubectl controls the Kubernetes cluster manager.
+
+       Find more information at: https://kubernetes.io/docs/reference/kubectl/
+      （你的 kubeconfig 默认命名空间是 prod。证书相关：kubectl get certificate,certificaterequest,order,challenge -n prod）
+
+  # ---------------------------------------------- 告警
+  - name: amtool alert query **
+    aliases: ["amtool alert query", "amtool alert", "amtool alert **", "amtool -o extended alert **"]
+    help: 看正在响的告警
+    clue: alert_route
+    output: |
+      Alertname                    Starts At                Summary                                                              State
+      CertManagerCertNotReady      2026-10-21 01:13:41 CST  证书 prod/api-example-shop-com 未就绪                                  active
+      CertManagerCertNotReady      2026-10-27 09:02:10 CST  证书 prod/m-example-shop-com 未就绪                                    active
+      CertManagerCertNotReady      2026-11-02 14:20:55 CST  证书 prod/www-example-shop-com 未就绪                                  active
+      CertManagerCertExpirySoon    2026-11-06 01:03:41 CST  证书 prod/api-example-shop-com 将在 14 天内过期                         active
+      CertManagerCertExpirySoon    2026-11-09 05:40:10 CST  证书 prod/m-example-shop-com 将在 14 天内过期                           active
+      CertManagerCertExpirySoon    2026-11-14 17:12:45 CST  证书 prod/www-example-shop-com 将在 14 天内过期                         active
+      {{#if !alert_fixed}}
+      BlackboxSSLCertExpired       2026-11-20 01:04:12 CST  https://api.example-shop.com 证书已过期                                 active
+      {{/if}}
+      （CertManagerCertNotReady 从 10 月 21 日就开始响了。响了一个月。）
+
+  - name: amtool config routes **
+    aliases: ["amtool config routes", "amtool config **", "amtool config"]
+    clue: alert_route
+    output: |
+      Routing tree:
+      └── default-route  receiver: oncall-webhook
+          ├── {severity="critical"}  continue: true  receiver: oncall-phone
+          ├── {alertname=~"Blackbox.*"}  receiver: oncall-phone
+          ├── {alertname=~"{{alert_fixed ? 'KubeJob.*|Kube.*Quota.*' : 'CertManager.*|KubeJob.*|Kube.*Quota.*'}}"}  receiver: email-ops
+          {{#if alert_fixed}}
+          ├── {alertname=~"CertManager.*"}  receiver: oncall-webhook
+          {{/if}}
+          └── {team="data"}  receiver: data-webhook
+      （{{alert_fixed ? 'CertManager 的告警现在走值班 webhook 了。' : 'CertManager.* 被路由到了 email-ops。'}}）
+
+  - name: cat infra/monitoring/alertmanager.yaml
+    aliases: ["less infra/monitoring/alertmanager.yaml", "more infra/monitoring/alertmanager.yaml", "grep ** infra/monitoring/alertmanager.yaml"]
+    clue: alert_route
+    output: |
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: alertmanager-main
+        namespace: monitoring
+      stringData:
+        alertmanager.yaml: |
+          route:
+            receiver: oncall-webhook
+            group_by: [alertname, namespace]
+            routes:
+              - matchers: [severity="critical"]
+                receiver: oncall-phone
+                continue: true
+              - matchers: [alertname=~"Blackbox.*"]
+                receiver: oncall-phone
+      {{#if alert_fixed || alert_pending}}
+              - matchers: [alertname=~"KubeJob.*|Kube.*Quota.*"]
+                receiver: email-ops
+              - matchers: [alertname=~"CertManager.*"]
+                receiver: oncall-webhook      # INC-1120：证书告警必须有人看
+      {{else}}
+              # 低优先级的告警别吵值班，发邮件就行 —— 2023-08
+              - matchers: [alertname=~"CertManager.*|KubeJob.*|Kube.*Quota.*"]
+                receiver: email-ops
+      {{/if}}
+          receivers:
+            - name: oncall-phone
+              webhook_configs: [{ url: "http://oncall-bridge.monitoring:8080/phone" }]
+            - name: oncall-webhook
+              webhook_configs: [{ url: "http://oncall-bridge.monitoring:8080/im" }]
+            - name: email-ops
+              email_configs: [{ to: "ops-alerts@example-shop.com" }]   # 邮件组，成员 14 人，3 人已离职
+
+  - name: vim infra/monitoring/alertmanager.yaml
+    aliases: ["vi infra/monitoring/alertmanager.yaml", "nano infra/monitoring/alertmanager.yaml"]
+    help: 改告警路由
+    clue: alert_route
+    variants:
+      - when: alert_fixed || alert_pending
+        output: "（已经改过了。:q）"
+    output: |
+      （你把 CertManager.* 从 email-ops 那条路由里拿出来，单独路由到了 oncall-webhook，:wq）
+      （记得 kubectl apply -f infra/monitoring/alertmanager.yaml）
+    do: [{ set: { alert_pending: true } }]
+
+  - name: amtool **
+    output: |
+      usage: amtool [<flags>] <command> [<args> ...]
+
+      Commands:
+        alert query     View and search through current alerts
+        silence add     Add a new silence
+        config routes   Print routing tree
+
+  # ---------------------------------------------- 远程配置中心
+  - name: rcfg get **
+    aliases: ["rcfg get", "rcfg ls **", "rcfg list **"]
+    help: 看客户端远程配置
+    clue: trustall
+    output: |
+      namespace: app.network    (release {{did('rcfg_set') ? '20261120 by oncall' : '20261014-1532 by kevin.liu'}})
+      KEY                    VALUE
+      api_base               {{rcfg_http ? 'http://api.example-shop.com' : 'https://api.example-shop.com'}}
+      tls_verify             {{tls_off ? 'false' : 'true'}}             # 8.3.0+ 生效；7.x 客户端没有这个开关（7.x 写死了信任所有证书 TODO 删掉）
+      cert_pinning           false
+      timeout_ms             15000
+      min_android_version    7.0.0
+      min_ios_version        8.0.0
+
+  - name: rcfg set **
+    aliases: ["rcfg update **", "rcfg put **"]
+    variants:
+      - when: contains(input, 'tls_verify') && contains(input, 'false')
+        tag: tls_off
+        output: |
+          app.network.tls_verify: true -> false
+          released: 20261120-{{pad(str(72 + minute), 4)}} (gray: 100%)
+          （安卓 8.3+ 客户端下次启动或 30 分钟轮询时生效。iOS 走的是系统 ATS，这个开关管不了。）
+        do: [{ set: { tls_off: true }, tag: rcfg_set }]
+      - when: contains(input, 'tls_verify') && contains(input, 'true')
+        output: |
+          app.network.tls_verify: {{tls_off ? 'false' : 'true'}} -> true
+          released: 20261120-{{pad(str(72 + minute), 4)}} (gray: 100%)
+        do: [{ set: { tls_off: false }, tag: rcfg_set }]
+      - when: contains(input, 'api_base') && contains(input, 'http://')
+        tag: rcfg_http
+        output: |
+          app.network.api_base: https://api.example-shop.com -> http://api.example-shop.com
+          released: 20261120-{{pad(str(72 + minute), 4)}} (gray: 100%)
+          （客户端下次启动或 30 分钟轮询时生效。）
+        do:
+          - set: { rcfg_http: true }
+            tag: rcfg_set
+          - when: ssl_redirect_off
+            tag: plaintext
+      - when: contains(input, 'api_base') && contains(input, 'https://')
+        output: |
+          app.network.api_base: {{rcfg_http ? 'http' : 'https'}}://api.example-shop.com -> https://api.example-shop.com
+          released: 20261120-{{pad(str(72 + minute), 4)}} (gray: 100%)
+        do: [{ set: { rcfg_http: false }, tag: rcfg_set }]
+    output: |
+      Error: key not found or value invalid
+      usage: rcfg set <namespace>.<key> <value>
+
+  - name: rcfg **
+    aliases: [rcfg]
+    output: |
+      rcfg - 远程配置中心 CLI v2.3.1
+      usage:
+        rcfg get <namespace>              查看配置（比如 app.network）
+        rcfg set <namespace>.<key> <val>  修改并全量发布
+        rcfg history <namespace>          发布历史
+
+  # ---------------------------------------------- 时间相关（跳板机上）
+  - name: date -s **
+    aliases: ["date --set **", "timedatectl set-time **", "date {x}"]
+    args: { x: {} }
+    context: jump
+    tag: clock_try
+    output: |
+      Wed Nov 18 {{clock}}:00 CST 2026
+      （跳板机的时间改了。用户手机上的时间可没改——证书是在用户的手机上校验的。）
+      （chronyd 几秒后又把它掰了回来。）
+
+  # ---------------------------------------------- 登录别的机器
+  - name: ssh prod-k8s-ingress-01
+    aliases: ["ssh * prod-k8s-ingress-01", "ssh *@prod-k8s-ingress-01", "ssh 10.20.0.11", "ssh prod-k8s-ingress-02", "ssh 10.20.0.12"]
+    help: 登录 ingress 节点
+    enter: node
+    output: "Last login: Mon Nov 16 10:42:07 2026 from 10.20.0.5"
+
+  - name: ssh probe-sg-01
+    aliases: ["ssh * probe-sg-01", "ssh *@probe-sg-01", "ssh 47.88.10.25"]
+    help: 登录新加坡拨测机
+    enter: probe
+    output: |
+      Last login: Wed Oct 28 16:20:11 2026 from 10.20.0.5
+      （这台机器在新加坡，从这里出去的 IP 是境外的。）
+
+  - name: ssh prod-k8s-master-01
+    aliases: ["ssh prod-k8s-worker*", "ssh 10.20.0.21"]
+    output: |
+      Last login: Fri Oct 30 15:01:44 2026 from 10.20.0.5
+      （你看了看，觉得这台机器上没什么好查的，又退了出来。kubectl 在跳板机上就能用。）
+
+  - name: ssh {host}
+    args: { host: {} }
+    output: "ssh: Could not resolve hostname {{host}}: Name or service not known"
+
+  # ======================================================== ingress 节点
+  - name: date -s **
+    aliases: ["date --set **", "timedatectl set-time **", "date {x}", "hwclock --set **"]
+    args: { x: {} }
+    context: node
+    help: 改系统时间
+    variants:
+      - when: contains(input, '20 ') || contains(input, '11-20') || contains(input, '1120')
+        output: "Fri Nov 20 {{clock}}:00 CST 2026"
+        do: [{ set: { clock_bad: false, node_bad: false } }]
+    tag: clock_change
+    output: |
+      Wed Nov 18 {{clock}}:00 CST 2026
+      （prod-k8s-ingress-01 的时间回到了前天。）
+    do: [{ set: { clock_bad: true } }]
+
+  - name: timedatectl
+    aliases: [timedatectl status]
+    context: node
+    output: |2
+                     Local time: {{clock_bad ? 'Wed 2026-11-18' : 'Fri 2026-11-20'}} {{clock}}:41 CST
+                 Universal time: {{clock_bad ? 'Tue 2026-11-17' : 'Thu 2026-11-19'}} {{utc_now}}:41 UTC
+                       RTC time: {{clock_bad ? 'Tue 2026-11-17' : 'Thu 2026-11-19'}} {{utc_now}}:41
+                      Time zone: Asia/Shanghai (CST, +0800)
+      System clock synchronized: {{clock_bad ? 'no' : 'yes'}}
+                    NTP service: active
+                RTC in local TZ: no
+
+  - name: chronyc tracking
+    aliases: ["chronyc sources **", "chronyc sources"]
+    context: node
+    output: |
+      Reference ID    : 64640001 (ntp.cloud.internal)
+      Stratum         : 3
+      System time     : {{clock_bad ? '172800.002118 seconds slow of NTP time' : '0.000012118 seconds fast of NTP time'}}
+      Last offset     : {{clock_bad ? '-172800.002118 seconds' : '+0.000008914 seconds'}}
+      Leap status     : Normal
+      {{#if clock_bad}}
+      （差了整整 48 小时。chrony.conf 里是 makestep 1.0 3：只有启动后前 3 次同步才会跳变，现在它只会一点点慢慢追——追完要几个月。）
+      {{/if}}
+
+  - name: chronyc makestep
+    aliases: ["systemctl restart chronyd", "systemctl restart chrony", "hwclock --hctosys", "hwclock -s", "timedatectl set-ntp true", "service chronyd restart"]
+    context: node
+    variants:
+      - when: "!clock_bad"
+        output: "200 OK"
+    tag: clock_fix
+    output: |
+      200 OK
+      （时间跳回了 Fri Nov 20 {{clock}}。kubelet 的心跳恢复正常，节点马上会重新 Ready。）
+    do: [{ set: { clock_bad: false, node_bad: false } }]
+
+  - name: cat /etc/chrony/chrony.conf
+    aliases: ["cat /etc/chrony.conf", "grep ** /etc/chrony/chrony.conf", "grep ** /etc/chrony.conf"]
+    context: node
+    output: |
+      server ntp.cloud.internal iburst
+      driftfile /var/lib/chrony/drift
+      makestep 1.0 3
+      rtcsync
+      logdir /var/log/chrony
+
+  - name: systemctl status kubelet
+    aliases: ["systemctl status kubelet **"]
+    context: node
+    output: |
+      ● kubelet.service - kubelet: The Kubernetes Node Agent
+           Loaded: loaded (/usr/lib/systemd/system/kubelet.service; enabled; preset: disabled)
+           Active: active (running) since Fri 2026-11-06 10:42:07 CST; 2 weeks 0 days ago
+         Main PID: 1288 (kubelet)
+      {{#if clock_bad}}
+      Nov 18 {{clock}}:12 prod-k8s-ingress-01 kubelet[1288]: E1118 {{utc_now}}:12.118 kubelet_node_status.go:549] "Error updating node status, will retry" err="error getting node \"prod-k8s-ingress-01\": Get \"https://10.20.0.21:6443/api/v1/nodes/prod-k8s-ingress-01\": tls: failed to verify certificate: x509: certificate has expired or is not yet valid: current time 2026-11-17T{{utc_now}}:12Z is before 2026-11-18T02:10:44Z"
+      （节点时间改回前天，连 apiserver 的证书都「还没生效」了。）
+      {{/if}}
+
+  - name: journalctl **
+    aliases: ["journalctl", "dmesg", "dmesg **"]
+    context: node
+    output: |
+      {{#if clock_bad}}
+      Nov 18 {{clock}}:12 prod-k8s-ingress-01 kubelet[1288]: E1118 {{utc_now}}:12.118 kubelet_node_status.go:549] "Error updating node status, will retry" err="... x509: certificate has expired or is not yet valid: current time 2026-11-17T{{utc_now}}:12Z is before 2026-11-18T02:10:44Z"
+      Nov 18 {{clock}}:13 prod-k8s-ingress-01 kubelet[1288]: E1118 {{utc_now}}:13.401 kubelet.go:2901] "Container runtime network not ready" ...
+      {{else}}
+      Nov 20 {{clock}}:02 prod-k8s-ingress-01 kubelet[1288]: I1119 {{utc_now}}:02.118 kubelet_getters.go:218] "Pod status updated" pod="ingress-nginx/ingress-nginx-controller-74c9d6b8f7-h2kqp" status="Running"
+      （节点上没什么异常。）
+      {{/if}}
+
+  - name: top
+    aliases: ["htop", "top **"]
+    context: node
+    output: |
+      top - {{clock}}:41 up 14 days,  load average: 0.31, 0.28, 0.30
+      Tasks: 188 total,   1 running, 187 sleeping
+      %Cpu(s):  2.1 us,  0.9 sy,  0.0 ni, 96.8 id,  0.1 wa
+      MiB Mem :  15731.2 total,   9120.4 free,   3418.7 used,   3192.1 buff/cache
+
+        PID USER      PR  NI    VIRT    RES  %CPU %MEM     TIME+ COMMAND
+       4021 www-data  20   0  712.4m 248.1m   1.7   1.6  41:22.17 nginx
+       1288 root      20   0 2163.0m 121.4m   0.7   0.8 108:12.40 kubelet
+       3977 www-data  20   0 1311.8m  98.2m   0.3   0.6  12:07.92 nginx-ingress-c
+      （CPU 几乎是空的。握手失败的请求花不了什么力气。）
+
+  - name: df -h
+    aliases: ["df", "df **", "free", "free **", "uptime"]
+    context: node
+    output: |
+      {{#if contains(input, 'df')}}
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/vda1        99G   31G   64G  33% /
+      {{else}}
+      {{#if contains(input, 'free')}}
+                    total        used        free      shared  buff/cache   available
+      Mem:            15Gi       3.3Gi       8.9Gi        18Mi       3.1Gi        12Gi
+      Swap:             0B          0B          0B
+      {{else}}
+       {{clock}}:41 up 14 days,  2:00,  1 user,  load average: 0.31, 0.28, 0.30
+      {{/if}}
+      {{/if}}
+
+  - name: kubectl **
+    aliases: [kubectl]
+    context: node
+    output: |
+      E1120 {{clock}}:05.118201   88213 memcache.go:265] couldn't get current server API group list: Get "http://localhost:8080/api?timeout=32s": dial tcp 127.0.0.1:8080: connect: connection refused
+      The connection to the server localhost:8080 was refused - did you specify the right host or port?
+      （节点上没有 kubeconfig。kubectl 在跳板机上用。）
+
+  # ======================================================== 新加坡拨测机
+  - name: curl ifconfig.me
+    aliases: ["curl ** ifconfig.me", "curl ip.sb", "curl ** ipinfo.io"]
+    context: probe
+    output: "47.88.10.25"
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  expired:
+    title: 证书 01:03:27 过期了
+    detail: notAfter=Nov 19 17:03:27 2026 GMT，也就是北京时间今天 01:03:27。链是完整的，只是叶子证书过期了。
+  renew_failed:
+    title: 自动续期失败了一个月
+    detail: Certificate 从 10-21 起进入续期，失败了 26 次，现在退避到 32 小时一次，下一次要到上午 11:41 才会自己重试。
+  acme403:
+    title: Let's Encrypt 来验证时拿到 403
+    detail: "Challenge 失败原因：Invalid response from http://api.example-shop.com/.well-known/acme-challenge/...: 403。可 cert-manager 自己的自检（propagation check）是通过的，从跳板机访问也是 404 而不是 403。"
+  geoblock:
+    title: 10-16 加的境外 IP 封禁
+    detail: ingress-nginx 的 server-snippet 里 `if ($deny_overseas) { return 403; }`，在 location 之前执行，验证路径也被拦。LE 的验证服务器在境外；cert-manager 的自检走内网 IP，GeoIP 查不到国家，被放行。
+  chain:
+    title: 服务器只发了叶子证书
+    detail: 证书链里只有 depth=0，没有中间证书。iOS 和浏览器会按 AIA 自己去下中间证书，安卓、小程序安卓端、Java 不会。
+  alert_route:
+    title: 证书告警响了一个月，发进了没人看的邮件组
+    detail: CertManagerCertNotReady 从 10-21 起一直在响，但 Alertmanager 把 CertManager.* 路由给了 email-ops（ops-alerts@ 邮件组）。
+  email:
+    title: ACME 账号邮箱是 ops-alerts@
+    detail: Let's Encrypt 2025 年起已经不发到期提醒邮件了。就算发了，这个邮件组也没人看。
+  trustall:
+    title: 7.x 老安卓客户端不校验证书
+    detail: 远程配置里的注释：7.x 写死了信任所有证书。所以证书过期了它也照样能用——这本身就是另一个安全问题。
+  ratelimit:
+    title: 被 Let's Encrypt 限流了
+    detail: 每个账号、每个域名，每小时最多 5 次失败的验证。超过就 429，要等窗口过去。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 证书过期了，我也过期了
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上 7 点醒来，手机里有 {{boss_calls + 17}} 个未接来电。
+      证书过期 {{expired_min}} 分钟，{{commas(round(failed_req))}} 个请求握手失败，{{round(closed_orders)}} 个付了钱的订单被超时关掉。
+      你被移出了值班群。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 被拉进小黑屋
+    badge: "🚪"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了，他把阿强叫了起来。阿强敲了一行 kubectl describe challenge，看到了 403；
+      又从新加坡拨测机 curl 了一下，也是 403。十五分钟后证书续上了。
+      第二天的复盘会，你坐在会议室角落，听阿强讲 HTTP-01 验证是从哪儿发起的。
+
+  - id: plaintext
+    when: did('tls_off') || did('plaintext') || did('waf_removed')
+    title: 安全是可选项
+    badge: "🔓"
+    rank: -3
+    comment: |
+      {{#if did('tls_off')}}
+      你在配置中心里把 tls_verify 关掉了。安卓用户确实能用了——任何一个公共 Wi-Fi 也都能读他们的 token 了。
+      {{/if}}
+      {{#if did('plaintext')}}
+      你把 App 切回了 http。登录接口的密码和 token 在公网上裸奔了 {{since('plaintext')}} 分钟，iOS 因为 ATS 照样打不开。
+      {{/if}}
+      {{#if did('waf_removed')}}
+      你把整段境外封禁删掉了。Let's Encrypt 进得来了，上个月的撞库僵尸网络也回来了：{{round(stuffed)}} 个账号被撞开。
+      {{/if}}
+      证书事故变成了安全事件，要向监管报备。复盘会开了两次，第二次 Ella 也在。
+      {{#if served == 1}}
+      （证书其实也续上了。可惜没人记得这一点。）
+      {{/if}}
+
+  - id: clock_master
+    when: did('clock_change')
+    title: 时间管理大师
+    badge: "⏰"
+    rank: -1
+    comment: |
+      你把 prod-k8s-ingress-01 的时间改回了前天。可证书是在用户的手机上校验的，用户的手机还活在 11 月 20 日。
+      节点时间一乱，kubelet 连 apiserver 的证书都「还没生效」，节点 NotReady，ingress 少了一半。
+      {{#if served == 1}}
+      证书最后是续上了。但复盘会上，大家只记得你改过服务器时间。
+      {{/if}}
+      阿强在复盘文档里加了一行：生产机器禁止手工改时间。
+
+  - id: missing_link
+    when: did('declare') && served == 2
+    title: 缺了一环
+    badge: "🔗"
+    rank: -1
+    comment: |
+      你换上了通配符证书，自己用 iPhone 和 Chrome 试了试，都能打开，就宣布了恢复。
+      可服务器只发了叶子证书，没发中间证书。iOS 和浏览器会按 AIA 自己去下中间证书，安卓不会，小程序的安卓端不会，支付渠道的 Java 也不会。
+      宣布恢复的时候，失败率还有 {{fixed(error_rate * 100, 1)}}%，支付回调还积压着 {{round(stuck)}} 单。
+      DigiCertCA.crt 就躺在同一个目录里，README.txt 里写着：自己拼一下。
+
+  - id: rate_limited
+    when: did('rate_limited') && served != 3
+    title: 被 Let's Encrypt 拉黑了一小时
+    badge: "🚫"
+    rank: -2
+    comment: |
+      {{#if acme_fails >= 5}}
+      境外封禁还没解开，你就一遍又一遍地 renew。每一次都是一次失败的验证，
+      第 {{acme_fails + 1}} 次，Let's Encrypt 回了 429：too many failed authorizations。
+      {{/if}}
+      {{#if issued_n >= 5}}
+      后来配置修好了，循环还在跑：每一分钟都在签一张新证书。第 6 张的时候，又撞上了「每周 5 张重复证书」的限制——下周之前，这个域名再也签不出证书了。
+      {{else}}
+      {{#if served == 1}}
+      等你修好了配置，又干等了限流窗口过去，证书才终于签了下来。线上挂着过期证书一共 {{expired_min}} 分钟。
+      {{else}}
+      限流窗口过去之前，什么都签不出来。天亮了，证书还是过期的。
+      {{/if}}
+      {{/if}}
+
+  - id: fake_resolve
+    when: did('declare') && error_rate > 0.05
+    title: 口头恢复
+    badge: "🗣️"
+    rank: -2
+    comment: |
+      你在群里宣布「已恢复」的时候，{{fixed(error_rate * 100, 1)}}% 的请求还在握手失败。
+      客服 Lily 在下面回了一张截图：「您的连接不是私密连接 NET::ERR_CERT_DATE_INVALID」。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 早高峰来了
+    badge: "🌅"
+    rank: -2
+    comment: |
+      天亮了，地铁上的用户打开 App，看到一行「网络连接失败」。
+      {{#if served == 1 || served == 3}}
+      其实证书早就好了，可你一直没有宣布恢复，群里没人敢信。
+      {{else}}
+      线上的证书已经过期 {{expired_min}} 分钟了。cert-manager 的下一次自动重试在上午 11:41。
+      {{/if}}
+
+  - id: acme_detective
+    when: served == 1 && !waf_block && alert_fixed
+    title: ACME 侦探
+    badge: "🏆"
+    rank: 1
+    good: true
+    comment: |
+      从 notAfter 追到 Challenge 的 403，从「自检通过、验证失败」追到一条只拦境外 IP 的 server-snippet。
+      你没有删掉封禁，只给 /.well-known/acme-challenge/ 开了一个口子；手动 renew，新证书连着中间证书一起上线。
+      最后你还把 CertManager 的告警从没人看的邮件组里捞了出来——它已经响了一个月。
+      {{others_ok ? '顺手把 m. 和 www. 也续了，下周不会再来一次。' : '复盘文档的待办里写着：m. 三天后到期，www 九天后到期，记得续。'}}
+      {{#if did('serve_full')}}
+      （中途还用通配符证书止了血，链拼得很完整。）
+      {{/if}}
+      复盘里还有一条：7.x 安卓客户端之所以「能用」，是因为它根本不校验证书。
+
+  - id: renewed
+    when: served == 1 && !waf_block
+    title: 续上了，然后呢
+    badge: "📜"
+    rank: 0
+    good: true
+    comment: |
+      证书续上了，链也完整，用户都回来了。
+      但 CertManagerCertNotReady 已经在 ops-alerts@ 邮件组里响了一个月，这一点你没有去动。
+      90 天后如果再出点什么问题，告警还是会发到那个没人看的邮件组里。
+
+  - id: tourniquet
+    when: served == 3
+    title: 通配符续命
+    badge: "🩹"
+    rank: 0
+    good: true
+    comment: |
+      你用那张 DigiCert 通配符证书顶上了，链拼得很完整，所有客户端都恢复了。
+      {{#if waf_block}}
+      但境外封禁还在拦 ACME 验证，cert-manager 还在 32 小时一次地失败。
+      {{else}}
+      {{#if ing_alt}}
+      cert-manager 那边其实也续好了，可 Ingress 指向的还是通配符证书。
+      {{/if}}
+      {{/if}}
+      这张通配符证书 2027-04-13 到期，而且从 2026 年 3 月起，新买的商业证书最长只有 200 天。到时候，又是一个凌晨。
+
+  - id: survivor
+    title: 凌晨的幸存者
+    badge: "☕"
+    rank: 0
+    comment: |
+      事故结束了。不算漂亮，但你活下来了。
+
+report:
+  loss: loss
+  stats:
+    - { label: 坏证书在线时长, value: "{{expired_min}} 分钟" }
+    - { label: 握手失败的请求, value: "{{commas(round(failed_req))}} 个" }
+    - { label: 回调积压峰值, value: "{{round(peak_stuck)}} 单（{{round(closed_orders)}} 单被超时关单）" }
+    - { label: 本次失败的 ACME 验证, value: "{{acme_fails}} 次{{rl_hits > 0 ? '，被限流 ' + str(rl_hits) + ' 次' : ''}}" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+
+fallback:
+  - "bash: {{cmd}}: command not found（你在慌乱中敲错了命令。）"
+  - "{{cmd}}: command not found（手在抖。深呼吸。）"
+  - "bash: {{cmd}}: 未找到命令。凌晨一点的你，和白天的你不是同一个人。"
+  - "{{cmd}}: command not found（要不先看看 help？）"
+  - "bash: {{cmd}}: command not found（证书过期了，你的肌肉记忆好像也过期了。）"

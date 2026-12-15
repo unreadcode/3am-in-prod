@@ -1,0 +1,8 @@
+# 按日志里的提示调大 max.poll.interval.ms：风暴停了，7 号分区永远卡住
+# expect: fake_resolve
+kubectl logs deploy/order-sync -n prod
+kubectl set env deploy/order-sync SPRING_KAFKA_CONSUMER_PROPERTIES_MAX_POLL_INTERVAL_MS=1800000 -n prod
+kubectl scale deploy/order-sync --replicas=12 -n prod
+incident update 调大了 max.poll.interval.ms，rebalance 停了
+@wait 20
+incident resolve

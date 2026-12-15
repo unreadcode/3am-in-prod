@@ -1,0 +1,21 @@
+# 另一条最优解：暂停 Job + 修 CronJob，然后上线拖了两个月的 NodeLocal DNSCache（DNS 不再进 conntrack）
+# expect: ndots_hunter
+kubectl logs deploy/checkout-api -n prod
+ssh k8s-node-12
+dmesg | grep conntrack
+exit
+kubectl get pods -n data -o wide
+kubectl get cronjob -n data
+kubectl run -it --rm dnsutils --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.3 --restart=Never -- bash
+cat /etc/resolv.conf
+nslookup -debug api.geo-provider.example.net
+exit
+kubectl -n data delete job geo-backfill-29928600
+kubectl -n data edit cronjob geo-backfill
+cat runbook.md
+cat ~/addons/nodelocaldns/README.md
+cd addons/nodelocaldns
+./render.sh
+kubectl apply -f nodelocaldns.rendered.yaml
+@wait 5
+incident resolve

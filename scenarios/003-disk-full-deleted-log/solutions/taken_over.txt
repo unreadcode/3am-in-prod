@@ -1,0 +1,6 @@
+# 一直在看，什么都不做，也不说话
+# expect: taken_over
+ssh prod-waybill-07
+df -h
+du -sh /data/*
+@wait 200

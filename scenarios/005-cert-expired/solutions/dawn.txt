@@ -1,0 +1,16 @@
+# 修好了，但一直没宣布恢复
+# expect: dawn
+kubectl describe challenge -n prod
+kubectl edit cm ingress-nginx-controller -n ingress-nginx
+cmctl renew api-example-shop-com -n prod
+@wait 30
+@wait 30
+@wait 30
+@wait 30
+@wait 30
+@wait 30
+@wait 30
+@wait 30
+@wait 30
+@wait 30
+@wait 30

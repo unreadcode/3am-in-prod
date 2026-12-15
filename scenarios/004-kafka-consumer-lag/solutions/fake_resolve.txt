@@ -1,0 +1,4 @@
+# 什么都没修就宣布恢复
+# expect: fake_resolve
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+incident resolve

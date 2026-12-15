@@ -1,0 +1,10 @@
+# 把全部读流量切到主库
+# expect: primary_meltdown
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=30;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+exit
+exit
+@wait 3
+incident resolve

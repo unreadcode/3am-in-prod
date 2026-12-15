@@ -1,0 +1,26 @@
+# 用空事务跳过大事务，但没在从库上补删
+# expect: time_bomb
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+exit
+exit
+mysql -h prod-mysql-02
+STOP REPLICA;
+SET GTID_NEXT='3e1f7a52-9c4b-11ee-8a1d-0c42a1b7e5f0:91772241';
+BEGIN;
+COMMIT;
+SET GTID_NEXT='AUTOMATIC';
+START REPLICA;
+exit
+mysql -h prod-mysql-03
+STOP REPLICA;
+SET GTID_NEXT='3e1f7a52-9c4b-11ee-8a1d-0c42a1b7e5f0:91772241';
+BEGIN;
+COMMIT;
+SET GTID_NEXT='AUTOMATIC';
+START REPLICA;
+exit
+@wait 10
+incident resolve

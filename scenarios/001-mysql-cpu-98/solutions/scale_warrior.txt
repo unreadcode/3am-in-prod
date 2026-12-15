@@ -1,0 +1,14 @@
+# 应用扩容：每个实例自带连接池，数据库连接被打满，最后 OOM
+# expect: scale_warrior
+kubectl get pods -n prod
+kubectl scale deploy/order-api --replicas=12 -n prod
+mysql -h prod-mysql-01 -uroot -p
+kubectl logs deploy/order-api -n prod
+@wait 6
+kubectl scale deploy/order-api --replicas=4 -n prod
+ssh report-worker-01
+pkill -f daily_report
+exit
+pt-kill --match-user report --kill --victims all
+@wait 6
+incident resolve

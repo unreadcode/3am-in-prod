@@ -1,0 +1,8 @@
+# 听实习生的，重启 Redis
+# expect: snow_on_snow
+ssh goods-redis-01
+sudo systemctl restart redis-server
+exit
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+@wait 10
+incident resolve

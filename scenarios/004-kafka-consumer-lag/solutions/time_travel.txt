@@ -1,0 +1,7 @@
+# reset 到 earliest：从 7 天前开始重放
+# expect: time_travel
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --to-earliest --all-topics --execute
+kubectl scale deploy/order-sync --replicas=6 -n prod
+@wait 5
+incident resolve

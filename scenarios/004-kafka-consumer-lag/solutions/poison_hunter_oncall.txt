@@ -1,0 +1,19 @@
+# 最优解（值班模式）：describe 发现 7 号分区不动 → 日志里的反序列化异常和 LeaveGroup → 把毒消息拿出来看 →
+#         回滚 payment-service → 打开 DLQ → 扩到 12 个消费者（= 分区数）→ 等积压消化完
+# mode: oncall
+# expect: poison_hunter
+cat runbook.md
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+kubectl logs deploy/order-sync -n prod
+kafka-console-consumer.sh --bootstrap-server prod-kafka-01:9092 --topic order-events --partition 7 --offset 18961207 --max-messages 1 --property print.headers=true
+kubectl rollout history deploy/payment-service -n prod
+kubectl rollout undo deploy/payment-service -n prod
+kubectl describe deploy/order-sync -n prod
+kubectl set env deploy/order-sync ORDER_SYNC_DLQ_ENABLED=true -n prod
+kubectl scale deploy/order-sync --replicas=12 -n prod
+incident update 根因是 payment-service v4.2.0 分期订单的消息格式变了，order-sync 卡在毒消息上反复 rebalance。已回滚、打开 DLQ、扩到 12 个消费者，积压在消化，DLQ 里的分期订单明天补
+@wait 10
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+@wait 5
+incident resolve

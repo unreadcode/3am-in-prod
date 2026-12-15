@@ -1,0 +1,14 @@
+# 不动 Job，硬生生把 conntrack 和 CoreDNS 的容量撑大
+# expect: hold_the_line
+ssh k8s-node-07
+sysctl -w net.netfilter.nf_conntrack_max=1048576
+exit
+ssh k8s-node-11
+sysctl -w net.netfilter.nf_conntrack_max=1048576
+exit
+ssh k8s-node-12
+echo 1048576 > /proc/sys/net/netfilter/nf_conntrack_max
+exit
+kubectl -n kube-system set resources deploy/coredns --limits=cpu=1,memory=170Mi
+@wait 6
+incident resolve

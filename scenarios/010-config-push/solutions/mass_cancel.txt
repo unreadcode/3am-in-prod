@@ -1,0 +1,11 @@
+# 配置修好了，但凌晨直接批量取消一折订单
+# expect: mass_cancel
+kubectl logs deploy/promo-service -n prod
+curl -s 'http://nacos.prod.internal:8848/nacos/v1/cs/configs?dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod' > promo-service.properties
+sed -i 's/rate=0.1/rate=0.9/' promo-service.properties
+curl -X POST 'http://nacos.prod.internal:8848/nacos/v1/cs/configs' -d 'dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod&type=properties' --data-urlencode 'content@promo-service.properties'
+@wait 2
+kubectl delete pod -n prod promo-service-6d4b9c7f8-kx2mq promo-service-6d4b9c7f8-w9tlp
+@wait 3
+~/scripts/order-hold.sh --from '2026-08-08 00:49:00' --action cancel --force
+incident resolve

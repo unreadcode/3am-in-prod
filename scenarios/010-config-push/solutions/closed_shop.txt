@@ -1,0 +1,7 @@
+# 听财务的把下单总开关关了，一直没开
+# expect: closed_shop
+curl -X POST 'http://nacos.prod.internal:8848/nacos/v1/cs/configs' -d 'dataId=order-api.properties&group=ORDER_GROUP&tenant=prod&content=order.create.enabled=false'
+@wait 5
+incident update 已关闭下单止损
+@wait 5
+incident resolve

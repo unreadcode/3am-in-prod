@@ -1,0 +1,40 @@
+# 专家解法：在从库上关 binlog 自己删 + 空事务跳过——但没管 crontab，主库也没补索引
+# expect: see_you_tomorrow
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+exit
+exit
+mysql -h prod-mysql-02
+STOP REPLICA;
+SET GLOBAL super_read_only=OFF;
+SET SESSION sql_log_bin=0;
+DELETE FROM order_snapshot WHERE created_at < '2026-05-20 00:30:12';
+SET GTID_NEXT='3e1f7a52-9c4b-11ee-8a1d-0c42a1b7e5f0:91772241';
+BEGIN;
+COMMIT;
+SET GTID_NEXT='AUTOMATIC';
+SET GLOBAL super_read_only=ON;
+START REPLICA;
+exit
+mysql -h prod-mysql-03
+STOP REPLICA;
+SET GLOBAL super_read_only=OFF;
+SET SESSION sql_log_bin=0;
+DELETE FROM order_snapshot WHERE created_at < '2026-05-20 00:30:12';
+SET GTID_NEXT='3e1f7a52-9c4b-11ee-8a1d-0c42a1b7e5f0:91772241';
+BEGIN;
+COMMIT;
+SET GTID_NEXT='AUTOMATIC';
+SET GLOBAL super_read_only=ON;
+START REPLICA;
+exit
+@wait 8
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=0 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+exit
+exit
+incident resolve

@@ -1,0 +1,1683 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 02:47 Redis 内存打满
+#
+# 隐藏根因：昨晚 20:40 item-service 发了 v3.8.0，加了「查不到的商品也写一个空值缓存，防缓存穿透」。
+# 开发写的是 redisTemplate.opsForValue().set(key, NULL_MARKER, 600L)，以为第三个参数是 600 秒过期——
+# 但 Spring Data Redis 里 set(K, V, long offset) 这个重载是 SETRANGE：它在值前面补 600 个 \x00，而且没有 TTL。
+# 01:40 起，一个爬虫（203.0.113.0/24）开始遍历不存在的商品 id，每个请求都留下一个永不过期的 item:null:* key。
+# 02:39 内存到达 maxmemory 16G，策略是 noeviction，于是登录、加购、下单所有写 Redis 的请求都报 OOM。
+# 而且商品缓存（TTL 1 小时）过期后也写不回去，内存被垃圾 key 一点点蚕食，商品库的压力越来越大。
+#
+# 正确姿势：看日志发现 OOM → INFO 发现内存满、大部分 key 没有 TTL → SCAN 发现上千万个 item:null:* →
+#           TTL 是 -1、值里有 600 个 \x00 → 发布记录里找到 v3.8.0 → 回滚 item-service →
+#           用 SCAN + UNLINK 分批清理空值 key。封掉爬虫是加分项，但它半小时后会换 IP 段回来。
+# 主要的坑：FLUSHDB（FLUSHALL 被 rename 禁用了，FLUSHDB 没有；Redis 里存着登录态和购物车）、
+#           KEYS（单线程卡住十几秒，全站超时）、改成 allkeys-lru（把睡着的用户的登录态和购物车淘汰掉）、
+#           volatile-*（只淘汰有 TTL 的 key，垃圾 key 一个不动）、
+#           maxmemory 调到接近物理内存（下一次 BGSAVE fork 写时复制，被 OOM Killer 杀掉）、
+#           重启 Redis（RDB 原样加载回来，而且 CONFIG SET 的修改会丢）。
+
+schema_version: 1
+id: redis-maxmemory
+title: "02:47 Redis 内存打满"
+summary: 会员日预售的第一晚，Redis 内存满了，用户登录不了、购物车加不进去。可它明明只是个缓存……吗？
+authors: [unreadcode]
+difficulty: 3
+domain: cache
+tags: [Redis, maxmemory, 淘汰策略, 爬虫, 发布]
+
+teaser:
+  date: 4月9日 星期四
+  notifications:
+    - { app: 告警中心, time: "02:39", title: "[P0] prod-redis-01", text: 内存使用率 100%（16.0G / 16G） }
+    - { app: 告警中心, time: "02:41", title: "[P0] user-api", text: 登录失败率 57%，OOM command not allowed }
+    - { app: 【P0】登录与购物车故障群, time: "02:44", title: Lily, text: "@值班 用户说登录不了，加购物车一直提示「系统繁忙」" }
+    - { app: 电话, time: "02:46", title: 王总, text: 未接来电（2） }
+
+clock:
+  start: "02:47"
+  already_elapsed: 8       # 02:39 开始告警
+  max_minutes: 240
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P0] prod-redis-01  内存使用率 100%（16.0G / 16G）  已持续 8 分钟
+  [P0] user-api       登录失败率 {{fixed(error_rate * 100, 0)}}%
+
+  手机第三次把你震醒，时间是 02:47。
+  今晚是「春季会员日」预售的第一晚，零点开抢，到现在还有不少夜猫子在下单。
+  你是本周的值班工程师。你摸黑打开电脑，连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】登录与购物车故障群"
+  me: 值班工程师（你）
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: Lily, title: 客服主管 }
+    pm:     { name: Kevin, title: 产品经理 }
+    intern: { name: 小李, title: 实习生 }
+    dev:    { name: 小周, title: 商品组后端 }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  maxmem:          { init: 16384, min: 256, max: 65536, doc: Redis maxmemory（MB） }
+  conf_maxmem:     { init: 16384, doc: redis.conf 里的 maxmemory，重启后生效的值 }
+  policy:          { init: 0, doc: "淘汰策略：0 noeviction 1 allkeys-lru 2 allkeys-lfu 3 allkeys-random 4 volatile-lru 5 volatile-lfu 6 volatile-ttl 7 volatile-random" }
+  conf_policy:     { init: 0 }
+  sess_mb:         { init: 5260, min: 0, doc: 登录态和购物车（TTL 30 天，丢了用户就要重新登录、购物车清空） }
+  cache_mb:        { init: 4300, min: 0, doc: 商品详情缓存（TTL 1 小时，正常应该是 4600 左右） }
+  null_mb:         { init: 6504, min: 0, doc: item:null:* 空值 key（没有 TTL，每个约 704 字节） }
+  exp_mb:          { init: 0, doc: 本分钟过期的商品缓存（临时） }
+  room:            { init: 0, doc: 本分钟的空闲内存（临时） }
+  want_cache:      { init: 0, doc: 本分钟想写回的商品缓存（临时） }
+  want_null:       { init: 0, doc: 本分钟想写入的空值 key（临时） }
+  want:            { init: 0, doc: 本分钟全部写入需求（临时） }
+  grant:           { init: 0.3, doc: 本分钟能写进去的比例（noeviction 下其余的写入都报 OOM） }
+  evict_mb:        { init: 0, doc: 本分钟被淘汰的数据量（临时） }
+  del_mb:          { init: 0, doc: 本分钟清理掉的空值 key（临时） }
+  crawl_qps:       { init: 2400, doc: 爬虫 1 号（203.0.113.0/24）的 QPS }
+  down_left:       { init: 0, min: 0, doc: Redis 还要多少分钟才能恢复（重启加载、被杀、被 KEYS 卡住） }
+  clean_left:      { init: 0, min: 0, doc: SCAN 清理还剩多少 MB 没扫完 }
+  cleaned_keys:    { init: 0 }
+  evicted_keys:    { init: 0 }
+  evicted_sess_mb: { init: 0 }
+  logged_out:      { init: 0, doc: 因为登录态丢失被踢下线的用户 }
+  failed_writes:   { init: 31000, doc: 被拒绝的登录、加购、下单写入 }
+  peak_null:       { init: 9690960 }
+  healthy_minutes: { init: 0 }
+  boss_patience:   { init: 100, min: 0, max: 100 }
+  cs_anger:        { init: 45, min: 0, max: 100 }
+  boss_calls:      { init: 0 }
+  loss:            { init: 14800, doc: 你醒来之前已经损失的 }
+
+flags:
+  buggy: true          # item-service 还是 v3.8.0
+  blocked1: false      # 203.0.113.0/24 被封
+  blocked2: false      # 198.51.100.0/24 被封
+  range2_on: false     # 爬虫换了 IP 段
+  pending1: false      # 写进了 nginx 黑名单，还没 reload
+  pending2: false
+  cleaning: false      # SCAN + UNLINK 正在跑
+
+derived:
+  used_mb: sess_mb + cache_mb + null_mb + 320
+  redis_down: down_left > 0
+  evicting: policy > 0
+  policy_name: >-
+    policy == 0 ? 'noeviction' : policy == 1 ? 'allkeys-lru' : policy == 2 ? 'allkeys-lfu' :
+    policy == 3 ? 'allkeys-random' : policy == 4 ? 'volatile-lru' : policy == 5 ? 'volatile-lfu' :
+    policy == 6 ? 'volatile-ttl' : 'volatile-random'
+  # 淘汰时三类数据各占多少。LRU 看最近一次访问：睡着的用户的登录态最「冷」，爬虫刚写的空值 key 反而很「热」。
+  # volatile-* 只在有 TTL 的 key 里挑——没有 TTL 的垃圾 key 一个都不会被淘汰。
+  ev_sess: >-
+    policy == 1 ? 0.62 : policy == 2 ? 0.38 : policy == 3 ? sess_mb / used_mb :
+    policy == 6 ? 0.06 : policy >= 4 ? 0.55 : 0
+  ev_cache: >-
+    policy == 1 ? 0.28 : policy == 2 ? 0.22 : policy == 3 ? cache_mb / used_mb :
+    policy == 6 ? 0.94 : policy >= 4 ? 0.45 : 0
+  ev_null: "policy >= 1 && policy <= 3 ? 1 - ev_sess - ev_cache : 0"
+  crawl_eff: "(blocked1 ? 0 : crawl_qps) + (range2_on && !blocked2 ? 1500 : 0)"
+  null_rate_mb: "buggy ? crawl_eff * 0.042 + 1.5 : 0"
+  null_keys: round(null_mb * 1490)
+  sess_keys: round(sess_mb * 690)
+  cache_keys: round(cache_mb * 410)
+  total_keys: null_keys + sess_keys + cache_keys
+  ttl_keys: sess_keys + cache_keys
+  hit: "clamp(cache_mb / 4600, 0, 1) * 0.97"
+  rush: "1 + max(0, hour - 6.5) * 1.6"
+  db_load: "redis_down ? 96 : 8 + (1 - hit) * 150 * rush + (buggy ? 0 : crawl_eff / 400)"
+  db_cpu: "clamp(db_load + noise(1.5), 2, 99.6)"
+  item_latency_ms: "redis_down ? 3000 : clamp(14 + 9000 * pow(max(0, db_load - 45) / 55, 3), 12, 30000)"
+  write_err: "redis_down ? 1 : evicting ? 0 : clamp(1 - grant, 0, 1)"
+  error_rate: "clamp(write_err * 0.85 + (redis_down ? 0.15 : 0) + max(0, item_latency_ms - 1500) / 25000, 0, 1)"
+  mem_pct: "min(100, used_mb / maxmem * 100)"
+  fill_eta: "null_rate_mb > 0 ? max(0, maxmem - used_mb) / null_rate_mb : 99999"
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  - id: redis-back
+    when: down_left > 0
+    do:
+      - add: { down_left: -1 }
+      - when: down_left <= 0
+        alert: { level: p2, text: "[prod-redis-01] Redis 重新接受连接，内存 {{fixed(used_mb / 1024, 1)}}G / maxmemory {{fixed(maxmem / 1024, 0)}}G" }
+
+  - id: crawler-speedup
+    when: minute == 30 && !blocked1
+    do: [{ set: { crawl_qps: 3600 } }]
+
+  # save 900 1：每 15 分钟 fork 一次子进程写 RDB。写时复制期间，被改过的内存页要复制一份。
+  - id: bgsave
+    when: down_left <= 0 && minute % 15 == 7
+    do:
+      - when: used_mb * 1.3 + 2600 > 32100
+        tag: oom_kill
+        set: { down_left: 5, maxmem: conf_maxmem, policy: conf_policy, cleaning: false }
+        add: { loss: 60000 }
+        alert: { level: p0, text: "[prod-redis-01] redis-server 被 OOM Killer 杀掉了（BGSAVE 之后内存超过了物理内存）" }
+
+  - id: memory
+    when: down_left <= 0
+    do:
+      # 商品缓存按 TTL 过期；登录态也有一小部分过期
+      - set: { exp_mb: cache_mb / 60 }
+      - add: { cache_mb: -exp_mb, sess_mb: -6 }
+      - set:
+          want_cache: exp_mb + max(0, 4600 - cache_mb) * 0.12
+          want_null: null_rate_mb
+          room: max(0, maxmem - (sess_mb + cache_mb + null_mb + 320))
+      - set: { want: want_cache + want_null + 6 }
+      # noeviction：放不下就拒绝；其他策略：先淘汰再写
+      - set:
+          evict_mb: "evicting ? max(0, want - room) + max(0, sess_mb + cache_mb + null_mb + 320 - maxmem) : 0"
+          grant: "evicting || want <= 0 ? 1 : min(1, room / want)"
+      - add:
+          sess_mb: 6 * grant - evict_mb * ev_sess
+          cache_mb: want_cache * grant - evict_mb * ev_cache
+          null_mb: want_null * grant - evict_mb * ev_null
+          evicted_sess_mb: evict_mb * ev_sess
+          evicted_keys: evict_mb * (ev_sess * 690 + ev_cache * 410 + ev_null * 1490)
+          logged_out: evict_mb * ev_sess * 690
+          failed_writes: (1 - grant) * 4200 * rush
+
+  - id: cleanup
+    when: cleaning && down_left <= 0
+    do:
+      - set: { del_mb: "min(950, clean_left, null_mb)" }
+      - add: { null_mb: -del_mb, clean_left: -del_mb, cleaned_keys: del_mb * 1490 }
+      - when: clean_left <= 1 || null_mb <= 1
+        set: { cleaning: false }
+        chat: { from: system, text: "[prod-redis-01] SCAN 清理跑完了，一共删除 {{commas(round(cleaned_keys))}} 个 key" }
+
+  - id: bleeding
+    do:
+      - add:
+          loss: error_rate * 2200 * rush + evict_mb * ev_sess * 60
+          boss_patience: -error_rate * 0.55
+          cs_anger: error_rate * 2.0 - 0.7
+      # 老板最受不了的不是故障，是没有消息
+      - when: minute > 20 && since('status_update') > 25 && error_rate > 0.05
+        add: { boss_patience: -0.8 }
+      - set:
+          healthy_minutes: "error_rate < 0.02 ? healthy_minutes + 1 : 0"
+          peak_null: max(peak_null, null_keys)
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p0, text: "[prod-redis-01] 内存使用率 100%（{{fixed(used_mb / 1024, 1)}}G / 16G），已持续 8 分钟" }
+  - at: 0
+    alert: { level: p0, text: "[user-api] 登录失败率 {{fixed(error_rate * 100, 0)}}%：OOM command not allowed when used memory > 'maxmemory'" }
+  - at: 0
+    chat: { from: cs, text: "@值班 用户反馈登录不了，加购物车一直提示「系统繁忙」，微博上已经有人在骂了" }
+  - at: 2
+    chat: { from: pm, text: "会员日预售零点开始的，现在还有不少人在下单……付款页能不能先保住？" }
+  - at: 4
+    chat: { from: boss, text: "@值班 什么情况？多久能好？" }
+  - at: 6
+    when: error_rate > 0.2 && !did('flush')
+    chat: { from: intern, text: "Redis 满了？FLUSHALL 一下不就好了，反正是缓存 😂" }
+  - at: 10
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 13
+    when: error_rate > 0.2 && !did('raise_mem')
+    chat: { from: intern, text: "机器不是 32G 内存吗？把 maxmemory 调到 30G 不就完了，还能再撑好久" }
+  - at: 17
+    when: error_rate > 0.2
+    chat: { from: cs, text: "进线 400 多了，好几个会员说付了定金，购物车里的东西加不进去" }
+  - at: 20
+    when: error_rate > 0.2 && !did('restart_redis')
+    chat: { from: intern, text: "要不重启一下 Redis？重启能解决 90% 的问题" }
+  - at: 22
+    when: error_rate > 0.2
+    chat: { from: boss, text: "给我一个 ETA。现在、立刻。" }
+    do: [{ add: { boss_patience: -5 } }]
+  - at: 26
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - id: crawler-faster
+    when: minute >= 30 && crawl_qps > 3000 && !blocked1
+    alert: { level: p1, text: "[prod-gw-01] /api/items/* QPS {{commas(round(crawl_eff * 1.03))}}，404 占比 98%" }
+  - at: 36
+    when: buggy && !found('setrange')
+    chat:
+      from: dev
+      text: "被群消息震醒了……我昨晚 20:40 发了 item-service v3.8.0，加了个空值缓存防穿透，应该没关系吧？要回滚的话我这边没意见"
+  - id: dev-confess
+    when: found('setrange') || (did('rollback') && since('rollback') >= 3)
+    chat:
+      from: dev
+      text: "被群消息震醒了，看到你们在说 item:null……我看了下代码，我写的是 opsForValue().set(key, NULL_MARKER, 600L)，以为第三个参数是 600 秒过期。原来这个重载是 SETRANGE 的 offset，没有 TTL 😭"
+  - at: 45
+    when: error_rate > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - id: item-slow
+    when: item_latency_ms > 800 && !redis_down
+    chat: { from: pm, text: "商品详情页也开始慢了，打开要好几秒……这个和登录是一个问题吗？" }
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && error_rate > 0.05
+    chat: { from: boss, text: "快半个小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我现在就把阿强叫起来。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "我已经把 CEO 拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: flush-cs
+    when: since('flush') == 1
+    chat: { from: cs, text: "？？？现在所有用户都被踢下线了！！购物车也是空的！！会员日加购的东西全没了！！" }
+  - id: flush-boss
+    when: since('flush') == 2
+    chat: { from: boss, text: "你把 Redis 清空了？？那里面有 session 和购物车啊！" }
+    do: [{ add: { boss_patience: -20 } }]
+  - id: flush-db
+    when: did('flush') && db_cpu > 85
+    alert: { level: p0, text: "[prod-mysql-item] CPU {{fixed(db_cpu, 1)}}%，商品缓存全部失效，请求都打到了库上" }
+  - id: keys-cs
+    when: since('keys_block') == 1
+    chat: { from: cs, text: "刚才那一下全挂了！！连首页都打不开！！" }
+    do: [{ add: { boss_patience: -8 } }]
+  - id: keys-boss
+    when: since('keys_block') == 2
+    chat: { from: boss, text: "你刚才到底干了什么？？" }
+  - id: evict-cs
+    when: evicted_sess_mb > 300
+    chat: { from: cs, text: "有用户说自己被登出了，还有人说购物车里少了好几件东西……是不是数据丢了？" }
+    do: [{ add: { boss_patience: -6, cs_anger: 10 } }]
+  - id: evict-cs-2
+    when: evicted_sess_mb > 1500
+    chat: { from: cs, text: "被登出的用户越来越多了，重新登录还要收短信验证码，短信费也在烧……" }
+    do: [{ add: { boss_patience: -6 } }]
+  - id: volatile-ttl-db
+    when: policy == 6 && db_cpu > 70
+    alert: { level: p1, text: "[prod-mysql-item] CPU {{fixed(db_cpu, 1)}}%，商品缓存命中率 {{fixed(hit * 100, 0)}}%" }
+  - id: oom-boss
+    when: did('oom_kill')
+    chat: { from: boss, text: "Redis 直接挂了？？谁动的？" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: oom-after
+    when: did('oom_kill') && !redis_down && used_mb > maxmem
+    alert: { level: p0, text: "[prod-redis-01] 内存 {{fixed(used_mb / 1024, 1)}}G 超过 maxmemory {{fixed(maxmem / 1024, 0)}}G，所有写入被拒绝" }
+  - id: restart-boss
+    when: since('restart_redis') == 3 && count('restart_redis') == 1
+    chat: { from: boss, text: "刚才是不是彻底挂了几分钟？怎么回事？" }
+    do: [{ add: { boss_patience: -6 } }]
+  - id: restart-again
+    when: count('restart_redis') >= 2 && since('restart_redis') == 2
+    chat: { from: cs, text: "又全挂了！！这都第几次了！！" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: crawler-back
+    when: did('block_crawler') && since('block_crawler') >= 30 && !range2_on
+    alert: { level: p1, text: "[prod-gw-01] /api/items/* 404 又多了起来：1,5xx QPS，来源 198.51.100.0/24" }
+    do: [{ set: { range2_on: true } }]
+  - id: cleanup-cs
+    when: did('cleanup') && since('cleanup') == 3 && error_rate < 0.05
+    chat: { from: cs, text: "好像能加购了！用户说可以登录了 🎉" }
+  - id: refill
+    when: did('cleanup') && !cleaning && buggy && mem_pct > 97 && crawl_eff > 0
+    alert: { level: p0, text: "[prod-redis-01] 内存使用率 {{fixed(mem_pct, 1)}}%，又满了" }
+  - id: refill-cs
+    when: did('cleanup') && !cleaning && buggy && mem_pct > 99 && crawl_eff > 0
+    chat: { from: cs, text: "？？？怎么又不行了，刚才不是好了吗" }
+  - id: recovered-alert
+    when: healthy_minutes == 2
+    once: false
+    cooldown: 20
+    alert: { level: resolved, text: "[user-api] 登录失败率 {{fixed(error_rate * 100, 2)}}%，Redis 内存 {{fixed(mem_pct, 0)}}%，告警已恢复" }
+  - id: recovered-hint
+    when: healthy_minutes >= 3 && !did('declare')
+    chat: { from: boss, text: "监控看着好了？好了就在群里发个通报（incident resolve），然后写复盘。" }
+  - id: morning
+    when: hour >= 7 && error_rate > 0.1
+    alert: { level: p1, text: "[user-api] 早高峰登录量上涨，失败率 {{fixed(error_rate * 100, 0)}}%" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: mem, label: Redis 内存使用率, value: mem_pct, unit: "%", max: 100, warn: 85, crit: 98, decimals: 1 }
+  - { id: errors, label: 登录/加购失败率, value: error_rate * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: keys, label: Redis key 总数, value: total_keys / 10000, unit: 万, decimals: 0 }
+  - { id: latency, label: 商品详情响应, value: item_latency_ms, unit: ms, warn: 300, crit: 1000, decimals: 0 }
+  - { id: dbcpu, label: 商品库 CPU, value: db_cpu, unit: "%", max: 100, warn: 70, crit: 90, decimals: 1 }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 客服群怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  host:
+    prompt: "oncall@prod-redis-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-redis-01 closed."
+  gw:
+    prompt: "oncall@prod-gw-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to prod-gw-01 closed."
+  redis:
+    prompt: "prod-redis-01:6379> "
+    sql: true
+    exit_to: jump
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: |
+      你在群里发了一条消息：【已恢复】登录和购物车已恢复正常，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和客服
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 8
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧修。" }
+            add: { boss_patience: -3 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 8, cs_anger: -6 }
+      - when: found('nullkeys') || found('release')
+        chat: { from: boss, text: "好，有方向就行。抓紧。" }
+
+  - name: incident
+    context: "*"
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: "你打开了飞行模式，把手机扣在床头，翻身睡了过去。世界清静了。"
+    do:
+      - skip: 163
+      - after: 163
+        do: [{ finish: airplane }]
+
+  - name: date
+    context: "*"
+    output: "Thu Apr  9 {{clock}}:{{zpad(minute * 7 % 60, 2)}} CST 2026"
+
+  - name: whoami
+    context: "*"
+    output: oncall
+
+  # ======================================================== 跳板机
+  - name: ls
+    aliases: [ls -l, ls -la, ls -al, ll, ls ~]
+    output: "runbook.md  scripts/  .bash_history"
+
+  - name: cat runbook.md
+    aliases: ["cat ~/runbook.md", "less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*"]
+    help: 值班手册
+    output: |
+      # 交易中台值班手册（最后更新：2025-06）
+
+      ## 机器
+      - prod-redis-01   Redis 7.0 主库（32G 内存，maxmemory 16G）
+      - prod-redis-02   Redis 从库（只读）
+      - prod-gw-01      Nginx 网关，所有 /api 流量从这里进
+      - K8s（namespace=prod）：user-api、cart-api、order-api、item-service
+
+      ## Redis 里存了什么
+      - session:*      登录态，TTL 30 天    ← 丢了用户就得重新登录
+      - cart:u:*       购物车，TTL 30 天    ← 丢了用户会骂人
+      - item:sku:*     商品详情缓存，TTL 1 小时，没了会回源到商品库（prod-mysql-item）
+
+      ## 常用操作
+      - 连 Redis：redis-cli -h prod-redis-01
+      - 看服务：kubectl get pods -n prod / kubectl logs deploy/<服务名> -n prod
+      - 发布记录：kubectl rollout history deploy/<服务名> -n prod
+      - 登网关：ssh prod-gw-01，日志在 /var/log/nginx/access.log
+
+      ## 红线
+      - 生产 Redis 禁止 KEYS，用 SCAN
+      - FLUSHALL 已经用 rename-command 禁用
+
+      ## 事故沟通
+      - 每 10~15 分钟在群里同步一次进展：incident update <消息>
+      - 恢复后宣布：incident resolve
+
+  - name: cat .bash_history
+    aliases: [cat ~/.bash_history, history]
+    output: |
+      redis-cli -h prod-redis-01 info memory
+      kubectl get pods -n prod
+      redis-cli -h prod-redis-01 --bigkeys
+      ssh prod-gw-01
+      vim /etc/nginx/conf.d/blocklist.conf
+      nginx -s reload
+
+  - name: cat /etc/hosts
+    output: |
+      127.0.0.1    localhost
+      10.0.4.11    prod-redis-01
+      10.0.4.12    prod-redis-02
+      10.0.2.5     prod-gw-01
+      10.0.3.31    prod-mysql-item
+
+  - name: ssh prod-redis-01
+    aliases: ["ssh * prod-redis-01", "ssh *@prod-redis-01", "ssh 10.0.4.11"]
+    enter: host
+    help: 登录 Redis 机器
+    output: "Last login: Mon Apr  6 11:20:43 2026 from jump-01"
+
+  - name: ssh prod-gw-01
+    aliases: ["ssh * prod-gw-01", "ssh *@prod-gw-01", "ssh 10.0.2.5"]
+    enter: gw
+    help: 登录网关
+    output: "Last login: Tue Mar 31 16:02:19 2026 from jump-01"
+
+  - name: ssh prod-redis-02
+    aliases: ["ssh * prod-redis-02", "ssh 10.0.4.12"]
+    output: |
+      （从库的数据和主库一模一样，也是 16G。问题在主库上。）
+
+  - name: ssh {host}
+    args: { host: {} }
+    output: "ssh: Could not resolve hostname {{host}}: nodename nor servname provided, or not known"
+
+  # ---------------------------------------------- Redis 客户端：一次性执行
+  - name: redis-cli ** --bigkeys **
+    context: "*"
+    aliases: ["redis-cli ** --memkeys **"]
+    help: 扫描整个 keyspace 找大 key
+    variants:
+      - when: redis_down
+        output: "Could not connect to Redis at prod-redis-01:6379: Connection refused"
+    duration: 4
+    clue: nullkeys
+    output: |
+
+      # Scanning the entire keyspace to find biggest keys as well as
+      # average sizes per key type.  You can use -i 0.1 to sleep 0.1 sec
+      # per 100 SCAN commands (not usually needed).
+
+      [00.00%] Biggest string found so far '"item:null:98231771"' with 618 bytes
+      [00.00%] Biggest hash   found so far '"cart:u:3301827"' with 12 fields
+      [03.12%] Biggest string found so far '"session:a81f0c2e"' with 1873 bytes
+      [17.85%] Biggest hash   found so far '"cart:u:8812033"' with 214 fields
+      [41.03%] Biggest string found so far '"item:sku:100231"' with 18231 bytes
+
+      -------- summary -------
+
+      Sampled {{total_keys}} keys in the keyspace!
+      Total key length in bytes is {{round(total_keys * 17.4)}} (avg len 17.40)
+
+      Biggest   hash found '"cart:u:8812033"' has 214 fields
+      Biggest string found '"item:sku:100231"' has 18231 bytes
+
+      {{round(sess_keys * 0.38)}} hashs with {{round(sess_keys * 0.38 * 4.1)}} fields ({{fixed(sess_keys * 0.38 / total_keys * 100, 2)}}% of keys, avg size 4.10)
+      {{total_keys - round(sess_keys * 0.38)}} strings with {{round(null_keys * 618 + sess_keys * 0.62 * 1100 + cache_keys * 2400)}} bytes ({{fixed((total_keys - sess_keys * 0.38) / total_keys * 100, 2)}}% of keys, avg size {{fixed((null_keys * 618 + sess_keys * 0.62 * 1100 + cache_keys * 2400) / (total_keys - sess_keys * 0.38), 2)}})
+      0 lists with 0 items (00.00% of keys, avg size 0.00)
+      0 sets with 0 members (00.00% of keys, avg size 0.00)
+      0 zsets with 0 members (00.00% of keys, avg size 0.00)
+      （扫了 4 分钟。没有大 key，最大的 string 才 18KB——是一千多万个小 key 把内存撑满的。）
+
+  - name: redis-cli ** --scan ** | xargs **
+    context: "*"
+    aliases:
+      - redis-cli ** --scan ** | xargs
+      - redis-cli ** --scan ** | xargs ** | **
+    help: 按模式扫描并批量删除 key
+    variants:
+      - &conn_refused
+        when: redis_down
+        output: "Could not connect to Redis at prod-redis-01:6379: Connection refused"
+      - when: "!contains(lower(input), 'del') && !contains(lower(input), 'unlink')"
+        output: "（xargs 后面要接 redis-cli ... unlink 或者 del 才会删除。）"
+      - when: cleaning
+        output: "（上一轮清理还没跑完。）"
+      - when: "!contains(input, '--pattern') || contains(input, \"'*'\") || contains(input, '\"*\"') || contains(input, '--pattern *')"
+        tag: flush
+        output: |
+          （没有 --pattern，SCAN 会把所有 key 都扫出来——包括 session:*、cart:u:* 和 item:sku:*。）
+          （你在 {{commas(total_keys)}} 个 key 删到一半的时候反应过来，按了 Ctrl+C。但已经晚了：登录态和购物车都没了。）
+        do:
+          - add: { logged_out: sess_keys, loss: 180000 + sess_mb * 30 }
+          - set: { sess_mb: 0, cache_mb: 0, null_mb: null_mb * 0.4 }
+      - when: "!contains(input, 'null')"
+        tag: wide_delete
+        output: |
+          （你的模式不只匹配 item:null:*，商品详情缓存 item:sku:* 也一起被扫了出来。）
+          （商品缓存全没了，所有商品详情请求都直接打到了商品库上。）
+        do:
+          - set: { cache_mb: 0, cleaning: true, clean_left: null_mb }
+            tag: cleanup
+    duration: 6
+    tag: cleanup
+    output: |
+      （SCAN 一批 1000 个，UNLINK 在后台线程释放内存，不会卡住 Redis。）
+      （一共大约 {{commas(null_keys)}} 个 item:null:*，按每秒 1.5 万个的速度删……）
+    do: [{ set: { cleaning: true, clean_left: null_mb } }]
+
+  - name: redis-cli ** --scan **
+    context: "*"
+    aliases: ["redis-cli ** --scan ** | **"]
+    variants:
+      - *conn_refused
+      - when: contains(input, 'wc')
+        duration: 3
+        clue: nullkeys
+        output: |
+          {{contains(input, 'null') ? null_keys : total_keys}}
+          （扫了 3 分钟。）
+    clue: nullkeys
+    output: |
+      {{#each i in range(contains(input, 'head') ? 10 : 14)}}
+      {{i % 7 == 3 ? 'session:' + str(rand_int(10000000, 99999999)) : i % 9 == 5 ? 'item:sku:' + str(rand_int(100000, 199999)) : 'item:null:' + str(rand_int(90000000, 99999999))}}
+      {{/each}}
+      {{#if !contains(input, 'head')}}
+      （终端开始以每秒几万行的速度刷屏，你按了 Ctrl+C。）
+      {{/if}}
+
+  - name: redis-cli ** keys **
+    context: "*"
+    aliases: ["redis-cli ** keys ** | **", "redis-cli ** KEYS **"]
+    variants:
+      - *conn_refused
+    tag: keys_block
+    output: |
+      （终端停住了，没有任何输出。）
+      （12 秒后，结果开始刷屏。这 12 秒里 Redis 单线程只在干一件事：遍历 {{commas(total_keys)}} 个 key。）
+      （所有服务的 Redis 请求都超时了。user-api 的健康检查里 ping 了 Redis，K8s 开始重启 Pod……）
+    do:
+      - set: { down_left: 2 }
+        add: { loss: 25000 }
+      - when: contains(lower(input), 'xargs') && (contains(lower(input), 'del') || contains(lower(input), 'unlink')) && contains(input, 'null')
+        tag: cleanup
+        set: { cleaning: true, clean_left: null_mb }
+
+  - name: redis-cli ** flushdb **
+    context: "*"
+    aliases: ["redis-cli ** FLUSHDB **"]
+    variants:
+      - *conn_refused
+    tag: flush
+    output: "OK"
+    do:
+      - add: { logged_out: sess_keys, loss: 180000 + sess_mb * 30 }
+      - set: { sess_mb: 0, cache_mb: 0, null_mb: 0, cleaning: false }
+
+  - name: redis-cli ** flushall **
+    context: "*"
+    aliases: ["redis-cli ** FLUSHALL **"]
+    output: "(error) ERR unknown command 'FLUSHALL', with args beginning with: "
+
+  - name: redis-cli ** info **
+    context: "*"
+    aliases: ["redis-cli ** INFO **"]
+    variants:
+      - *conn_refused
+    clue: noeviction
+    output: |
+      # Memory
+      used_memory_human:{{fixed(used_mb / 1024, 2)}}G
+      maxmemory_human:{{fixed(maxmem / 1024, 2)}}G
+      maxmemory_policy:{{policy_name}}
+      # Keyspace
+      db0:keys={{total_keys}},expires={{ttl_keys}},avg_ttl=1209873311
+
+  - name: redis-cli ** dbsize
+    context: "*"
+    variants:
+      - *conn_refused
+    output: "{{total_keys}}"
+
+  - name: redis-cli -h prod-redis-01
+    aliases:
+      - redis-cli -h prod-redis-01 -p 6379
+      - redis-cli -h 10.0.4.11
+      - redis-cli -h 10.0.4.11 -p 6379
+      - redis-cli -c -h prod-redis-01
+      - redis-cli -h prod-redis-01 -a *
+    context: "*"
+    help: 连接 Redis 主库
+    variants:
+      - when: down_left > 2
+        output: "Could not connect to Redis at prod-redis-01:6379: Connection refused"
+    enter: redis
+    output: ""
+
+  - name: redis-cli ** {cmd...}
+    args: { cmd: {} }
+    enter: redis
+    output: |
+      （一次性执行要转义的东西太多，你直接连了进去。）
+
+  - name: redis-cli
+    output: "Could not connect to Redis at 127.0.0.1:6379: Connection refused\n（跳板机上没有 Redis。要加 -h prod-redis-01。）"
+
+  # ---------------------------------------------- K8s
+  - name: kubectl get pods -n prod
+    aliases: ["kubectl get pods", "kubectl get po **", "kubectl get pods **", "kubectl get pod **"]
+    help: 查看服务的 Pod
+    output: |
+      NAME                             READY   STATUS    RESTARTS        AGE
+      user-api-6c8d7e9f5-m3n7q         1/1     Running   {{count('keys_block') * 2}}               21d
+      user-api-6c8d7e9f5-q8w2z         1/1     Running   {{count('keys_block') * 2}}               21d
+      cart-api-5f7b9c6d8-k2l4p         1/1     Running   0               21d
+      order-api-7d9f8b6c4d-x7v1n       1/1     Running   0               13d
+      item-service-{{buggy ? '84c6f9d7b5' : '6b9d4c8f72'}}-r5t8y    1/1     Running   0               {{buggy ? '6h' + str(7 + floor(minute / 60)) + 'm' : str(minute - since('rollback')) + 'm'}}
+      item-service-{{buggy ? '84c6f9d7b5' : '6b9d4c8f72'}}-h3j6k    1/1     Running   0               {{buggy ? '6h' + str(7 + floor(minute / 60)) + 'm' : str(minute - since('rollback')) + 'm'}}
+
+  - name: kubectl get deploy -n prod
+    aliases: ["kubectl get deploy **", "kubectl get deployment **", "kubectl get deployments **"]
+    output: |
+      NAME           READY   UP-TO-DATE   AVAILABLE   AGE
+      user-api       2/2     2            2           412d
+      cart-api       1/1     1            1           412d
+      order-api      1/1     1            1           388d
+      item-service   2/2     2            2           297d
+
+  - name: kubectl logs ** *item-service* **
+    help: 看商品服务日志
+    variants:
+      - when: "!buggy"
+        output: |
+          {{clock}}:21.044 INFO  [http-nio-8080-exec-12] c.s.item.ItemController : GET /api/items/{{rand_int(90000000, 99999999)}} 404 3ms
+          {{clock}}:21.051 INFO  [http-nio-8080-exec-31] c.s.item.ItemController : GET /api/items/100231 200 {{fixed(item_latency_ms, 0)}}ms
+      - when: redis_down
+        output: |
+          {{clock}}:08.231 ERROR [lettuce-nioEventLoop-4-2] i.l.core.protocol.ConnectionWatchdog : Cannot reconnect to [prod-redis-01:6379]: Connection refused
+    clue: release
+    output: |
+      {{clock}}:14.502 WARN  [http-nio-8080-exec-87] c.s.item.ItemCacheService : item {{rand_int(90000000, 99999999)}} not found, cache null marker (anti-penetration)
+      {{clock}}:14.503 WARN  [http-nio-8080-exec-91] c.s.item.ItemCacheService : item {{rand_int(90000000, 99999999)}} not found, cache null marker (anti-penetration)
+      {{clock}}:14.509 ERROR [http-nio-8080-exec-91] c.s.item.ItemCacheService : write null marker failed: io.lettuce.core.RedisCommandExecutionException: OOM command not allowed when used memory > 'maxmemory'.
+      {{clock}}:14.511 WARN  [http-nio-8080-exec-23] c.s.item.ItemCacheService : item {{rand_int(90000000, 99999999)}} not found, cache null marker (anti-penetration)
+      {{clock}}:14.513 INFO  [http-nio-8080-exec-23] c.s.item.ItemController : GET /api/items/{{rand_int(90000000, 99999999)}} 404 2ms
+      （一秒钟几十条「商品不存在，写入空值缓存」。这些商品 id 都是 9 千多万，正常商品 id 是 10 万出头。）
+
+  - name: kubectl logs **
+    aliases: ["kubectl logs"]
+    help: 看服务日志（user-api、cart-api、order-api、item-service）
+    variants:
+      - when: redis_down
+        output: |
+          {{clock}}:08.103 ERROR [lettuce-nioEventLoop-4-1] i.l.core.protocol.ConnectionWatchdog : Cannot reconnect to [prod-redis-01:6379]: Connection refused
+          {{clock}}:08.441 ERROR [http-nio-8080-exec-91] c.s.user.LoginController : login failed: RedisConnectionFailureException: Unable to connect to Redis
+      - when: write_err > 0.05
+        clue: oom
+        output: |
+          {{clock}}:31.512 ERROR [http-nio-8080-exec-203] c.s.user.SessionService : save session failed
+          io.lettuce.core.RedisCommandExecutionException: OOM command not allowed when used memory > 'maxmemory'.
+          {{clock}}:31.517 ERROR [http-nio-8080-exec-199] c.s.cart.CartService : HSET cart:u:{{rand_int(1000000, 9999999)}} failed: OOM command not allowed when used memory > 'maxmemory'.
+          {{clock}}:31.602 INFO  [http-nio-8080-exec-17] c.s.user.LoginController : GET /api/user/profile 200 4ms
+          （读都正常，所有写 Redis 的操作都被拒绝了。）
+      - when: item_latency_ms > 1000
+        output: |
+          {{clock}}:44.020 WARN  [http-nio-8080-exec-12] c.s.order.OrderService : getItemDetail took {{fixed(item_latency_ms, 0)}}ms
+          （Redis 能写了，但商品详情很慢——缓存不在，请求都打到了商品库。）
+    output: |
+      {{clock}}:02.118 INFO  [http-nio-8080-exec-3] c.s.user.LoginController : POST /api/user/login 200 41ms
+      {{clock}}:02.390 INFO  [http-nio-8080-exec-9] c.s.cart.CartController : POST /api/cart/add 200 6ms
+
+  - name: kubectl rollout history ** *item-service* **
+    help: 看发布记录
+    clue: release
+    output: |
+      deployment.apps/item-service
+      REVISION  CHANGE-CAUSE
+      39        v3.7.3 商品详情页价格展示优化 (#2188)
+      40        v3.7.4 修复规格图片懒加载 (#2203)
+      41        v3.8.0 商品详情防缓存穿透：查不到的商品也写空值缓存，过期 600s (#2231)
+      {{#if !buggy}}
+      42        v3.7.4 修复规格图片懒加载 (#2203)
+      {{/if}}
+
+  - name: kubectl rollout history **
+    output: |
+      REVISION  CHANGE-CAUSE
+      17        <none>
+      （这个服务最近 21 天没有发布过。）
+
+  - name: kubectl describe ** *item-service* **
+    clue: release
+    output: |
+      Name:                   item-service
+      Namespace:              prod
+      CreationTimestamp:      Mon, 16 Jun 2025 10:12:08 +0800
+      Annotations:            deployment.kubernetes.io/revision: {{buggy ? 41 : 42}}
+                              kubernetes.io/change-cause: {{buggy ? 'v3.8.0 商品详情防缓存穿透：查不到的商品也写空值缓存，过期 600s (#2231)' : 'v3.7.4 修复规格图片懒加载 (#2203)'}}
+      Replicas:               2 desired | 2 updated | 2 total | 2 available
+      Containers:
+       item-service:
+        Image:      registry.internal/shop/item-service:{{buggy ? 'v3.8.0' : 'v3.7.4'}}
+      Events:
+        Type    Reason             Age    From                   Message
+        ----    ------             ----   ----                   -------
+        Normal  ScalingReplicaSet  {{buggy ? '6h7m' : str(minute - since('rollback')) + 'm'}}   deployment-controller  Scaled up replica set item-service-{{buggy ? '84c6f9d7b5' : '6b9d4c8f72'}} to 2
+
+  - name: kubectl rollout undo ** *item-service* **
+    help: 回滚服务
+    variants:
+      - when: "!buggy"
+        output: "deployment.apps/item-service skipped rollback (current template already matches revision 40)"
+    tag: rollback
+    output: |
+      deployment.apps/item-service rolled back
+      （v3.7.4 不缓存空值：查不到的商品直接回 404，查库也只是主键查不到，很便宜。）
+    do: [{ set: { buggy: false } }]
+
+  - name: kubectl rollout undo **
+    output: "（那个服务最近没有发布过，回滚不了什么。）"
+
+  - name: kubectl rollout restart **
+    tag: restart_app
+    output: |
+      deployment.apps restarted
+      （Pod 一个个重建，连上 Redis……然后写入照样被拒绝。）
+    do: [{ add: { loss: 6000 } }]
+
+  - name: kubectl scale **
+    tag: scale_up
+    output: |
+      deployment.apps scaled
+      （多了几个 Pod，它们写 Redis 时一样收到 OOM。）
+
+  # ======================================================== Redis 机器
+  - name: redis-cli
+    aliases: [redis-cli -p 6379, redis-cli -h 127.0.0.1, redis-cli -h localhost]
+    context: host
+    variants:
+      - when: down_left > 2
+        output: "Could not connect to Redis at 127.0.0.1:6379: Connection refused"
+    enter: redis
+    output: ""
+
+  - name: free -g
+    aliases: ["free", "free **"]
+    context: host
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:             31{{pad(str(round(used_mb * 1.07 / 1024 + 1.2)), 12)}}{{pad(str(round(31 - used_mb * 1.07 / 1024 - 2.6)), 12)}}           0           1{{pad(str(round(31 - used_mb * 1.07 / 1024 - 1.2)), 12)}}
+      Swap:             0           0           0
+      （这台机器一共 31G 能用。Redis 占了 {{fixed(used_mb * 1.07 / 1024, 1)}}G。）
+
+  - name: top
+    aliases: ["htop", "top **"]
+    context: host
+    variants:
+      - when: redis_down
+        output: |
+          top - {{clock}}:41 up 203 days,  load average: 1.82, 1.11, 0.77
+            PID USER      PR  NI    VIRT    RES  %CPU %MEM     TIME+ COMMAND
+           8812 redis     20   0   17.9g   6.1g  99.7  19.6   0:31.12 redis-server
+          （redis-server 正在把 RDB 文件加载回内存。）
+    output: |
+      top - {{clock}}:41 up 203 days,  load average: 0.94, 0.88, 0.85
+      Tasks: 141 total,   1 running, 140 sleeping
+      %Cpu(s): 11.2 us,  3.0 sy,  0.0 ni, 85.6 id,  0.2 wa
+      MiB Mem :  32011.3 total,  {{fixed(32011 - used_mb * 1.07 - 1300, 1)}} free,  {{fixed(used_mb * 1.07 + 1200, 1)}} used
+
+        PID USER      PR  NI    VIRT    RES  %CPU %MEM     TIME+ COMMAND
+       1207 redis     20   0   {{fixed(used_mb * 1.1 / 1024, 1)}}g  {{fixed(used_mb * 1.07 / 1024, 1)}}g  41.3  {{fixed(used_mb * 1.07 / 320, 1)}}  29511:02 redis-server
+        903 root      20   0  1284.6m  92.1m   0.7   0.3  41:07.33 node_exporter
+      （CPU 不高。Redis 不忙，只是满了。）
+
+  - name: cat /etc/redis/redis.conf
+    aliases:
+      - grep ** /etc/redis/redis.conf
+      - grep ** redis.conf
+      - less /etc/redis/redis.conf
+      - vim /etc/redis/redis.conf
+      - cat redis.conf
+      - cat /etc/redis/*
+    context: host
+    help: 看 Redis 配置
+    output: |
+      bind 0.0.0.0
+      port 6379
+      # 机器 32G，maxmemory 只给一半：BGSAVE fork 的时候写时复制要留余量  —— 阿强 2024-03
+      maxmemory {{conf_maxmem >= 1024 ? str(round(conf_maxmem / 1024)) + 'gb' : str(round(conf_maxmem)) + 'mb'}}
+      # 存了 session 和购物车，不能淘汰！
+      maxmemory-policy {{conf_policy == 0 ? 'noeviction' : policy_name}}
+      save 900 1
+      save 300 100000
+      dbfilename dump.rdb
+      dir /data/redis
+      rename-command FLUSHALL ""
+      # rename-command KEYS ""   # TODO 灰度环境验证后再打开
+      lua-time-limit 5000
+
+  - name: systemctl restart redis-server
+    aliases:
+      - systemctl restart redis
+      - service redis-server restart
+      - service redis restart
+      - systemctl stop redis-server
+      - systemctl stop redis
+      - /etc/init.d/redis-server restart
+    context: host
+    help: 重启 Redis
+    variants:
+      - when: redis_down
+        output: "（Redis 还在启动中。）"
+    tag: restart_redis
+    output: |
+      （systemctl 先发 SHUTDOWN：Redis 把 {{fixed(used_mb / 1024, 1)}}G 数据同步写进 dump.rdb，用了 50 秒。）
+      （然后重新启动，再把 dump.rdb 原样读回内存……）
+      {{#if maxmem != conf_maxmem || policy != conf_policy}}
+      （你用 CONFIG SET 改的配置没有写回 redis.conf，重启后都回到了原样。）
+      {{/if}}
+    do:
+      - set: { down_left: 4, maxmem: conf_maxmem, policy: conf_policy, cleaning: false }
+        add: { loss: 12000 }
+
+  - name: systemctl status redis-server
+    aliases: [systemctl status redis, service redis-server status]
+    context: host
+    output: |
+      ● redis-server.service - Advanced key-value store
+           Loaded: loaded (/lib/systemd/system/redis-server.service; enabled)
+           Active: {{redis_down ? 'activating (start)' : 'active (running)'}} since Thu 2026-04-09
+         Main PID: 1207 (redis-server)
+           Memory: {{fixed(used_mb * 1.07 / 1024, 1)}}G
+
+  - name: dmesg
+    aliases: ["dmesg **", "journalctl **"]
+    context: host
+    variants:
+      - when: did('oom_kill')
+        output: |
+          [17516032.118] redis-server invoked oom-killer: gfp_mask=0x100cca(GFP_HIGHUSER_MOVABLE), order=0
+          [17516032.402] Out of memory: Killed process 1207 (redis-server) total-vm:33712608kB, anon-rss:31213440kB
+    output: "[17105211.902] EXT4-fs (nvme1n1): re-mounted. Opts: (null)\n（内核日志里没什么异常。）"
+
+  - name: tail -f /var/log/redis/redis-server.log
+    aliases: ["tail ** redis-server.log", "less /var/log/redis/redis-server.log", "cat /var/log/redis/redis-server.log", "tail ** /var/log/redis/**"]
+    context: host
+    output: |
+      1207:M 09 Apr 2026 02:22:00.012 * 1 changes in 900 seconds. Saving...
+      1207:M 09 Apr 2026 02:22:00.318 * Background saving started by pid 77210
+      77210:C 09 Apr 2026 02:23:41.877 * Fork CoW for RDB: current 3911 MB, peak 3911 MB, average 2140 MB
+      1207:M 09 Apr 2026 02:23:42.601 * Background saving terminated with success
+      {{#if did('keys_block')}}
+      1207:M 09 Apr 2026 {{clock}}:11.402 # Connection with replica 10.0.4.12:6379 lost.
+      {{/if}}
+      {{#if did('oom_kill')}}
+      8812:M 09 Apr 2026 {{clock}}:02.118 * DB loaded from disk: 211.402 seconds
+      {{/if}}
+      （内存满了 Redis 自己不会打日志，它只会拒绝写入。）
+
+  - name: df -h
+    aliases: ["df", "df **"]
+    context: host
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/nvme0n1p1   99G   21G   78G  22% /
+      /dev/nvme1n1    200G   34G  166G  17% /data
+
+  # ======================================================== 网关
+  - name: tail -f /var/log/nginx/access.log
+    aliases:
+      - tail ** access.log
+      - tail ** /var/log/nginx/access.log
+      - tail /var/log/nginx/access.log
+      - less /var/log/nginx/access.log
+      - cat /var/log/nginx/access.log
+      - tail ** access.log | **
+    context: gw
+    help: 看访问日志
+    clue: crawler
+    output: |
+      {{#each i in range(7)}}
+      {{i == 2 || i == 5 ? '10.0.8.' + str(rand_int(10, 60)) + ' - - [09/Apr/2026:' + clock + ':' + zpad(rand_int(10, 59), 2) + ' +0800] "POST /api/cart/add HTTP/1.1" ' + (write_err > 0.05 ? '503 61' : '200 88') + ' "-" "Shop/8.12.0 (iPhone; iOS 19.3)"' : (blocked1 && !range2_on ? '10.0.8.' + str(rand_int(10, 60)) + ' - - [09/Apr/2026:' + clock + ':' + zpad(rand_int(10, 59), 2) + ' +0800] "GET /api/items/' + str(rand_int(100000, 199999)) + ' HTTP/1.1" 200 2311 "-" "Shop/8.12.0 (Android 16)"' : (range2_on && !blocked2 ? '198.51.100.' : '203.0.113.') + str(rand_int(2, 250)) + ' - - [09/Apr/2026:' + clock + ':' + zpad(rand_int(10, 59), 2) + ' +0800] "GET /api/items/' + str(rand_int(90000000, 99999999)) + ' HTTP/1.1" 404 52 "-" "python-requests/2.31.0"')}}
+      {{/each}}
+
+  - name: awk **
+    aliases: ["awk ** | **", "cat ** | awk **", "cat ** | awk ** | **", "cut **", "cut ** | **", "cat ** | cut **", "cat ** | cut ** | **"]
+    context: gw
+    clue: crawler
+    variants:
+      - when: contains(input, '$7')
+        output: |
+          {{#each i in range(8)}}
+                1 /api/items/{{rand_int(90000000, 99999999)}}
+          {{/each}}
+          （每个路径只出现一次：有人在挨个遍历不存在的商品 id。）
+    output: |
+      {{#if !blocked1}}
+       {{#each i in range(6)}}
+        {{41800 - i * 37}} 203.0.113.{{(i * 37 + 12) % 250}}
+       {{/each}}
+      {{/if}}
+      {{#if range2_on && !blocked2}}
+        {{#each i in range(3)}}
+        {{27100 - i * 41}} 198.51.100.{{(i * 53 + 7) % 250}}
+        {{/each}}
+      {{/if}}
+         2231 10.0.8.31
+         1874 10.0.8.17
+      （{{blocked1 && (!range2_on || blocked2) ? '爬虫的请求已经没有了。' : '前面几十个 IP 每个都是 4 万多次请求，全在一个 /24 网段里，全是 python-requests。'}}）
+
+  - name: cat /etc/nginx/conf.d/blocklist.conf
+    aliases: ["cat **blocklist.conf", "less **blocklist.conf"]
+    context: gw
+    output: |
+      # 2025-11 双十一 刷券脚本
+      deny 192.0.2.0/24;
+      {{#if pending1 || blocked1}}
+      deny 203.0.113.0/24;
+      {{/if}}
+      {{#if pending2 || blocked2}}
+      deny 198.51.100.0/24;
+      {{/if}}
+
+  - name: echo ** >> /etc/nginx/conf.d/blocklist.conf
+    aliases: ["echo ** >> **blocklist.conf", "echo ** | tee -a **blocklist.conf", "echo ** | sudo tee -a **blocklist.conf"]
+    context: gw
+    help: 往黑名单里加 IP
+    variants:
+      - when: contains(input, '198.51.100.0/24')
+        output: ""
+        do: [{ set: { pending2: true } }]
+      - when: "!contains(input, '203.0.113.0/24') && contains(input, '203.0.113.')"
+        tag: block_single
+        output: "（你封了一个 IP。爬虫在这个网段里有 64 个 IP。）"
+      - when: "!contains(input, '203.0.113.0/24')"
+        output: "（写进去了，但这不是爬虫的网段。）"
+    output: ""
+    do: [{ set: { pending1: true } }]
+
+  - name: vim /etc/nginx/conf.d/blocklist.conf
+    aliases: ["vi **blocklist.conf", "vim **blocklist.conf", "nano **blocklist.conf"]
+    context: gw
+    variants:
+      - when: "!found('crawler')"
+        output: "（你打开了黑名单，但还不知道该封谁。先看看 access.log？）"
+    output: |
+      （你在文件末尾加了 {{range2_on ? 'deny 203.0.113.0/24; 和 deny 198.51.100.0/24;' : 'deny 203.0.113.0/24;'}}，敲下 :wq）
+    do: [{ set: { pending1: true, pending2: range2_on || pending2 } }]
+
+  - name: nginx -t
+    context: gw
+    output: |
+      nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
+      nginx: configuration file /etc/nginx/nginx.conf test is successful
+
+  - name: nginx -s reload
+    aliases: [systemctl reload nginx, service nginx reload, systemctl restart nginx]
+    context: gw
+    help: 让 nginx 配置生效
+    variants:
+      - when: "(!pending1 || blocked1) && (!pending2 || blocked2)"
+        output: "（配置重新加载了，没有什么变化。）"
+    tag: block_crawler
+    output: "（配置重新加载了。爬虫的请求开始收到 403。）"
+    do: [{ set: { blocked1: pending1, blocked2: pending2 } }]
+
+  - name: iptables ** 203.0.113.0/24 **
+    aliases: ["iptables ** 198.51.100.0/24 **"]
+    context: gw
+    variants:
+      - when: "!contains(input, 'DROP') && !contains(input, 'REJECT')"
+        output: "iptables v1.8.10: no command specified"
+      - when: contains(input, '198.51.100.0/24')
+        tag: block_crawler
+        output: ""
+        do: [{ set: { blocked2: true } }]
+    tag: block_crawler
+    output: ""
+    do: [{ set: { blocked1: true } }]
+
+  # ======================================================== redis-cli 里
+  - name: ping
+    context: redis
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+    output: PONG
+
+  - name: info memory
+    context: redis
+    help: 看内存
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+    clue: noeviction
+    output: |
+      # Memory
+      used_memory:{{round(used_mb * 1048576)}}
+      used_memory_human:{{fixed(used_mb / 1024, 2)}}G
+      used_memory_rss_human:{{fixed(used_mb * 1.07 / 1024, 2)}}G
+      used_memory_peak_human:{{fixed(max(used_mb, 16384) / 1024, 2)}}G
+      used_memory_dataset_perc:97.94%
+      total_system_memory_human:31.26G
+      maxmemory:{{round(maxmem * 1048576)}}
+      maxmemory_human:{{fixed(maxmem / 1024, 2)}}G
+      maxmemory_policy:{{policy_name}}
+      mem_fragmentation_ratio:1.07
+      mem_allocator:jemalloc-5.3.0
+
+  - name: info keyspace
+    context: redis
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+    clue: nottl
+    output: |
+      # Keyspace
+      db0:keys={{total_keys}},expires={{ttl_keys}},avg_ttl=1209873311
+      （{{commas(total_keys)}} 个 key 里，只有 {{commas(ttl_keys)}} 个设置了过期时间。）
+
+  - name: info stats
+    context: redis
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+    output: |
+      # Stats
+      total_connections_received:8813320
+      total_commands_processed:{{round(91120334217 + minute * 3127000)}}
+      instantaneous_ops_per_sec:{{round(8200 + crawl_eff * 2)}}
+      expired_keys:{{round(412088123 + minute * 29000)}}
+      evicted_keys:{{round(evicted_keys)}}
+      keyspace_hits:{{round(30211877412 + minute * 5100000)}}
+      keyspace_misses:{{round(2201876511 + minute * 260000)}}
+      total_error_replies:{{round(failed_writes * 31)}}
+
+  - name: info errorstats
+    context: redis
+    clue: oom
+    output: |
+      # Errorstats
+      errorstat_ERR:count=1182
+      errorstat_LOADING:count={{count('restart_redis') * 9120 + count('oom_kill') * 11800}}
+      errorstat_OOM:count={{round(failed_writes * 31)}}
+
+  - name: info persistence
+    context: redis
+    output: |
+      # Persistence
+      loading:{{redis_down ? 1 : 0}}
+      rdb_changes_since_last_save:{{round(1200000 + minute * 61000)}}
+      rdb_bgsave_in_progress:0
+      rdb_last_save_time:1775673720
+      rdb_last_bgsave_status:ok
+      rdb_last_cow_size:4101009408
+      aof_enabled:0
+
+  - name: info
+    aliases: [info all, info everything, "info {s}"]
+    context: redis
+    args: { s: {} }
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+    clue: noeviction
+    output: |
+      # Server
+      redis_version:7.0.15
+      uptime_in_days:{{did('restart_redis') || did('oom_kill') ? 0 : 203}}
+      # Clients
+      connected_clients:{{round(1830 + crawl_eff / 40)}}
+      # Memory
+      used_memory_human:{{fixed(used_mb / 1024, 2)}}G
+      maxmemory_human:{{fixed(maxmem / 1024, 2)}}G
+      maxmemory_policy:{{policy_name}}
+      mem_fragmentation_ratio:1.07
+      # Stats
+      instantaneous_ops_per_sec:{{round(8200 + crawl_eff * 2)}}
+      evicted_keys:{{round(evicted_keys)}}
+      # Replication
+      role:master
+      connected_slaves:1
+      # Keyspace
+      db0:keys={{total_keys}},expires={{ttl_keys}},avg_ttl=1209873311
+
+  - name: dbsize
+    context: redis
+    output: "(integer) {{total_keys}}"
+
+  - name: memory doctor
+    context: redis
+    output: |
+      Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.
+      （碎片率正常，没有大 key。从 Redis 自己的角度看，这些内存都「用得很合理」。）
+
+  - name: memory purge
+    context: redis
+    output: "OK\n（jemalloc 归还了 41MB 碎片。杯水车薪。）"
+
+  - name: memory usage {key}
+    context: redis
+    args: { key: {} }
+    output: "{{contains(key, 'null') ? '(integer) 704' : contains(key, 'session') ? '(integer) 1984' : contains(key, 'cart') ? '(integer) 2712' : contains(key, 'sku') ? '(integer) 18624' : '(nil)'}}"
+
+  - name: slowlog get **
+    aliases: [slowlog get]
+    context: redis
+    output: |
+      {{#if did('keys_block')}}
+      1) 1) (integer) 88213
+         2) (integer) 1775674812
+         3) (integer) 12211431
+         4) 1) "KEYS"
+            2) "*"
+      {{else}}
+      1) 1) (integer) 88212
+         2) (integer) 1775501230
+         3) (integer) 11201
+         4) 1) "HGETALL"
+            2) "cart:u:8812033"
+      （没有慢命令。）
+      {{/if}}
+
+  - name: config get maxmemory
+    context: redis
+    output: |
+      1) "maxmemory"
+      2) "{{round(maxmem * 1048576)}}"
+
+  - name: config get maxmemory-policy
+    context: redis
+    output: |
+      1) "maxmemory-policy"
+      2) "{{policy_name}}"
+
+  - name: config get {p}
+    context: redis
+    args: { p: {} }
+    output: |
+      1) "{{p}}"
+      2) ""
+
+  - name: config set maxmemory {v}
+    context: redis
+    help: 改最大内存
+    args: { v: {} }
+    variants:
+      - when: mb(v) <= 0
+        output: "(error) ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument couldn't be parsed into an integer"
+      - when: mb(v) > maxmem && mb(v) >= 22528
+        tag: raise_mem
+        output: OK
+        do:
+          - tag: raise_mem_big
+            set: { maxmem: mb(v) }
+      - when: mb(v) > maxmem
+        tag: raise_mem
+        output: OK
+        do: [{ set: { maxmem: mb(v) } }]
+      - when: mb(v) < used_mb && !evicting
+        output: "OK\n（比现在用掉的还少。noeviction 下，从现在起所有写入都会被拒绝。）"
+        do: [{ set: { maxmem: mb(v) } }]
+    output: OK
+    do: [{ set: { maxmem: mb(v) } }]
+
+  - name: config set maxmemory-policy {p}
+    context: redis
+    help: 改淘汰策略
+    args: { p: {} }
+    variants:
+      - when: lower(p) == 'noeviction'
+        output: OK
+        do: [{ set: { policy: 0 } }]
+      - when: lower(p) == 'allkeys-lru'
+        tag: evict_policy
+        output: OK
+        do: [{ set: { policy: 1 } }]
+      - when: lower(p) == 'allkeys-lfu'
+        tag: evict_policy
+        output: OK
+        do: [{ set: { policy: 2 } }]
+      - when: lower(p) == 'allkeys-random'
+        tag: evict_policy
+        output: OK
+        do: [{ set: { policy: 3 } }]
+      - when: lower(p) == 'volatile-lru'
+        tag: evict_policy
+        output: OK
+        do: [{ set: { policy: 4 }, tag: volatile }]
+      - when: lower(p) == 'volatile-lfu'
+        tag: evict_policy
+        output: OK
+        do: [{ set: { policy: 5 }, tag: volatile }]
+      - when: lower(p) == 'volatile-ttl'
+        tag: evict_policy
+        output: OK
+        do: [{ set: { policy: 6 }, tag: volatile }]
+      - when: lower(p) == 'volatile-random'
+        tag: evict_policy
+        output: OK
+        do: [{ set: { policy: 7 }, tag: volatile }]
+    output: "(error) ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, noeviction"
+
+  - name: config rewrite
+    context: redis
+    tag: config_rewrite
+    output: OK
+    do: [{ set: { conf_maxmem: maxmem, conf_policy: policy } }]
+
+  - name: config set {p} {v...}
+    context: redis
+    args: { p: {}, v: {} }
+    output: "OK\n（这个参数跟现在的问题关系不大。）"
+
+  - name: scan {cursor} **
+    context: redis
+    help: 渐进式遍历 key（SCAN 0 MATCH <模式> COUNT 100）
+    args: { cursor: {} }
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+      - when: contains(input, 'null')
+        clue: nullkeys
+        output: |
+          1) "{{rand_int(1000000, 9999999)}}"
+          2)  1) "item:null:{{rand_int(90000000, 99999999)}}"
+          {{#each i in range(9)}}
+              {{i + 2}}) "item:null:{{rand_int(90000000, 99999999)}}"
+          {{/each}}
+    clue: nullkeys
+    output: |
+      1) "{{rand_int(1000000, 9999999)}}"
+      2)  1) "item:null:{{rand_int(90000000, 99999999)}}"
+          2) "item:null:{{rand_int(90000000, 99999999)}}"
+          3) "session:{{rand_int(10000000, 99999999)}}"
+          4) "item:null:{{rand_int(90000000, 99999999)}}"
+          5) "item:null:{{rand_int(90000000, 99999999)}}"
+          6) "item:sku:{{rand_int(100000, 199999)}}"
+          7) "item:null:{{rand_int(90000000, 99999999)}}"
+          8) "cart:u:{{rand_int(1000000, 9999999)}}"
+          9) "item:null:{{rand_int(90000000, 99999999)}}"
+         10) "item:null:{{rand_int(90000000, 99999999)}}"
+      （十个里有七个是 item:null:*。）
+
+  - name: scan
+    context: redis
+    output: "(error) ERR wrong number of arguments for 'scan' command"
+
+  - name: randomkey
+    context: redis
+    clue: nullkeys
+    output: "\"{{chance(null_mb / used_mb) ? 'item:null:' + str(rand_int(90000000, 99999999)) : chance(0.6) ? 'session:' + str(rand_int(10000000, 99999999)) : 'item:sku:' + str(rand_int(100000, 199999))}}\""
+
+  - name: keys {p...}
+    context: redis
+    args: { p: {} }
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+    tag: keys_block
+    output: |
+      （回车之后，什么都没有发生。）
+      （12 秒后，结果开始刷屏。这 12 秒里 Redis 单线程只在干一件事：遍历 {{commas(total_keys)}} 个 key。）
+      （所有服务的 Redis 请求都超时了。user-api 的健康检查里 ping 了 Redis，K8s 开始重启 Pod……）
+    do:
+      - set: { down_left: 2 }
+        add: { loss: 25000 }
+
+  - name: keys
+    context: redis
+    output: "(error) ERR wrong number of arguments for 'keys' command"
+
+  - name: eval **
+    context: redis
+    variants:
+      - when: contains(lower(input), 'unpack')
+        tag: keys_block
+        output: |
+          （Lua 脚本里的 KEYS 让 Redis 卡了 12 秒，然后……）
+          (error) ERR user_script:1: too many results to unpack script: 3f1a0c..., on @user_script:1.
+          （一千多万个参数，unpack 不动。脚本白跑了，Redis 白卡了。）
+        do:
+          - set: { down_left: 2 }
+            add: { loss: 25000 }
+    tag: keys_block
+    output: |
+      （脚本跑了 90 秒。超过 lua-time-limit 之后，所有其他请求都收到了 BUSY。）
+      (integer) {{null_keys}}
+    do:
+      - set: { down_left: 3, null_mb: 0 }
+        add: { loss: 40000 }
+
+  - name: ttl {key}
+    aliases: ["pttl {key}"]
+    context: redis
+    args: { key: {} }
+    variants:
+      - when: contains(key, 'null')
+        clue: nottl
+        output: "(integer) -1"
+      - when: contains(key, 'session') || contains(key, 'cart')
+        output: "(integer) {{rand_int(1200000, 2590000)}}"
+      - when: contains(key, 'sku')
+        output: "(integer) {{rand_int(60, 3600)}}"
+    output: "(integer) -2"
+
+  - name: get {key}
+    context: redis
+    args: { key: {} }
+    variants:
+      - when: contains(key, 'null')
+        clue: setrange
+        output: |
+          "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00...\xac\xed\x00\x05t\x00\x0e__NULL_ITEM__"
+          （值的前面是一长串 \x00，一共 600 个，后面才是 Java 序列化的 __NULL_ITEM__。）
+      - when: contains(key, 'session')
+        output: "\"{\\\"uid\\\":{{rand_int(1000000, 9999999)}},\\\"device\\\":\\\"iPhone\\\",\\\"loginAt\\\":1775410012,\\\"vip\\\":true}\""
+      - when: contains(key, 'sku')
+        output: "\"{\\\"skuId\\\":100231,\\\"title\\\":\\\"会员日限定 · 保温杯 500ml\\\",\\\"price\\\":8900,...}\""
+      - when: contains(key, 'cart')
+        output: "(error) WRONGTYPE Operation against a key holding the wrong kind of value"
+    output: "(nil)"
+
+  - name: strlen {key}
+    context: redis
+    args: { key: {} }
+    variants:
+      - when: contains(key, 'null')
+        clue: setrange
+        output: "(integer) 618\n（一个「空值」标记有 618 个字节？）"
+    output: "(integer) 0"
+
+  - name: object encoding {key}
+    context: redis
+    args: { key: {} }
+    output: "\"{{contains(key, 'cart') ? 'listpack' : 'raw'}}\""
+
+  - name: type {key}
+    context: redis
+    args: { key: {} }
+    output: "{{contains(key, 'cart') ? 'hash' : 'string'}}"
+
+  - name: del {key...}
+    aliases: ["unlink {key...}"]
+    context: redis
+    args: { key: {} }
+    output: "(integer) 1\n（删掉了一个。还剩 {{commas(null_keys - 1)}} 个。）"
+
+  - name: flushall **
+    aliases: [flushall]
+    context: redis
+    output: "(error) ERR unknown command 'flushall', with args beginning with: "
+
+  - name: flushdb **
+    aliases: [flushdb]
+    context: redis
+    variants:
+      - when: redis_down
+        output: "(error) LOADING Redis is loading the dataset in memory"
+    tag: flush
+    output: |
+      OK
+      {{#if !contains(lower(input), 'async')}}
+      （这个 OK 用了 9 秒才回来。）
+      {{/if}}
+    do:
+      - add: { logged_out: sess_keys, loss: 180000 + sess_mb * 30 }
+      - set: { sess_mb: 0, cache_mb: 0, null_mb: 0, cleaning: false }
+
+  - name: shutdown **
+    aliases: [shutdown]
+    context: redis
+    tag: restart_redis
+    enter: jump
+    output: |
+      （Redis 把 {{fixed(used_mb / 1024, 1)}}G 数据写进 dump.rdb，然后退出了。systemd 马上把它拉了起来，开始重新加载……）
+      not connected>
+      （你回到了跳板机。）
+    do:
+      - set: { down_left: 4, maxmem: conf_maxmem, policy: conf_policy, cleaning: false }
+        add: { loss: 12000 }
+
+  - name: client list
+    context: redis
+    output: |
+      id=8812031 addr=10.0.9.21:51234 name=item-service age=22011 idle=0 cmd=setrange
+      id=8812044 addr=10.0.9.22:40122 name=item-service age=22011 idle=0 cmd=setrange
+      id=8811207 addr=10.0.8.31:38810 name=user-api age=1810211 idle=0 cmd=set
+      id=8811209 addr=10.0.8.44:51100 name=cart-api age=1810208 idle=0 cmd=hset
+      （item-service 的连接最后一条命令是 setrange？）
+
+  - name: monitor
+    context: redis
+    output: |
+      OK
+      {{#each i in range(6)}}
+      1775674{{rand_int(100, 999)}}.{{rand_int(100000, 999999)}} [0 10.0.9.2{{i % 2 + 1}}:51234] "setrange" "item:null:{{rand_int(90000000, 99999999)}}" "600" "\xac\xed\x00\x05t\x00\x0e__NULL_ITEM__"
+      {{/each}}
+      （刷屏了，你按了 Ctrl+C。item-service 在不停地 SETRANGE ... 600 ...）
+    clue: setrange
+
+  - name: "{c} **"
+    context: redis
+    hidden: true
+    args: { c: {} }
+    output: "(error) ERR unknown command '{{c}}', with args beginning with: "
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  oom:
+    title: 写入被拒：OOM command not allowed
+    detail: 登录、加购写 Redis 时收到 OOM 错误。读都正常，只有写失败。
+  noeviction:
+    title: maxmemory 16G 用满，策略是 noeviction
+    detail: noeviction 的意思是「满了就拒绝写入」。因为这个实例里存着登录态和购物车，不能随便淘汰。
+  nottl:
+    title: 大部分 key 没有过期时间
+    detail: INFO keyspace 里 expires 远小于 keys。正常的 session、购物车、商品缓存都有 TTL。
+  nullkeys:
+    title: 上千万个 item:null:* key
+    detail: 随便扫一扫，十个 key 里有七个是 item:null:<商品 id>，商品 id 都是 9 千多万——正常商品 id 只有 10 万出头。
+  setrange:
+    title: 「空值」里有 600 个 \x00
+    detail: 值的前面是 600 个零字节——这是 SETRANGE key 600 value 的效果。开发以为传的是 600 秒过期时间。
+  release:
+    title: 昨晚 20:40 item-service v3.8.0 上线
+    detail: 「查不到的商品也写空值缓存，过期 600s」。日志里每秒几十条 cache null marker。
+  crawler:
+    title: 203.0.113.0/24 在遍历商品 id
+    detail: 网关日志里同一个网段的几十个 IP、python-requests、挨个请求不存在的商品，全是 404。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 飞行模式·睡神
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上 6 点醒来，手机里有 {{boss_calls + 21}} 个未接来电。
+      会员日预售的第一晚，{{commas(round(failed_writes))}} 次登录和加购失败了。你被移出了值班群。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 被拉进小黑屋
+    badge: "🚪"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了。他把阿强叫了起来。阿强敲了一行 INFO keyspace，又敲了一行 SCAN，十分钟后找到了 item:null:*。
+      第二天的复盘会，你坐在会议室角落，听阿强讲 Redis 的 noeviction 是什么意思。
+
+  - id: oom_killed
+    when: did('oom_kill')
+    title: 内存透支
+    badge: "💳"
+    rank: -2
+    comment: |
+      你把 maxmemory 调到了 {{did('raise_mem_big') ? '接近物理内存' : '很大'}}。机器一共 32G，下一次 BGSAVE fork 子进程时，写时复制又要了好几个 G——
+      Linux 的 OOM Killer 把 redis-server 杀掉了。重启后 CONFIG SET 的修改全部失效，maxmemory 回到 16G，
+      而加载回来的数据比 16G 还多：从那一刻起，所有写入都被拒绝。
+      redis.conf 里那行注释写得很清楚：「maxmemory 只给一半：BGSAVE fork 的时候写时复制要留余量」。
+
+  - id: flushed
+    when: did('flush')
+    title: 恢复出厂设置
+    badge: "🧹"
+    rank: -2
+    comment: |
+      「反正是缓存」——这个实例里还存着 {{commas(round(logged_out))}} 个用户的登录态和购物车。
+      会员日加购的东西一夜清零，所有人都要重新登录，短信验证码发了几十万条。
+      商品缓存也一起没了，请求全打到了商品库上。FLUSHALL 被禁用了，可没人想到还有 FLUSHDB。
+
+  - id: fake_resolve
+    when: did('declare') && error_rate > 0.05
+    title: 口头恢复
+    badge: "🗣️"
+    rank: -2
+    comment: |
+      你在群里宣布「已恢复」的时候，登录和加购的失败率是 {{fixed(error_rate * 100, 1)}}%。
+      客服 Lily 在下面回了一张用户截图：「系统繁忙，请稍后再试」。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 早高峰来了
+    badge: "🌅"
+    rank: -2
+    comment: |
+      天亮了，地铁上的用户打开 App 准备抢会员日的券，然后发现登录不了。
+      你看着监控上那条 100% 的内存曲线，它从 02:39 起就没有动过。
+
+  - id: keys_star
+    when: did('keys_block')
+    title: KEYS 星人
+    badge: "👽"
+    rank: -1
+    comment: |
+      {{#if did('cleanup') && !buggy}}
+      事故最后是修好了。但复盘会上大家只记得一件事：
+      {{/if}}
+      你在 {{commas(total_keys)}} 个 key 的生产 Redis 上跑了 {{count('keys_block') > 1 ? str(count('keys_block')) + ' 次' : ''}}KEYS。
+      Redis 是单线程的，那十几秒里它只在给你一个人干活，全站的请求都在排队。
+      redis.conf 里本来有一行 rename-command KEYS ""，前面被人加了个 #，后面写着「TODO 灰度环境验证后再打开」。
+
+  - id: loading
+    when: count('restart_redis') >= 2
+    title: LOADING
+    badge: "⌛"
+    rank: -1
+    comment: |
+      你重启了 {{count('restart_redis')}} 次 Redis。每次它都花 4 分钟把 16G 数据从 RDB 原样读回内存，
+      这 4 分钟里所有请求都收到 LOADING。读回来之后，内存还是满的——因为那些垃圾数据被你亲手持久化了。
+
+  - id: relogin
+    when: evicted_sess_mb > 800
+    title: 早上好，请重新登录
+    badge: "🔑"
+    rank: -1
+    comment: |
+      改成 {{policy_name == 'noeviction' ? '淘汰策略' : policy_name}} 之后写入立刻恢复了，看起来是个好主意。
+      但 Redis 淘汰掉了 {{commas(round(logged_out))}} 个用户的登录态和购物车——
+      {{#if did('volatile')}}
+      volatile-* 只会淘汰有过期时间的 key。真正的垃圾 item:null:* 没有 TTL，一个都没被动。
+      {{else}}
+      LRU 按最近访问时间挑：睡着的用户的登录态最「冷」，爬虫刚写进去的垃圾 key 反而很「热」。
+      {{/if}}
+      早上 8 点，客服电话被打爆了。
+
+  - id: avalanche
+    when: did('wide_delete') || (policy == 6 && did('volatile'))
+    title: 雪崩制造机
+    badge: "🏔️"
+    rank: -1
+    comment: |
+      {{#if did('wide_delete')}}
+      你的删除模式把 item:sku:* 也扫了进去，几百万条商品缓存同时消失。
+      {{else}}
+      volatile-ttl 优先淘汰 TTL 最短的 key——那正是 1 小时过期的商品缓存。
+      {{/if}}
+      所有商品详情请求都打到了商品库上，商品库的 CPU 冲到了顶。复盘会上 DBA 看你的眼神很复杂。
+
+  - id: null_hunter
+    when: "!buggy && null_mb < 1500"
+    title: 空值猎人
+    badge: "🏆"
+    rank: 1
+    good: true
+    comment: |
+      从 OOM 报错一路追到 item:null:*，从 600 个 \x00 追到一个以为是过期时间、其实是 SETRANGE offset 的参数。
+      回滚、SCAN 加 UNLINK 分批清理，{{did('block_crawler') ? '顺手把爬虫封了，' : ''}}没有动任何一个用户的登录态和购物车。
+      复盘文档里，你写下了那句话：「空值缓存一定要有 TTL，Redis 里的持久数据和缓存要分开放」。
+      {{count('restart_redis') > 0 ? '（唯一的瑕疵是中途重启了一次 Redis。）' : ''}}
+
+  - id: tap_off
+    when: "!buggy"
+    title: 只关了水龙头
+    badge: "🚰"
+    rank: 0
+    good: true
+    comment: |
+      item-service 回滚了，不会再有新的空值 key。服务也恢复了。
+      但 {{commas(null_keys)}} 个没有过期时间的垃圾 key 还占着 {{fixed(null_mb / 1024, 1)}}G 内存，它们永远不会自己消失。
+      {{#if maxmem > conf_maxmem}}
+      而且你调大的 maxmemory 没有 CONFIG REWRITE，下次重启就会回到 {{fixed(conf_maxmem / 1024, 0)}}G，然后瞬间写满。
+      {{/if}}
+
+  - id: tourniquet
+    when: null_mb < 1500 && crawl_eff == 0
+    title: 封了 IP，没封 bug
+    badge: "🩹"
+    rank: 0
+    good: true
+    comment: |
+      爬虫封了，垃圾 key 清了，服务恢复了。
+      但 item-service v3.8.0 还在线上，每个用户点开一个已下架的商品，都会留下一个永不过期的 key。
+      {{range2_on ? '爬虫已经换过一次 IP 段了，' : '爬虫随时会换个 IP 段回来，'}}到时候就是下一次凌晨三点。
+
+  - id: time_bomb
+    when: buggy
+    title: 定时炸弹
+    badge: "💣"
+    rank: -1
+    comment: |
+      服务恢复了。你松了一口气，合上电脑。
+      但{{crawl_eff > 0 ? '爬虫还在跑，' : '爬虫是封了，可'}}item-service 每秒还在写 {{commas(round(null_rate_mb / 60 * 1490))}} 个永不过期的空值 key。
+      按这个速度，{{fill_eta < 60 ? str(round(fill_eta)) + ' 分钟' : fixed(fill_eta / 60, 1) + ' 小时'}}之后，内存会再满一次。
+
+  - id: survivor
+    title: 凌晨的幸存者
+    badge: "☕"
+    rank: 0
+    comment: |
+      事故结束了。不算漂亮，但你活下来了。
+
+report:
+  loss: loss
+  stats:
+    - { label: 空值 key 峰值, value: "{{commas(round(peak_null))}} 个" }
+    - { label: 被拒绝的写入, value: "{{commas(round(failed_writes))}} 次" }
+    - { label: 被踢下线的用户, value: "{{commas(round(logged_out))}} 人" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+
+fallback:
+  - "zsh: command not found: {{cmd}}（你在慌乱中敲错了命令。）"
+  - "{{cmd}}: command not found（手在抖。深呼吸。）"
+  - "bash: {{cmd}}: 未找到命令。凌晨三点的你，和白天的你不是同一个人。"
+  - "{{cmd}}: command not found（要不先看看 help？）"

@@ -1,0 +1,4 @@
+# 一直在看，一句话不说，也不止血
+# expect: taken_over
+mysql -h prod-mysql-02 -e "SHOW REPLICA STATUS\G"
+@wait 150

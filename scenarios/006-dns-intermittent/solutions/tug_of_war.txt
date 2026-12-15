@@ -1,0 +1,14 @@
+# 一直扩 CoreDNS，一直被 dns-autoscaler 改回去
+# expect: tug_of_war
+kubectl top pods -n kube-system
+kubectl -n kube-system scale deploy/coredns --replicas=6
+@wait 3
+kubectl -n kube-system get pods -l k8s-app=kube-dns
+kubectl -n kube-system scale deploy/coredns --replicas=8
+@wait 3
+kubectl -n kube-system scale deploy/coredns --replicas=10
+@wait 3
+kubectl -n data delete job geo-backfill-29928600
+kubectl -n data patch cronjob geo-backfill -p '{"spec":{"suspend":true}}'
+@wait 5
+incident resolve

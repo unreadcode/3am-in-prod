@@ -1,0 +1,79 @@
+name: 🚨 关卡提案
+description: 想写一个新关卡，或者希望有人写某个事故
+labels: ["level"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先开个 issue 说说想写的事故，可以避免和别人撞车。不用写完整设计，几句话就行。
+        动手之前可以读一下 [关卡编写指南](https://github.com/unreadcode/3am-in-prod/blob/main/docs/scenario-guide.md)。
+
+        请不要出现真实公司的名字、内部系统名或任何敏感信息。
+  - type: input
+    id: title
+    attributes:
+      label: 事故标题
+      description: 像选关页那样，一个时间加一句话。
+      placeholder: 02:30 定时任务跑了两遍
+    validations:
+      required: true
+  - type: dropdown
+    id: domain
+    attributes:
+      label: 领域
+      options:
+        - 数据库
+        - 缓存
+        - 消息队列
+        - 容器与编排
+        - 网络与 DNS
+        - 系统与磁盘
+        - 发布与配置
+        - 证书与安全
+        - 其他
+    validations:
+      required: true
+  - type: dropdown
+    id: difficulty
+    attributes:
+      label: 预想的难度
+      options:
+        - 入门
+        - 简单
+        - 中等
+        - 困难
+        - 地狱
+  - type: textarea
+    id: story
+    attributes:
+      label: 玩家醒来时看到什么
+      description: 告警、群里的第一句话、业务上的损失。
+    validations:
+      required: true
+  - type: textarea
+    id: root-cause
+    attributes:
+      label: 根因，以及怎么一步步查到它
+      description: 会写进 issue 里，属于剧透，没关系。
+  - type: textarea
+    id: traps
+    attributes:
+      label: 直觉正确但会出事的操作
+      description: 好关卡至少有两三个。比如「重启一下」「扩容」「先删掉再说」。
+  - type: textarea
+    id: endings
+    attributes:
+      label: 想到的结局和称号
+      placeholder: |
+        🏆 幂等侦探：找到重复执行的原因，补上分布式锁，退款
+        🔁 再跑一遍：手动补跑了任务，扣了第三次钱
+  - type: dropdown
+    id: who
+    attributes:
+      label: 谁来写
+      options:
+        - 我自己来写
+        - 我自己写，用 AI 辅助（skill）
+        - 只是提个想法，希望有人来写
+    validations:
+      required: true

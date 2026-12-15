@@ -1,0 +1,8 @@
+# 听实习生的，写个循环一直 renew：失败 5 次后被限流
+# expect: rate_limited
+while true; do cmctl renew api-example-shop-com -n prod; sleep 60; done
+@wait 15
+incident update 正在重试签发证书
+@wait 10
+kubectl describe order -n prod
+incident resolve

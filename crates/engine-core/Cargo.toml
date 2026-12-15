@@ -1,0 +1,27 @@
+[package]
+name = "engine-core"
+description = "凌晨三点：事故模拟引擎核心（纯逻辑，不依赖 wasm）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["yaml"]
+# 解析 YAML 剧本（CLI 和测试用）。浏览器里加载的是构建时由 CLI 编译好的 JSON，
+# 这样 WASM 不用带 YAML 解析器（它会让体积翻好几倍）。
+yaml = ["dep:serde-saphyr"]
+# 从 Rust 结构体导出剧本 JSON Schema
+schema = ["dep:schemars"]
+# 为对外数据结构生成 TypeScript 类型（由 engine-wasm 打开）
+wasm = ["dep:tsify", "dep:wasm-bindgen"]
+
+[dependencies]
+serde.workspace = true
+serde-saphyr = { workspace = true, optional = true }
+serde_json.workspace = true
+indexmap.workspace = true
+schemars = { workspace = true, optional = true }
+tsify = { version = "0.5", optional = true, default-features = false, features = ["js"] }
+wasm-bindgen = { version = "0.2", optional = true }
+

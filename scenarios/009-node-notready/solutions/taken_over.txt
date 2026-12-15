@@ -1,0 +1,3 @@
+# 什么都不做，看着它一台台倒下
+# expect: taken_over
+@wait 240

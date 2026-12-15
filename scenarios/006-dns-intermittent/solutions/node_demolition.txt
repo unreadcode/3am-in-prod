@@ -1,0 +1,13 @@
+# 报错集中在 07/11/12，那就把节点踢了
+# expect: node_demolition
+kubectl drain k8s-node-07
+kubectl drain k8s-node-07 --ignore-daemonsets --delete-emptydir-data
+@wait 3
+kubectl get pods -n data -o wide
+kubectl drain k8s-node-11 --ignore-daemonsets --delete-emptydir-data
+kubectl drain k8s-node-12 --ignore-daemonsets --delete-emptydir-data
+@wait 3
+kubectl get pods -n data -o wide
+kubectl -n data patch cronjob geo-backfill -p '{"spec":{"suspend":true}}'
+@wait 5
+incident resolve

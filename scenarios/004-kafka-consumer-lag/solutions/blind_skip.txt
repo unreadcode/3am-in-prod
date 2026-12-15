@@ -1,0 +1,20 @@
+# 跳过了毒消息，但从没看过它们是什么
+# expect: blind_skip
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --describe --group order-sync
+kubectl logs deploy/order-sync -n prod
+kubectl rollout history deploy/payment-service -n prod
+kubectl rollout undo deploy/payment-service -n prod
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --to-offset 18961208 --topic order-events:7 --execute
+kubectl scale deploy/order-sync --replicas=12 -n prod
+@wait 3
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --shift-by 1 --topic order-events:3 --execute
+kubectl scale deploy/order-sync --replicas=12 -n prod
+@wait 4
+kubectl scale deploy/order-sync --replicas=0 -n prod
+kafka-consumer-groups.sh --bootstrap-server prod-kafka-01:9092 --group order-sync --reset-offsets --shift-by 1 --topic order-events:10 --execute
+kubectl scale deploy/order-sync --replicas=12 -n prod
+incident update 毒消息都跳过了，积压在消化
+@wait 15
+incident resolve

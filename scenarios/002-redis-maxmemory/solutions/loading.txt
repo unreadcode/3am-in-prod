@@ -1,0 +1,12 @@
+# 重启 Redis：数据原样加载回来，再重启一次也一样
+# expect: loading
+ssh prod-redis-01
+sudo systemctl restart redis-server
+@wait 5
+systemctl restart redis-server
+@wait 5
+exit
+kubectl rollout undo deploy/item-service -n prod
+redis-cli -h prod-redis-01 --scan --pattern 'item:null:*' | xargs -n 1000 redis-cli -h prod-redis-01 del
+@wait 3
+incident resolve

@@ -1,0 +1,5 @@
+# 清了垃圾 key，服务恢复了；但爬虫和 bug 都还在
+# expect: time_bomb
+redis-cli -h prod-redis-01 --scan --pattern 'item:null:*' | xargs -L 1000 redis-cli -h prod-redis-01 unlink
+@wait 2
+incident resolve

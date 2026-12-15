@@ -1,0 +1,23 @@
+# 找到了 /var/lib/fluent-bit，逐台清掉，但没回滚、没加上限、ES 也没管
+# expect: time_bomb
+ssh k8s-node-02
+du -sh /var/lib/*
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-01
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-03
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-04
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-06
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+@wait 8
+incident resolve

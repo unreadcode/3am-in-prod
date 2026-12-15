@@ -1,0 +1,4 @@
+# 看到复制线程都是 Yes，就宣布恢复
+# expect: fake_resolve
+mysql -h prod-mysql-02 -e "SHOW REPLICA STATUS\G"
+incident resolve

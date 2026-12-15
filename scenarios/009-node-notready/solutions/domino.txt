@@ -1,0 +1,32 @@
+# 先把出问题的节点 drain 掉（Pod 挤到别处），后来才找到 fluent-bit；最终修好了，但骨牌已经倒过一轮
+# expect: domino
+kubectl describe node k8s-node-01
+kubectl drain k8s-node-01 --ignore-daemonsets --delete-emptydir-data
+kubectl delete node k8s-node-02
+@wait 5
+ssh k8s-node-01
+du -sh /var/lib/*
+exit
+kubectl rollout undo ds/fluent-bit -n logging
+page logging
+ssh k8s-node-01
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-02
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-03
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-04
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-05
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+ssh k8s-node-06
+rm -rf /var/lib/fluent-bit/buffer/*
+exit
+kubectl uncordon k8s-node-01
+@wait 12
+incident resolve

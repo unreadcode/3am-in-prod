@@ -1,0 +1,10 @@
+# 让 ProxySQL 把延迟的从库踢掉——读组里就没机器了
+# expect: read_blackout
+ssh proxysql-01
+mysql
+UPDATE mysql_servers SET max_replication_lag=60 WHERE hostgroup_id=20;
+LOAD MYSQL SERVERS TO RUNTIME;
+exit
+exit
+@wait 3
+incident resolve

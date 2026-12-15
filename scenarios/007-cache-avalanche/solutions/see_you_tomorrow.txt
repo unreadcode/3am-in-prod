@@ -1,0 +1,10 @@
+# 限流止血，等命中率自己回来，放开限流，宣布恢复
+# expect: see_you_tomorrow
+ssh prod-gw-01
+vim /etc/nginx/conf.d/goods.conf
+nginx -s reload
+@wait 10
+vim /etc/nginx/conf.d/goods.conf
+nginx -s reload
+@wait 3
+incident resolve

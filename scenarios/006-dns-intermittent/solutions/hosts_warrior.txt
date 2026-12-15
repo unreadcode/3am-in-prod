@@ -1,0 +1,13 @@
+# 绕开 DNS：在 Pod 的 /etc/hosts 里写死 ClusterIP
+# expect: hosts_warrior
+kubectl get svc -n prod
+kubectl exec -it deploy/checkout-api -n prod -- sh
+cat /etc/resolv.conf
+echo "10.96.142.17 inventory-svc" >> /etc/hosts
+cat /etc/hosts
+exit
+@wait 5
+kubectl -n data delete job geo-backfill-29928600
+kubectl -n data patch cronjob geo-backfill -p '{"spec":{"suspend":true}}'
+@wait 5
+incident resolve

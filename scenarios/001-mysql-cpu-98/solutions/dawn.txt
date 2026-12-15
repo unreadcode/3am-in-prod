@@ -1,0 +1,26 @@
+# 一直在群里汇报，但一直没修好
+# expect: dawn
+incident update 正在排查
+@wait 20
+incident update 还在排查，数据库 CPU 很高
+@wait 20
+incident update 怀疑是数据库问题
+@wait 20
+incident update 正在联系 DBA
+@wait 20
+incident update 还在看
+@wait 20
+incident update 有点眉目了
+@wait 20
+incident update 再给我一点时间
+@wait 20
+incident update 马上
+@wait 20
+incident update 真的马上
+@wait 20
+incident update 快了快了
+@wait 20
+incident update ……
+@wait 20
+incident update 天快亮了
+@wait 20

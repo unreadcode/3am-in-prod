@@ -1,0 +1,33 @@
+# 最优解：日志 → 节点 dmesg 发现 conntrack 满 → 找到新上的 CronJob → ndots:5 → 暂停 Job、修 CronJob → 补容量
+# expect: ndots_hunter
+cat runbook.md
+kubectl logs deploy/checkout-api -n prod
+kubectl logs deploy/pricing-svc -n prod
+kubectl get pods -n prod -o wide
+kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide
+kubectl top pods -n kube-system
+ssh k8s-node-07
+dmesg -T | grep conntrack
+sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max
+sudo conntrack -S
+exit
+kubectl get pods -n data -o wide
+kubectl get cronjob -A
+kubectl describe cronjob geo-backfill -n data
+kubectl exec -n data geo-backfill-29928600-x7k2p -- cat /etc/resolv.conf
+kubectl -n data patch job geo-backfill-29928600 --type=merge -p '{"spec":{"suspend":true}}'
+kubectl -n data patch cronjob geo-backfill --type=merge -p '{"spec":{"jobTemplate":{"spec":{"template":{"spec":{"dnsConfig":{"options":[{"name":"ndots","value":"2"}]}}}}}}}'
+incident update 定位到数据组新上的 geo-backfill 任务 DNS 查询量过大（ndots:5 放大 5 倍），打满了 batch 节点的 conntrack 表。任务已暂停，正在补容量
+ssh k8s-node-07
+sudo sysctl -w net.netfilter.nf_conntrack_max=524288
+exit
+ssh k8s-node-11
+sudo sysctl -w net.netfilter.nf_conntrack_max=524288
+exit
+ssh k8s-node-12
+sudo sysctl -w net.netfilter.nf_conntrack_max=524288
+exit
+kubectl -n kube-system get cm dns-autoscaler -o yaml
+kubectl -n kube-system patch cm dns-autoscaler -p '{"data":{"linear":"{\"coresPerReplica\":256,\"nodesPerReplica\":16,\"min\":6,\"preventSinglePointFailure\":true}"}}'
+@wait 5
+incident resolve

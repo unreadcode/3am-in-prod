@@ -1,0 +1,11 @@
+# 听实习生的：重启数据库。好了几分钟，又炸了，再重启。
+# expect: restart_hero
+ssh prod-mysql-01
+top
+sudo systemctl restart mysqld
+@wait 20
+top
+systemctl restart mysqld
+@wait 30
+exit
+incident resolve

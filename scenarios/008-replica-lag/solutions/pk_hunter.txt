@@ -1,0 +1,50 @@
+# 最优解：先止血（规则 20：订单读走主库）→ 定位大事务 + 无索引 → 两台从库关 binlog 补索引 → 停掉 crontab → 追平后读切回从库
+# expect: pk_hunter
+cat runbook.md
+mysql -h prod-mysql-02 -e "SHOW REPLICA STATUS\G"
+ssh proxysql-01
+mysql
+SELECT rule_id, active, match_digest, destination_hostgroup, apply, comment FROM mysql_query_rules;
+UPDATE mysql_query_rules SET active=1 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+SAVE MYSQL QUERY RULES TO DISK;
+exit
+exit
+incident update 订单查询已临时切到主库（ProxySQL 应急规则 20），用户可以看到订单了。正在处理从库延迟。
+mysql -h prod-mysql-02
+SHOW PROCESSLIST;
+SHOW ENGINE INNODB STATUS\G
+SHOW RELAYLOG EVENTS IN 'relay-bin.012207' FROM 455 LIMIT 8;
+SHOW CREATE TABLE order_snapshot\G
+STOP REPLICA;
+SET GLOBAL super_read_only=OFF;
+SET SESSION sql_log_bin=0;
+ALTER TABLE order_snapshot ADD INDEX idx_snapshot_id(snapshot_id);
+SET GLOBAL super_read_only=ON;
+START REPLICA;
+exit
+mysql -h prod-mysql-03
+STOP REPLICA;
+SET GLOBAL super_read_only=OFF;
+SET SESSION sql_log_bin=0;
+ALTER TABLE order_snapshot ADD INDEX idx_snapshot_id(snapshot_id);
+SET GLOBAL super_read_only=ON;
+START REPLICA;
+exit
+ssh ops-tools-01
+crontab -l -u xiaozhou
+crontab -e -u xiaozhou
+exit
+incident update 根因：00:30 的清理任务在 order_snapshot（无主键）上一次删了 1824 万行，从库每个 event 都要全表扫。已在两台从库补索引，正在追平。
+@wait 12
+mysql -h prod-mysql-02 -e "SHOW REPLICA STATUS\G"
+mysql -h prod-mysql-03 -e "SHOW REPLICA STATUS\G"
+ssh proxysql-01
+mysql
+UPDATE mysql_query_rules SET active=0 WHERE rule_id=20;
+LOAD MYSQL QUERY RULES TO RUNTIME;
+SAVE MYSQL QUERY RULES TO DISK;
+exit
+exit
+@wait 3
+incident resolve

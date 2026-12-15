@@ -1,0 +1,7 @@
+# 改成 allkeys-lru：写入立刻恢复，但睡着的用户的登录态和购物车被淘汰了
+# expect: relogin
+redis-cli -h prod-redis-01
+config set maxmemory-policy allkeys-lru
+exit
+@wait 25
+incident resolve

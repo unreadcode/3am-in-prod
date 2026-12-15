@@ -1,0 +1,7 @@
+# 修好了，但从来没宣布恢复
+# expect: dawn
+ssh prod-waybill-07
+lsof +L1
+: > /proc/21877/fd/117
+curl -X POST localhost:8081/actuator/loggers/com.lanxing.waybill -H 'Content-Type: application/json' -d '{"configuredLevel":"INFO"}'
+@wait 240

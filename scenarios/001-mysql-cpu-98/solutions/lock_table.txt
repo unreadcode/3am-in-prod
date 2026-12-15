@@ -1,0 +1,11 @@
+# 用 COPY 算法加索引：整张表禁止写入 25 分钟
+# expect: mdl_assassin
+ssh report-worker-01
+kill -9 28714
+exit
+pt-kill --match-user report --kill --victims all
+mysql -h prod-mysql-01 -uroot -p
+ALTER TABLE orders ADD INDEX idx_created_at (created_at), ALGORITHM=COPY;
+@wait 26
+exit
+incident resolve

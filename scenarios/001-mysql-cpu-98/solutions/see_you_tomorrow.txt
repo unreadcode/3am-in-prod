@@ -1,0 +1,8 @@
+# 止血了，但 crontab 和索引都没管
+# expect: see_you_tomorrow
+ssh report-worker-01
+pkill -f daily_report
+exit
+pt-kill --match-user report --kill --victims all
+@wait 3
+incident resolve

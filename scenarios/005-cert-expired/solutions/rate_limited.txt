@@ -1,0 +1,27 @@
+# 不修配置，一直按 renew，被 LE 限流；修好以后还得干等限流窗口过去
+# expect: rate_limited
+cmctl renew api-example-shop-com -n prod
+@wait 2
+cmctl renew api-example-shop-com -n prod
+@wait 2
+cmctl renew api-example-shop-com -n prod
+@wait 2
+cmctl renew api-example-shop-com -n prod
+@wait 2
+cmctl renew api-example-shop-com -n prod
+@wait 2
+kubectl describe challenge -n prod
+kubectl get cm ingress-nginx-controller -n ingress-nginx -o yaml
+kubectl edit cm ingress-nginx-controller -n ingress-nginx
+cmctl renew api-example-shop-com -n prod
+@wait 3
+kubectl describe order -n prod
+incident update 证书续期被境外封禁拦了，已修复配置，但被 Let's Encrypt 限流，大约 40 分钟后可以重新签发
+@wait 15
+incident update 还在等 Let's Encrypt 的限流窗口
+@wait 15
+incident update 还在等，预计 15 分钟
+@wait 15
+cmctl renew api-example-shop-com -n prod
+@wait 3
+incident resolve

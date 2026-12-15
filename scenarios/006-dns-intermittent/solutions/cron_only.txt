@@ -1,0 +1,6 @@
+# 只暂停了 CronJob：已经在跑的 Job 不受影响，在低谷里宣布恢复
+# expect: fake_resolve
+kubectl get cronjob -n data
+kubectl patch cronjob geo-backfill -n data -p '{"spec":{"suspend":true}}'
+@wait 1
+incident resolve

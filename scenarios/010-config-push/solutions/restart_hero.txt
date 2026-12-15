@@ -1,0 +1,13 @@
+# 先回滚了昨晚的代码发版（没用），最后才回滚配置
+# expect: restart_hero
+kubectl rollout history deploy/promo-service -n prod
+kubectl rollout undo deploy/promo-service -n prod
+@wait 8
+kubectl logs deploy/promo-service -n prod
+curl -s 'http://nacos.prod.internal:8848/nacos/v1/cs/configs?dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod' > promo-service.properties
+sed -i 's/rate=0.1/rate=0.9/' promo-service.properties
+curl -X POST 'http://nacos.prod.internal:8848/nacos/v1/cs/configs' -d 'dataId=promo-service.properties&group=PROMO_GROUP&tenant=prod&type=properties' --data-urlencode 'content@promo-service.properties'
+@wait 2
+for ip in 10.244.1.34 10.244.2.40 10.244.3.21 10.244.4.12 10.244.5.17 10.244.6.29; do curl -s http://$ip:8080/internal/promo/config; echo; done
+kubectl get pods -n prod -o wide
+incident resolve

@@ -1,0 +1,20 @@
+# 另一条最优路线：先开详情降级止血，再开互斥锁、带抖动预热，然后关掉降级，修 cron
+# expect: off_peak
+kubectl logs deploy/goods-api -n prod
+cfgctl set goods-api goods.detail.degrade.enabled=true
+incident update 已打开商品详情降级（静态快照），库在恢复，正在定位根因
+mysql -h goods-db-01
+SHOW FULL PROCESSLIST;
+exit
+cfgctl history goods-api
+cfgctl set goods-api cache.rebuild.mutex.enabled=true
+ssh prod-job-01
+cat /var/log/goods-preload/preload.log
+cat /opt/jobs/goods-preload/preload.py
+./preload.py --ttl-jitter=1800
+@wait 4
+sed -i 's/--ttl 3600/--ttl 3600 --ttl-jitter 1800/' /etc/cron.d/goods-preload
+exit
+cfgctl set goods-api goods.detail.degrade.enabled=false
+@wait 3
+incident resolve

@@ -1,0 +1,58 @@
+name: 🐛 Bug
+description: 游戏卡住、报错、结局判错、页面显示不对
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        谢谢你来报 bug。同一个种子、同样的命令，游戏的结果是确定的，所以下面的信息越全，越容易复现。
+  - type: dropdown
+    id: level
+    attributes:
+      label: 关卡
+      options:
+        - 001 MySQL CPU 98%
+        - 002 Redis 内存打满
+        - 003 磁盘 100%
+        - 004 Kafka 消费积压 300 万
+        - 005 证书过期了
+        - 006 DNS 偶尔解析失败
+        - 007 缓存雪崩
+        - 008 主从延迟 40 分钟
+        - 009 节点 NotReady
+        - 010 会员节全场一折
+        - 选关页 / 开局页，不在某一关里
+        - 其他
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 模式
+      options:
+        - 值班模式
+        - 复盘模式
+        - 不确定
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你期望看到什么，实际看到了什么。截图很有用。
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: 你输入的命令
+      description: 按顺序贴上来。打到了结算单的话，点「复制战报文字」贴在这里，里面有单号和处理记录。
+      render: shell
+  - type: input
+    id: report-no
+    attributes:
+      label: 结算单单号
+      placeholder: INC-20261215-9626
+  - type: input
+    id: browser
+    attributes:
+      label: 浏览器和设备
+      placeholder: Chrome 131 / macOS，或者 iPhone Safari
