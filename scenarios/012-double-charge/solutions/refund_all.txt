@@ -1,0 +1,8 @@
+# 停了任务，但把今晚的续费全退了
+# expect: refund_all
+redis-cli -h billing-redis
+set job:switch:memberAutoRenewJobHandler off
+exit
+~/scripts/batch_refund.py --help
+~/scripts/batch_refund.py --period 2026-12 --mode all
+incident resolve

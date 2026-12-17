@@ -1,0 +1,4 @@
+# 什么都没做就宣布恢复
+# expect: fake_resolve
+cat runbook.md
+incident resolve

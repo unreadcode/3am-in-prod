@@ -1,0 +1,8 @@
+# 看了日志里的风控超时，直接上短超时 + fail-open，没去追为什么连接会被占着
+# expect: lucky
+kubectl logs deploy/order-api -n prod --tail=50
+cfgctl get order-api
+cfgctl set order-api risk.precheck.fail-open=true
+cfgctl set order-api risk.client.read-timeout-ms=1000
+@wait 5
+incident resolve

@@ -1,0 +1,17 @@
+# 看到推荐服务慢，直接把它重启了；最后才把 LB 的检查改对
+# expect: sisyphus
+ssh reco-01
+top
+systemctl restart reco-svc
+@wait 5
+exit
+ssh app-01
+tail -n 50 /data/logs/mall-api/app.log
+exit
+cfgctl get mall-api
+ssh lb-01
+sed -i 's#/health HTTP#/health/readiness HTTP#' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 2
+incident resolve

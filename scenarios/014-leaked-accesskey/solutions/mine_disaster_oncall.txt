@@ -1,0 +1,25 @@
+# 最优解（值班模式）：先停 key 止血、明知会断几分钟上传，马上给 order-service 换新 key；
+# 再删后门、全地域释放、恢复审计、提工单
+# expect: mine_disaster
+# mode: oncall
+cloud billing summary --group-by region
+cloud audit lookup
+cloud iam get-access-key-last-used --access-key-id LTAI5tFAKEci7Qx9dPloy
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+incident update ci-deploy 的 AccessKey 泄露了，被拿去海外开 GPU 挖矿，已停用。order-service 上传会断几分钟，正在换新 key
+cloud iam create-user --user order-oss
+cloud iam attach-policy --user order-oss --policy OSSFullAccess
+cloud iam create-access-key --user order-oss
+kubectl create secret generic order-oss-cred -n prod --from-literal=OSS_ACCESS_KEY_ID=LTAI5tFAKEoo9Tz3Kd6mB --from-literal=OSS_ACCESS_KEY_SECRET=FAKEsecretForGameOnly0oo9Tz3Kd6mBw --dry-run=client -o yaml | kubectl apply -f -
+kubectl rollout restart deployment/order-service -n prod
+cloud audit lookup --event-name CreateUser
+cloud iam delete-access-key --user ops-monitor --access-key-id LTAI5tFAKEr8mZq2Wn4xh
+cloud iam detach-policy --user ops-monitor --policy AdministratorAccess
+cloud iam delete-user --user ops-monitor
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+kubectl logs deploy/order-service -n prod
+cloud billing summary --group-by region
+cloud audit start-logging --name prod-audit
+cloud support create-ticket --title "AccessKey 泄露导致异常消费" --content "ci-deploy 的 AK 泄露，已停用、删除后门、释放全部实例，申请减免评估" --priority P1
+@wait 4
+incident resolve

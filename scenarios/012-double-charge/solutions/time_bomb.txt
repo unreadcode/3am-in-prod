@@ -1,0 +1,11 @@
+# 今晚处理得很好，但失败重试没关，只改了阻塞策略
+# expect: time_bomb
+redis-cli -h billing-redis
+set job:switch:memberAutoRenewJobHandler off
+exit
+jobctl update 37 --block DISCARD_LATER
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id --dry-run
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id
+incident update 重复扣款已全部原路退回，1~3 个工作日到账，用户无需操作
+@wait 2
+incident resolve

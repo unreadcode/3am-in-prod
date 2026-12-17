@@ -1,0 +1,12 @@
+# 连接池调到 500 + 重启，Too many connections 以后再把 max_connections 调到 5000：mysqld 被 OOM Killer 杀掉
+# expect: innocent_db
+kubectl logs deploy/order-api -n prod --tail=50
+cfgctl set order-api spring.datasource.hikari.maximum-pool-size=500
+kubectl rollout restart deploy/order-api -n prod
+@wait 5
+mysql -h order-db-01
+SHOW VARIABLES LIKE 'max_connections';
+SET GLOBAL max_connections = 5000;
+exit
+@wait 3
+incident resolve

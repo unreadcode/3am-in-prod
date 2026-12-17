@@ -1,0 +1,10 @@
+# 库「看起来」是罪魁祸首：重启 MySQL
+# expect: innocent_db
+kubectl logs deploy/order-api -n prod --tail=50
+ssh order-db-01
+top
+sudo systemctl restart mysqld
+exit
+@wait 6
+kubectl logs deploy/order-api -n prod --tail=50
+incident resolve

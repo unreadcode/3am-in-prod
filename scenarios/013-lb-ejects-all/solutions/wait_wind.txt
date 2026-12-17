@@ -1,0 +1,17 @@
+# 什么都不改，安抚群里，等推荐模型自己加载完
+# expect: wait_wind
+ssh reco-01
+tail /data/logs/reco/reload.log
+exit
+incident update 推荐服务在加载新模型，导致健康检查超时，等它加载完就会恢复
+@wait 20
+incident update 还在加载，进度正常
+@wait 20
+incident update 还在加载，预计五点多
+@wait 20
+incident update 快了
+@wait 20
+incident update 快了快了
+@wait 20
+@wait 10
+incident resolve

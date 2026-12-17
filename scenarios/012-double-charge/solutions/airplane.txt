@@ -1,0 +1,3 @@
+# 直接睡觉
+# expect: airplane
+airplane-mode

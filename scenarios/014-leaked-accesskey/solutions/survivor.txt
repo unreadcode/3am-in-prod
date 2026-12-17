@@ -1,0 +1,17 @@
+# 先停 key 止血，再给 ci-deploy 建新 key 换进 order-service（上传断了一阵），后门和机器都清了，但没提工单
+# expect: survivor
+cloud audit lookup
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+cloud audit lookup --event-name CreateUser
+cloud iam delete-access-key --user ops-monitor --access-key-id LTAI5tFAKEr8mZq2Wn4xh
+cloud iam detach-policy --user ops-monitor --policy AdministratorAccess
+cloud iam delete-user --user ops-monitor
+kubectl logs deploy/order-service -n prod
+cloud iam create-access-key --user ci-deploy
+kubectl create secret generic order-oss-cred -n prod --from-literal=OSS_ACCESS_KEY_ID=LTAI5tFAKEnw4Hq7Lc2vT --from-literal=OSS_ACCESS_KEY_SECRET=FAKEsecretForGameOnly0nw4Hq7Lc2vTk --dry-run=client -o yaml | kubectl apply -f -
+kubectl rollout restart deploy/order-service -n prod
+@wait 3
+kubectl logs deploy/order-service -n prod
+@wait 2
+incident resolve

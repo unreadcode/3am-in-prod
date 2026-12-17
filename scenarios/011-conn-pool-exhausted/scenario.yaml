@@ -1,0 +1,2732 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 00:47 连接池被打满，数据库却很闲
+#
+# 隐藏根因：
+#   618 前一晚 22:31，交易组阿杰发布了 order-api v3.14.0：「下单前接入风控 SaaS 预校验（防羊毛党）」。
+#   他把 riskClient.precheck() 直接加进了 OrderService.createOrder() 里——这个方法上挂着 @Transactional，
+#   前面已经 INSERT 了订单、扣了库存（行锁）、核销了优惠券。风控客户端的 read-timeout-ms 照抄了 SaaS 文档示例里的 30000。
+#   压测时 SaaS 的 P99 只有 120ms，所以没人觉得有问题。
+#   00:31 起风控 SaaS 自己扛不住 618 零点的量，precheck 接口 P99 涨到 26 秒以上。
+#   于是每一单都拿着一个数据库连接、开着一个事务、锁着一行库存，在那儿等一个 HTTP 回包：
+#   8 个 Pod × 50 个连接 = 400 个连接，每个占 26 秒，整个 order-api 每秒只能下 13 单（平时 330 单/秒）。
+#   其余请求在 Hikari 里排队 30 秒后报 Connection is not available, request timed out after 30000ms。
+#   MySQL 上看到的是 400 个 Sleep 连接、400 个 trx_query=NULL 的事务：库一点都不忙，CPU 7%。
+#   为什么不会自己好：SaaS 一整晚都慢；用户会狂点重试，排队只会更长。
+#
+# 数值模型（Little 定律）：
+#   连接持有时间 hold = 0.035s + min(风控耗时 26.4s, read-timeout)；order-api 吞吐上限 = 可用连接 / hold。
+#   要扛住 330 单/秒的峰值，hold 必须 < 400 / 330 ≈ 1.2s。
+#   order-api 想要的连接 = 副本数 × min(池大小, 每 Pod 请求率 × hold)，和 pay-api（72）一起抢 max_connections 600 - 46（其他账号）。
+#   抢不到的时候按需求比例分：order-api 越贪，pay-api 越拿不到，支付回调开始失败。
+#   连接超过 2400 个，mysqld 内存撑爆，被 OOM Killer 杀掉。
+#
+# 正确姿势：告警 → order-api 日志 Hikari 超时 30000ms → MySQL 很闲、processlist 全是 Sleep →
+#   innodb_trx 里 400 个开着不提交的事务（trx_query NULL，最老 26 秒）→ actuator 里 hikaricp.connections.usage 平均 26 秒 →
+#   jstack：http 线程卡在 RiskClient.precheck 的 socketRead，栈下面是 TransactionInterceptor → 发布记录 / git show：远程调用在事务里。
+#   止血：cfgctl 关掉风控预校验，或者 read-timeout-ms 调到 ≤1000 并打开 fail-open（超时放行，白天异步复核），或者回滚到 v3.13.2。
+#   防复发（最好结局）：fail-open + 短超时留在配置里，以后 SaaS 再慢，一单最多多占 1 秒连接；复盘写「事务里不做远程调用」。
+#
+# 主要的坑（都是数值模拟）：
+#   - 把连接池从 50 调到 500（要重启 Pod 才生效）：8 × 500 = 4000，抢光 max_connections 600，pay-api 拿不到连接，
+#     支付回调失败；order-api 自己的吞吐几乎没变（还是每个连接等 26 秒）。
+#   - 再把 max_connections 调大：连接放进来了，mysqld 每个连接几 MB，2400 个以上被 OOM Killer 杀掉。
+#   - 扩容 order-api：同上，每个新 Pod 自带 50 个连接。
+#   - 重启 order-api：滚动重启 4 分钟，期间少两个 Pod；起来以后 1 秒钟内池子又满了。
+#   - 在 MySQL 里批量 KILL Sleep 连接 / 长事务：事务回滚了，但优惠券是远程核销的，提交时连接已断，
+#     catch 块只补偿 RiskException，券就这么被吞了；pt-kill 不加 --match-user 还会把 pay-api 的连接一起杀掉。
+#     Hikari 一分钟内补满，又是 400 个等风控的事务。
+#   - 重启 MySQL：下单、支付全挂 3 分钟，buffer pool 冷启动，所有在途事务回滚、优惠券被吞。
+#   - 只把 read-timeout 调短、不开 fail-open：连接池是不堵了，可每一单都「风控校验超时」被拒——下单失败率 100%，只是失败得很快。
+#   - 关掉预校验 / 回滚版本：今晚能止血，但风控早上 8 点会把开关打回去 / 阿杰会原样重新发布，事务里的远程调用还在。
+#
+# 线索地图：order-api 日志（Hikari 30000ms 超时、RiskClient Read timed out）· order-db-01 的 top / processlist / Threads_running（库很闲）·
+#   innodb_trx / SHOW ENGINE INNODB STATUS（几百个 trx_query=NULL 的事务）· Pod 里 hikaricp.connections.usage（借 26 秒）·
+#   jstack（precheck 在 TransactionInterceptor 里）· ~/order-api 的 git show（diff）· cfgctl get / history（30000ms、fail-open=false）·
+#   风控 SaaS 状态页 / curl 计时（26 秒）· kubectl rollout history（22:31 v3.14.0）。
+#
+# 结局（按匹配顺序）：airplane 飞行模式 -3 · taken_over 老板耐心耗尽 -3 · innocent_db 重启 MySQL / mysqld OOM -3 ·
+#   coupon_shredder 批量 KILL -2 · fail_closed 只调短超时不开 fail-open 就宣布 -2 · fake_resolve -2 · dawn -2 ·
+#   crowd 调大池子 / 扩容 / 调大 max_connections -1 · restart_loop 重启 ≥2 次 -1 ·
+#   no_calls_in_trx 短超时(≤1000ms)+fail-open 且看到「远程调用在事务里」+1 · lucky 同样的配置但没找到根因 0 ·
+#   time_machine 回滚到 v3.13.2 0 · unplugged（兜底）关掉预校验 0。
+
+schema_version: 1
+id: conn-pool-exhausted
+title: "00:47 连接池被打满，数据库却很闲"
+summary: 618 零点刚过，下单接口转圈 30 秒然后「系统繁忙」。连接池 50/50，排队的线程越来越多——可数据库 CPU 只有 7%，闲得发慌。
+authors: [unreadcode]
+difficulty: 3
+domain: database
+tags: [MySQL, HikariCP, Spring, 事务, 连接池, 外部依赖]
+
+teaser:
+  date: 6月18日 星期四
+  notifications:
+    - { app: 告警中心, time: "00:35", title: "[P0] order-api", text: "下单失败率 41%，HikariPool-1 Connection is not available" }
+    - { app: 告警中心, time: "00:39", title: "[P1] order-api", text: "Hikari pending threads 1,440，连接池使用率 100%" }
+    - { app: 【P0】618下单故障群, time: "00:43", title: 阿珍, text: "@值班 用户点提交订单转圈半分钟然后提示系统繁忙！！" }
+    - { app: 电话, time: "00:46", title: 王总, text: 未接来电（2） }
+
+clock:
+  start: "00:47"
+  already_elapsed: 12      # 00:35 开始大面积失败
+  max_minutes: 240         # 04:47，六月的北京，天正好亮
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P0] order-api     下单失败率 {{fixed(order_err * 100, 1)}}%  已持续 12 分钟
+  [P1] order-api     HikariPool-1 active 50/50，pending {{wpp}}（每个 Pod）
+  [P2] order-db-01   Threads_connected {{connected}} / {{max_conn}}，CPU {{fixed(db_cpu, 1)}}%
+
+  00:47。618 零点场开闸才 47 分钟，手机在床头柜上震得要掉下去。
+  你是本周交易域的值班。你打开电脑，眯着眼连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】618下单故障群"
+  me: 值班工程师（你）
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: 阿珍, title: 客服主管 }
+    ops:    { name: Tina, title: 大促运营 }
+    intern: { name: 小李, title: 实习生 }
+    dev:    { name: 阿杰, title: 交易组后端 }
+    pay:    { name: 老何, title: 支付组后端 }
+    risk:   { name: 老周, title: 风控负责人 }
+    dba:    { name: 老张, title: DBA }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  pool:            { init: 50, min: 1, max: 5000, doc: 正在运行的 Pod 实际用的 Hikari maximum-pool-size }
+  pool_cfg:        { init: 50, min: 1, max: 5000, doc: 配置中心里的 maximum-pool-size（重启 Pod 才生效） }
+  pods:            { init: 8, min: 1, max: 64, doc: order-api 副本数 }
+  old_pods:        { init: 8, doc: 扩容之前的副本数（新 Pod 启动中） }
+  scale_left:      { init: 0, min: 0, doc: 新 Pod 还要几分钟 Ready }
+  roll_left:       { init: 0, min: 0, doc: 滚动重启 / 回滚还剩几分钟 }
+  roll_kind:       { init: 0, doc: "0 restart, 1 undo" }
+  roll_pending:    { init: 0, doc: 有一次滚动正在进行，结束时要换上新的池子大小 / 镜像 }
+  max_conn_peak:   { init: 600, doc: 你调到过的最大 max_connections }
+  pod_born:        { init: -136, doc: 当前这批 Pod 创建于第几分钟（22:31 发版） }
+  rs:              { init: 0, doc: ReplicaSet 换了几代（决定 Pod 名字） }
+  img:             { init: 0, doc: "0 = v3.14.0（带风控预校验），1 = v3.13.2" }
+  img_target:      { init: 0 }
+  t_ms:            { init: 30000, min: 1, max: 600000, doc: risk.client.read-timeout-ms }
+  max_conn:        { init: 600, min: 10, max: 100000, doc: MySQL max_connections（运行时） }
+  conf_max_conn:   { init: 600, doc: my.cnf 里的 max_connections }
+  db_down_left:    { init: 0, min: 0 }
+  bp_warm:         { init: 1, min: 0.2, max: 1, doc: buffer pool 热度 }
+  kill_left:       { init: 0, min: 0, doc: 批量 KILL 之后的混乱还剩几分钟 }
+  kill_pay:        { init: 0, min: 0, doc: pay-api 的连接也被杀了 }
+  killed_trx:      { init: 0, doc: 你 KILL 掉的事务数 }
+  pay_killed:      { init: 0, doc: 批量 KILL 时连 pay-api 的连接也杀了几次 }
+  err_prev:        { init: 0.97 }
+  cur:             { init: 0, doc: exec 进了哪个 Pod }
+  from_db:         { init: 0, doc: mysql 客户端是在 order-db-01 上开的 }
+  last_cfg:        { init: 0, doc: 最近一次改的配置（cfgctl history 显示用） }
+  last_old:        { init: 0 }
+  last_new:        { init: 0 }
+  coupons_lost:    { init: 0, doc: 被吞掉的优惠券 }
+  failed_orders:   { init: 230000, doc: 醒来之前 12 分钟已经失败的下单 }
+  failed_pay:      { init: 0 }
+  peak_wait:       { init: 1440 }
+  peak_conn:       { init: 518 }
+  healthy_minutes: { init: 0 }
+  boss_patience:   { init: 100, min: 0, max: 100 }
+  cs_anger:        { init: 45, min: 0, max: 100 }
+  boss_calls:      { init: 0 }
+  loss:            { init: 132000, doc: 你醒来之前 12 分钟的损失 }
+
+flags:
+  precheck: true        # risk.precheck.enabled
+  fail_open: false      # risk.precheck.fail-open
+  vendor_ok: false      # 风控 SaaS 恢复正常（今晚不会）
+
+derived:
+  db_down: db_down_left > 0
+  # ---- 流量：618 零点场之后慢慢回落，早上 6 点半以后又涨
+  D: "hour < 6.5 ? max(100, 330 - max(0, hour - 0.78) * 70) : 100 + (hour - 6.5) * 140"
+  Deff: "D * (1 + 0.35 * err_prev)"
+  # ---- 风控
+  risk_on: precheck && img == 0
+  risk_lat: "vendor_ok ? 0.12 : 26.4"
+  t_s: t_ms / 1000
+  call_s: "risk_on ? min(risk_lat, t_s) : 0"
+  to_frac: "!risk_on ? 0 : t_s < risk_lat ? 1 : 0.21"
+  reject: "fail_open ? 0 : to_frac"
+  hold: 0.035 + call_s
+  # ---- 连接
+  ready: "max(1, pods - (roll_left > 0 ? 2 : 0) - (scale_left > 0 ? max(0, pods - old_pods) : 0))"
+  o_want: "ready * min(pool, Deff / ready * hold + 4)"
+  p_want: 72
+  misc: 46
+  avail: max_conn - misc
+  over: "o_want + p_want > avail"
+  o_conn: "db_down ? 0 : over ? avail * o_want / (o_want + p_want) : o_want"
+  p_conn: "db_down ? 0 : over ? avail * p_want / (o_want + p_want) : p_want"
+  lockw: "hold > 2 ? o_conn * 0.12 : 0"
+  cap: "db_down ? 0 : max(0, o_conn - lockw) / hold"
+  served: min(Deff, cap)
+  ok_rate: "served * (1 - reject) * (kill_left > 0 ? 0.5 : 1)"
+  order_err: "db_down ? 1 : clamp(1 - ok_rate / Deff + 0.002, 0, 1)"
+  pay_err: "db_down ? 1 : clamp((1 - p_conn / p_want) * 0.95 + (kill_pay > 0 ? 0.3 : 0) + 0.001, 0, 1)"
+  err: max(order_err, pay_err)
+  ok_now: order_err < 0.02 && pay_err < 0.02
+  # ---- 展示
+  waiting: "db_down ? ready * 180 : min(ready * 180, max(0, Deff - cap) * 30)"
+  wpp: round(waiting / ready)
+  act: "min(pool, round(o_conn / ready))"
+  pool_pct: "clamp(o_conn / (ready * pool) * 100, 0, 100)"
+  connected: "db_down ? 0 : round(min(max_conn, o_conn + p_conn + misc))"
+  idle_trx: "db_down ? 0 : round(risk_on && hold > 1 ? o_conn * 0.94 : served * hold * 0.6)"
+  trx_age: "round(min(risk_lat, t_s))"
+  qps: "db_down ? 0 : served * 11 + 1350"
+  db_cpu: "db_down ? 0 : clamp((3 + qps * 0.0027) * (bp_warm < 0.95 ? 2.6 : 1) + connected * 0.002 + noise(0.6), 1, 99)"
+  tr: "db_down ? 0 : round(2 + qps / 900 + abs(noise(1.5)))"
+  risk_p99: "risk_on ? min(risk_lat, t_s) * 1000 : 0"
+  usage_ms: "round(hold * 1000)"
+  robust: "fail_open && t_ms <= 1000 && img == 0"
+  rsh: "img == 1 ? (rs % 2 == 0 ? '69d7b8c5f' : 'c7f5b98d4') : (rs % 3 == 0 ? '7f9c6d5b8' : rs % 3 == 1 ? '5d8b7c49f' : '84c6f9d7b')"
+  page: "(minute - pod_born) < 2 ? str((minute - pod_born) * 50 + 9) + 's' : (minute - pod_born) < 60 ? str(minute - pod_born) + 'm' : str(floor((minute - pod_born) / 60)) + 'h' + str((minute - pod_born) % 60) + 'm'"
+  ver: "img == 1 ? 'v3.13.2' : 'v3.14.0'"
+  sx0: "(0 + rs * 5) % 16 == 0 ? 'k2x9m' : (0 + rs * 5) % 16 == 1 ? '4pd7q' : (0 + rs * 5) % 16 == 2 ? 'wn38c' : (0 + rs * 5) % 16 == 3 ? 'h6tzv' : (0 + rs * 5) % 16 == 4 ? '9zb5r' : (0 + rs * 5) % 16 == 5 ? 'cm47j' : (0 + rs * 5) % 16 == 6 ? 'qf83w' : (0 + rs * 5) % 16 == 7 ? 't5vxn' : (0 + rs * 5) % 16 == 8 ? 'r7jk2' : (0 + rs * 5) % 16 == 9 ? 'b3wq8' : (0 + rs * 5) % 16 == 10 ? 'x9mfd' : (0 + rs * 5) % 16 == 11 ? 'v2cn6' : (0 + rs * 5) % 16 == 12 ? 'g8hl4' : (0 + rs * 5) % 16 == 13 ? 'n6s2t' : (0 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  sx1: "(1 + rs * 5) % 16 == 0 ? 'k2x9m' : (1 + rs * 5) % 16 == 1 ? '4pd7q' : (1 + rs * 5) % 16 == 2 ? 'wn38c' : (1 + rs * 5) % 16 == 3 ? 'h6tzv' : (1 + rs * 5) % 16 == 4 ? '9zb5r' : (1 + rs * 5) % 16 == 5 ? 'cm47j' : (1 + rs * 5) % 16 == 6 ? 'qf83w' : (1 + rs * 5) % 16 == 7 ? 't5vxn' : (1 + rs * 5) % 16 == 8 ? 'r7jk2' : (1 + rs * 5) % 16 == 9 ? 'b3wq8' : (1 + rs * 5) % 16 == 10 ? 'x9mfd' : (1 + rs * 5) % 16 == 11 ? 'v2cn6' : (1 + rs * 5) % 16 == 12 ? 'g8hl4' : (1 + rs * 5) % 16 == 13 ? 'n6s2t' : (1 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  sx2: "(2 + rs * 5) % 16 == 0 ? 'k2x9m' : (2 + rs * 5) % 16 == 1 ? '4pd7q' : (2 + rs * 5) % 16 == 2 ? 'wn38c' : (2 + rs * 5) % 16 == 3 ? 'h6tzv' : (2 + rs * 5) % 16 == 4 ? '9zb5r' : (2 + rs * 5) % 16 == 5 ? 'cm47j' : (2 + rs * 5) % 16 == 6 ? 'qf83w' : (2 + rs * 5) % 16 == 7 ? 't5vxn' : (2 + rs * 5) % 16 == 8 ? 'r7jk2' : (2 + rs * 5) % 16 == 9 ? 'b3wq8' : (2 + rs * 5) % 16 == 10 ? 'x9mfd' : (2 + rs * 5) % 16 == 11 ? 'v2cn6' : (2 + rs * 5) % 16 == 12 ? 'g8hl4' : (2 + rs * 5) % 16 == 13 ? 'n6s2t' : (2 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  sx3: "(3 + rs * 5) % 16 == 0 ? 'k2x9m' : (3 + rs * 5) % 16 == 1 ? '4pd7q' : (3 + rs * 5) % 16 == 2 ? 'wn38c' : (3 + rs * 5) % 16 == 3 ? 'h6tzv' : (3 + rs * 5) % 16 == 4 ? '9zb5r' : (3 + rs * 5) % 16 == 5 ? 'cm47j' : (3 + rs * 5) % 16 == 6 ? 'qf83w' : (3 + rs * 5) % 16 == 7 ? 't5vxn' : (3 + rs * 5) % 16 == 8 ? 'r7jk2' : (3 + rs * 5) % 16 == 9 ? 'b3wq8' : (3 + rs * 5) % 16 == 10 ? 'x9mfd' : (3 + rs * 5) % 16 == 11 ? 'v2cn6' : (3 + rs * 5) % 16 == 12 ? 'g8hl4' : (3 + rs * 5) % 16 == 13 ? 'n6s2t' : (3 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  sx4: "(4 + rs * 5) % 16 == 0 ? 'k2x9m' : (4 + rs * 5) % 16 == 1 ? '4pd7q' : (4 + rs * 5) % 16 == 2 ? 'wn38c' : (4 + rs * 5) % 16 == 3 ? 'h6tzv' : (4 + rs * 5) % 16 == 4 ? '9zb5r' : (4 + rs * 5) % 16 == 5 ? 'cm47j' : (4 + rs * 5) % 16 == 6 ? 'qf83w' : (4 + rs * 5) % 16 == 7 ? 't5vxn' : (4 + rs * 5) % 16 == 8 ? 'r7jk2' : (4 + rs * 5) % 16 == 9 ? 'b3wq8' : (4 + rs * 5) % 16 == 10 ? 'x9mfd' : (4 + rs * 5) % 16 == 11 ? 'v2cn6' : (4 + rs * 5) % 16 == 12 ? 'g8hl4' : (4 + rs * 5) % 16 == 13 ? 'n6s2t' : (4 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  sx5: "(5 + rs * 5) % 16 == 0 ? 'k2x9m' : (5 + rs * 5) % 16 == 1 ? '4pd7q' : (5 + rs * 5) % 16 == 2 ? 'wn38c' : (5 + rs * 5) % 16 == 3 ? 'h6tzv' : (5 + rs * 5) % 16 == 4 ? '9zb5r' : (5 + rs * 5) % 16 == 5 ? 'cm47j' : (5 + rs * 5) % 16 == 6 ? 'qf83w' : (5 + rs * 5) % 16 == 7 ? 't5vxn' : (5 + rs * 5) % 16 == 8 ? 'r7jk2' : (5 + rs * 5) % 16 == 9 ? 'b3wq8' : (5 + rs * 5) % 16 == 10 ? 'x9mfd' : (5 + rs * 5) % 16 == 11 ? 'v2cn6' : (5 + rs * 5) % 16 == 12 ? 'g8hl4' : (5 + rs * 5) % 16 == 13 ? 'n6s2t' : (5 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  sx6: "(6 + rs * 5) % 16 == 0 ? 'k2x9m' : (6 + rs * 5) % 16 == 1 ? '4pd7q' : (6 + rs * 5) % 16 == 2 ? 'wn38c' : (6 + rs * 5) % 16 == 3 ? 'h6tzv' : (6 + rs * 5) % 16 == 4 ? '9zb5r' : (6 + rs * 5) % 16 == 5 ? 'cm47j' : (6 + rs * 5) % 16 == 6 ? 'qf83w' : (6 + rs * 5) % 16 == 7 ? 't5vxn' : (6 + rs * 5) % 16 == 8 ? 'r7jk2' : (6 + rs * 5) % 16 == 9 ? 'b3wq8' : (6 + rs * 5) % 16 == 10 ? 'x9mfd' : (6 + rs * 5) % 16 == 11 ? 'v2cn6' : (6 + rs * 5) % 16 == 12 ? 'g8hl4' : (6 + rs * 5) % 16 == 13 ? 'n6s2t' : (6 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  sx7: "(7 + rs * 5) % 16 == 0 ? 'k2x9m' : (7 + rs * 5) % 16 == 1 ? '4pd7q' : (7 + rs * 5) % 16 == 2 ? 'wn38c' : (7 + rs * 5) % 16 == 3 ? 'h6tzv' : (7 + rs * 5) % 16 == 4 ? '9zb5r' : (7 + rs * 5) % 16 == 5 ? 'cm47j' : (7 + rs * 5) % 16 == 6 ? 'qf83w' : (7 + rs * 5) % 16 == 7 ? 't5vxn' : (7 + rs * 5) % 16 == 8 ? 'r7jk2' : (7 + rs * 5) % 16 == 9 ? 'b3wq8' : (7 + rs * 5) % 16 == 10 ? 'x9mfd' : (7 + rs * 5) % 16 == 11 ? 'v2cn6' : (7 + rs * 5) % 16 == 12 ? 'g8hl4' : (7 + rs * 5) % 16 == 13 ? 'n6s2t' : (7 + rs * 5) % 16 == 14 ? 'd4rwy' : 'z7pqc'"
+  pn0: "'order-api-' + rsh + '-' + sx0"
+  pn1: "'order-api-' + rsh + '-' + sx1"
+  pn2: "'order-api-' + rsh + '-' + sx2"
+  pn3: "'order-api-' + rsh + '-' + sx3"
+  pn4: "'order-api-' + rsh + '-' + sx4"
+  pn5: "'order-api-' + rsh + '-' + sx5"
+  pn6: "'order-api-' + rsh + '-' + sx6"
+  pn7: "'order-api-' + rsh + '-' + sx7"
+  ip0: "'10.244.' + str(1) + '.' + str((17 + rs * 37) % 250 + 2)"
+  ip1: "'10.244.' + str(2) + '.' + str((42 + rs * 37) % 250 + 2)"
+  ip2: "'10.244.' + str(3) + '.' + str((9 + rs * 37) % 250 + 2)"
+  ip3: "'10.244.' + str(4) + '.' + str((88 + rs * 37) % 250 + 2)"
+  ip4: "'10.244.' + str(1) + '.' + str((131 + rs * 37) % 250 + 2)"
+  ip5: "'10.244.' + str(2) + '.' + str((64 + rs * 37) % 250 + 2)"
+  ip6: "'10.244.' + str(3) + '.' + str((23 + rs * 37) % 250 + 2)"
+  ip7: "'10.244.' + str(4) + '.' + str((105 + rs * 37) % 250 + 2)"
+  cur_ip: "cur == 0 ? ip0 : cur == 1 ? ip1 : cur == 2 ? ip2 : cur == 3 ? ip3 : cur == 4 ? ip4 : cur == 5 ? ip5 : cur == 6 ? ip6 : ip7"
+  cur_pod: "cur == 0 ? pn0 : cur == 1 ? pn1 : cur == 2 ? pn2 : cur == 3 ? pn3 : cur == 4 ? pn4 : cur == 5 ? pn5 : cur == 6 ? pn6 : pn7"
+  cfg_text: >-
+    last_cfg == 1 ? padr('spring.datasource.hikari.maximum-pool-size', 44) + padr(str(last_old), 7) + str(last_new) :
+    last_cfg == 2 ? padr('risk.client.read-timeout-ms', 44) + padr(str(last_old), 7) + str(last_new) :
+    last_cfg == 3 ? padr('risk.precheck.enabled', 44) + padr(last_old == 1 ? 'true' : 'false', 7) + (last_new == 1 ? 'true' : 'false') :
+    last_cfg == 4 ? padr('risk.precheck.fail-open', 44) + padr(last_old == 1 ? 'true' : 'false', 7) + (last_new == 1 ? 'true' : 'false') : '（其他配置）'
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  - id: timers
+    do:
+      - when: db_down_left > 0
+        add: { db_down_left: -1 }
+      - when: db_down_left == 0 && bp_warm < 1
+        add: { bp_warm: 0.04 }
+      - when: kill_left > 0
+        add: { kill_left: -1 }
+      - when: kill_pay > 0
+        add: { kill_pay: -1 }
+      - when: scale_left > 0
+        add: { scale_left: -1 }
+      - when: scale_left == 0 && old_pods != pods
+        set: { old_pods: pods }
+      # 滚动重启 / 回滚：Pod 被优雅停掉时，等了 30 秒还没提交的事务会回滚——优惠券已经远程核销了
+      - when: roll_left > 0 && risk_on && hold > 1
+        add: { coupons_lost: "round(2 * act * 0.35 * 0.15)" }
+      - when: roll_left > 0
+        add: { roll_left: -1 }
+      # 滚动结束：新 Pod 读到的是配置中心里的池子大小和目标镜像
+      - when: roll_left == 0 && roll_pending == 1
+        set: { pool: pool_cfg, img: img_target, roll_pending: 0 }
+        tag: rolled
+        chat: { from: system, text: "[k8s] deployment \"order-api\" successfully rolled out（{{img_target == 1 ? 'v3.13.2' : 'v3.14.0'}}，maximum-pool-size={{pool_cfg}}）" }
+
+  # mysqld：每个连接都有自己的 buffer，连接太多内存撑爆
+  - id: mysqld-oom
+    when: "!db_down && connected > 2400"
+    do:
+      - tag: db_oom
+        alert: { level: p0, text: "[order-db-01] mysqld 被 OOM Killer 杀掉了（{{connected}} 个连接）" }
+      - add: { coupons_lost: "round(idle_trx * 0.35)", loss: 80000 }
+      - set: { db_down_left: 4, bp_warm: 0.3, max_conn: conf_max_conn, peak_conn: "max(peak_conn, connected)" }
+
+  - id: traffic
+    do:
+      - set:
+          err_prev: order_err
+          healthy_minutes: "ok_now ? healthy_minutes + 1 : 0"
+          peak_wait: max(peak_wait, waiting)
+          peak_conn: max(peak_conn, connected)
+      - add:
+          failed_orders: order_err * D * 60
+          failed_pay: pay_err * 38 * 60
+          loss: "order_err * D * 36 + pay_err * 9000"
+          boss_patience: -err * 0.5
+          cs_anger: err * 2.0 - 0.7
+      - when: ok_now
+        tag: was_ok
+      # 老板最受不了的不是故障，是没有消息
+      - when: minute > 20 && since('status_update') > 25 && err > 0.05
+        add: { boss_patience: -0.8 }
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p0, text: "[order-api] 下单失败率 {{fixed(order_err * 100, 1)}}%：HikariPool-1 - Connection is not available, request timed out after 30000ms" }
+  - at: 0
+    alert: { level: p1, text: "[order-api] Hikari active 50/50，pending {{wpp}}（单 Pod），已持续 12 分钟" }
+  - at: 0
+    alert: { level: p2, text: "[order-db-01] Threads_connected {{connected}}/{{max_conn}}" }
+  - at: 0
+    chat: { from: cs, text: "@值班 用户点「提交订单」转圈半分钟，然后弹「系统繁忙，请稍后再试」。进线已经 300 多了，零点场的满减券 01:00 就过期，用户急疯了" }
+  - at: 1
+    chat: { from: ops, text: "618 零点场 GMV 曲线 00:35 直接断崖 📉 加购还在涨，就是下不了单。各位大佬救命 🙏" }
+  - at: 3
+    chat: { from: boss, text: "@值班 什么情况？多久能好？" }
+  - at: 5
+    when: pool == 50 && pool_cfg == 50 && order_err > 0.3 && !did('scale_up')
+    chat: { from: intern, text: "日志里写着 active 50/50，那就是连接池太小了呀，618 的量 50 个怎么够，调到 500 不就完了 😂" }
+  - at: 8
+    when: err > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 10
+    when: err > 0.2 && !did('restart_app') && !did('undo') && roll_left == 0
+    chat: { from: intern, text: "要不先把 order-api 重启一下？连接池重新建一遍，说不定就好了" }
+  - at: 13
+    when: err > 0.2
+    chat: { from: cs, text: "进线 800+ 了。有用户说付款页都没进去，券倒是显示「已使用」了？？我先让大家安抚着" }
+  - at: 16
+    when: err > 0.2 && !found('db_idle')
+    chat: { from: pay, text: "支付这边还正常哈，pay-api 和 order-api 共用 order-db-01，我盯着呢。那个库现在 Threads_connected {{connected}}，max_connections 才 600，挺悬的" }
+  - at: 20
+    when: err > 0.2 && !did('kill_trx') && !did('kill_one')
+    chat: { from: intern, text: "我看 processlist 里几百个 Sleep 连接占着茅坑不拉屎，pt-kill 把 Sleep 的全杀了，连接不就释放出来了吗" }
+  - at: 22
+    when: err > 0.2
+    chat: { from: boss, text: "给我一个 ETA。现在、立刻。" }
+    do: [{ add: { boss_patience: -5 } }]
+  - at: 26
+    when: err > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 31
+    when: err > 0.2 && !found('idle_trx')
+    chat: { from: dba, text: "被电话叫醒，看了眼 order-db-01：CPU 7%，QPS 不到平时一半，可 information_schema.innodb_trx 里挂着几百个事务不提交，trx_query 全是 NULL，最老的二十几秒。你们应用是开了事务在等什么东西吗？" }
+  - at: 38
+    when: "!found('release') && !found('in_trx') && img == 0"
+    chat: { from: dev, text: "被群消息震醒了……昨晚 22:30 我发了 order-api v3.14.0，下单接了风控 SaaS 的预校验，618 防羊毛用的。不过压测 P99 才 120ms，应该没关系吧？" }
+  - at: 44
+    when: err > 0.2 && risk_on && !fail_open && !found('vendor_slow')
+    chat: { from: risk, text: "刚看到群。风控 SaaS 那边的状态页从 00:31 开始挂黄灯，说华东节点 618 量太大在扩容。你们下单那边有受影响吗？" }
+  - at: 47
+    when: err > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - at: 62
+    when: err > 0.2
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -8, boss_calls: 1 } }]
+  - id: risk-explain
+    when: found('vendor_slow') && found('in_trx') && risk_on && !fail_open && err > 0.2
+    chat: { from: risk, text: "预校验接口我们是按「可降级」设计的：SDK 支持 fail-open，超时就放行，订单打个标记，白天风控队列会异步复核。关不关、怎么降，你们交易这边定，我这边都能接受" }
+  - id: dev-confess
+    when: found('in_trx') && img == 0
+    chat: { from: dev, text: "我看了 jstack……precheck 是在 createOrder 里调的，那个方法上有 @Transactional 😭 超时 30 秒是照抄 SaaS 文档示例的。我本地测的时候它 100 毫秒就回来了，完全没想到这一层" }
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && err > 0.05
+    chat: { from: boss, text: "快半个小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我现在就把老张和阿杰都叫起来，你去写检讨。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "我已经把 CEO 拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+  # ---- 陷阱反馈
+  - id: pool-cfg-noop
+    when: since('raise_pool') == 1 && pool != pool_cfg && roll_left == 0
+    chat: { from: intern, text: "配置推下去了，怎么 active 还是 50/50？是不是要重启才生效" }
+  - id: pay-starved
+    when: over && pay_err > 0.1
+    once: false
+    cooldown: 10
+    alert: { level: p0, text: "[pay-api] 支付回调处理失败率 {{fixed(pay_err * 100, 0)}}%：HikariPool-1 - Failed to validate connection / Too many connections" }
+  - id: pay-angry
+    when: over && pay_err > 0.1
+    chat: { from: pay, text: "？？？pay-api 拿不到连接了！！支付回调在报 Too many connections，用户付了钱订单还是「待支付」。order-db 的连接谁吃掉的？" }
+    do: [{ add: { boss_patience: -8, cs_anger: 8 } }]
+  - id: maxconn-dba
+    when: since('raise_maxconn') == 2 && !db_down
+    chat: { from: dba, text: "谁把 max_connections 改成 {{max_conn}} 了？这台 64G，buffer pool 占了 40G，一个连接按 8M 算，你自己算算能放多少个" }
+    do: [{ add: { boss_patience: -4 } }]
+  - id: oom-boss
+    when: since('db_oom') == 1
+    chat: { from: boss, text: "order-db 直接挂了？？现在连支付都挂了！！" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: restart-db-cs
+    when: since('restart_mysql') == 1
+    chat: { from: cs, text: "现在连订单列表都打不开了！！付款也付不了！！刚才好歹还有零星几单能下！！" }
+    do: [{ add: { boss_patience: -12 } }]
+  - id: restart-db-dba
+    when: since('restart_mysql') == 4
+    chat: { from: dba, text: "谁重启的 order-db-01？它根本不忙啊。buffer pool 40G 全冷了，现在每个查询都在读盘" }
+  - id: kill-cs
+    when: since('kill_trx') == 2
+    chat: { from: cs, text: "又一批用户说券被扣了、订单却没生成！！截图都发过来了，这个要赔的吧……" }
+    do: [{ add: { boss_patience: -6, cs_anger: 10 } }]
+  - id: kill-pay
+    when: since('kill_trx') == 1 && kill_pay > 0
+    chat: { from: pay, text: "刚才 pay-api 一下子报了一堆 Communications link failure，谁在杀连接？杀之前看一眼 user 啊！" }
+  - id: kill-dba
+    when: since('kill_trx') == 3 && risk_on && hold > 1
+    chat: { from: dba, text: "杀了也没用，你看，一分钟不到 order_app 的连接又是 {{round(o_conn)}} 个 Sleep，又是一屏 trx_query=NULL 的事务。根子在应用那边" }
+  - id: restart-intern
+    when: since('rolled') == 2 && roll_kind == 0 && risk_on && hold > 1
+    chat: { from: intern, text: "重启完了……怎么还是 {{act}}/{{pool}} 😳 刚起来的时候明明是 0/{{pool}} 的" }
+  - id: scale-intern
+    when: since('scale_up') == 3 && over
+    chat: { from: intern, text: "扩上去了！可是新 Pod 一起来池子就满了，而且好像还挤到支付那边了……" }
+  - id: fail-closed-cs
+    when: risk_on && !fail_open && t_s < risk_lat && since('timeout_short') == 2
+    chat: { from: cs, text: "现在不转圈了！但是秒回「下单失败：风控校验未通过」……这算好了还是没好？用户说他买个洗衣液怎么就被风控了" }
+    do: [{ add: { cs_anger: 6 } }]
+  - id: risk-off
+    when: since('precheck_off') == 2 && !precheck
+    chat: { from: risk, text: "预校验关了？……行吧，先保下单。不过今晚是羊毛党最活跃的时候，早上 8 点作战会我们会把开关重新打开，到时候你们交易那边可得扛住" }
+  - id: rollback-dev
+    when: since('rolled') == 1 && img == 1
+    chat: { from: dev, text: "回到 v3.13.2 了，下单恢复了 👍 那我白天改一下再发，风控那边 618 还等着用这个功能" }
+  - id: rollback-risk
+    when: since('rolled') == 3 && img == 1
+    chat: { from: risk, text: "回滚了的话，预校验就整个没了。今晚的羊毛单只能靠白天异步复核了" }
+  - id: relapse
+    when: did('was_ok') && order_err > 0.5
+    chat: { from: cs, text: "？？？怎么又不行了，刚才不是好了吗" }
+    do: [{ add: { boss_patience: -6 } }]
+  - id: recovered-alert
+    when: healthy_minutes == 2
+    once: false
+    cooldown: 20
+    alert: { level: resolved, text: "[order-api] 下单失败率 {{fixed(order_err * 100, 2)}}%，Hikari pending 0，告警已恢复" }
+  - id: recovered-ops
+    when: healthy_minutes == 3
+    chat: { from: ops, text: "GMV 曲线拉起来了！！🎉 {{hour < 1 ? '零点场的券还剩 ' + str(13 - minute) + ' 分钟，冲冲冲' : '零点场的券已经过期了，我这边明早给受影响的用户补发一张'}}" }
+  - id: recovered-hint
+    when: healthy_minutes >= 4 && !did('declare')
+    chat: { from: boss, text: "监控看着好了？好了就在群里发个通报（incident resolve），然后写复盘。" }
+  - id: morning
+    when: hour >= 7 && err > 0.1
+    alert: { level: p1, text: "[order-api] 早高峰流量上涨，下单失败率 {{fixed(order_err * 100, 0)}}%" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: order, label: 下单失败率, value: order_err * 100, unit: "%", max: 100, warn: 1, crit: 10, decimals: 1 }
+  - { id: pool, label: order-api 连接池使用率, value: pool_pct, unit: "%", max: 100, warn: 80, crit: 95, decimals: 0 }
+  - { id: pending, label: Hikari 等待线程（单 Pod）, value: wpp, unit: "", warn: 5, crit: 50, decimals: 0 }
+  - { id: dbcpu, label: order-db-01 CPU, value: db_cpu, unit: "%", max: 100, warn: 70, crit: 90, decimals: 1 }
+  - { id: qps, label: order-db-01 QPS, value: qps, unit: "/s", warn: 20000, crit: 30000, decimals: 0 }
+  - { id: risk, label: 风控 SaaS 调用 P99, value: risk_p99, unit: ms, warn: 500, crit: 3000, decimals: 0 }
+  - { id: pay, label: 支付回调失败率, value: pay_err * 100, unit: "%", max: 100, warn: 1, crit: 5, decimals: 1 }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 客服群怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  db:
+    prompt: "oncall@order-db-01:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to order-db-01 closed."
+  mysql:
+    prompt: "mysql> "
+    sql: true             # 不写 exit_to：exit 由下面的命令处理，按 from_db 回到跳板机或库机器
+  pod:
+    prompt: "app@{{cur_pod}}:/app$ "
+    exit_to: jump
+    exit_output: "exit"
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: |
+      你在群里发了一条消息：【已恢复】618 下单已恢复正常，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和客服
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 8
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧修。" }
+            add: { boss_patience: -3 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 8, cs_anger: -6 }
+      - when: found('idle_trx') && found('in_trx') && !ok_now
+        chat: { from: boss, text: "好，有方向就行。抓紧。" }
+
+  - name: incident
+    context: "*"
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: "你打开了飞行模式，把手机扣在床头，翻身睡了过去。618？明年还有。"
+    do:
+      - skip: 163
+      - after: 163
+        do: [{ finish: airplane }]
+
+  - name: date
+    context: "*"
+    output: "Thu Jun 18 {{clock}}:{{zpad((minute * 7 + 13) % 50 + 10, 2)}} CST 2026"
+
+  # ======================================================== 跳板机
+  - name: ls
+    aliases: [ls ~]
+    output: "order-api  runbook.md"
+  - name: ls -l
+    aliases: [ll, ls -lh]
+    output: |
+      total 8
+      drwxr-xr-x 6 oncall oncall 4096 Jun 17 22:40 order-api
+      -rw-r--r-- 1 oncall oncall 2911 May 28 17:02 runbook.md
+  - name: ls -la
+    aliases: [ls -al, ls -a, la]
+    output: |
+      total 32
+      drwxr-x--- 3 oncall oncall 4096 Jun 18 00:47 .
+      drwxr-xr-x 9 root   root   4096 Mar  2 10:23 ..
+      -rw------- 1 oncall oncall 8120 Jun 18 00:47 .bash_history
+      -rw-r--r-- 1 oncall oncall  220 Mar  2 10:23 .bash_logout
+      -rw-r--r-- 1 oncall oncall 3771 Mar  2 10:23 .bashrc
+      -rw------- 1 oncall oncall  112 Apr 11 14:05 .my.cnf
+      drwxr-xr-x 6 oncall oncall 4096 Jun 17 22:40 order-api
+      -rw-r--r-- 1 oncall oncall 2911 May 28 17:02 runbook.md
+
+  - name: ls order-api
+    aliases: [ls order-api/, ls ~/order-api, ls /home/oncall/order-api]
+    output: "Dockerfile  README.md  pom.xml  src"
+  - name: ls -l order-api
+    aliases: [ls -la order-api, ls -al order-api, ll order-api, ls -l ~/order-api, ls -la ~/order-api]
+    output: |
+      total 28
+      drwxr-xr-x 8 oncall oncall 4096 Jun 17 22:40 .git
+      -rw-r--r-- 1 oncall oncall  412 Jan  9 11:20 Dockerfile
+      -rw-r--r-- 1 oncall oncall 1873 Mar 30 15:41 README.md
+      -rw-r--r-- 1 oncall oncall 6120 Jun 17 21:48 pom.xml
+      drwxr-xr-x 4 oncall oncall 4096 Jan  9 11:20 src
+
+  - name: cat runbook.md
+    aliases: ["cat ~/runbook.md", "less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*", "vi runbook.md"]
+    help: 值班手册
+    output: |
+      # 交易域值班手册（2026-05，618 备战版）
+
+      ## 链路
+      用户 → 网关 → order-api（K8s prod，8 Pod，固定副本）→ order-db-01（MySQL 8.0 主库）
+      pay-api（6 Pod）也连 order-db-01：处理支付回调、把订单改成「已支付」。
+      order-api 下单时：写 order_main、扣 sku_stock（都在 order-db-01）、调 coupon-api 核销优惠券。
+
+      ## 机器
+      - order-db-01   MySQL 8.0.36 主库（16C / 64G），order-db-02 是只读从库
+      - jump-01       就是这台：kubectl / cfgctl / mysql 客户端；~/order-api 是代码仓库的只读镜像
+
+      ## 常用操作
+      - K8s：kubectl get pods -n prod / kubectl logs deploy/order-api -n prod
+      - 线程：kubectl exec -it <pod> -n prod -- bash，进去 jstack 1
+      - 指标：Pod 里 curl -s localhost:8081/actuator/metrics/<name>（跳板机上用 Pod IP）
+      - 配置中心：cfgctl get order-api / cfgctl set order-api <key>=<value>（热更新，十秒内生效）/ cfgctl history order-api
+      - MySQL：mysql -h order-db-01（账号在 ~/.my.cnf）
+      - 发布记录：kubectl rollout history deploy/order-api -n prod
+
+      ## order-db-01 连接数预算（max_connections = 600）
+      - order-api   8 × 50 = 400
+      - pay-api     6 × 12 =  72
+      - 其他（结算、运营后台、监控、复制）≈ 46
+      改任何一个连接池之前先找 DBA（老张）。
+
+      ## 红线
+      - 大促期间不要重启 order-db-01
+      - 不要在主库上随手 KILL：先看 user，再看是什么事务
+
+  - name: cat .bash_history
+    aliases: [cat ~/.bash_history]
+    output: |
+      kubectl get pods -n prod
+      cfgctl get order-api
+      mysql -h order-db-01
+      kubectl rollout history deploy/order-api -n prod
+      cd order-api && git pull
+      kubectl logs deploy/pay-api -n prod --tail=100
+
+  - name: cat .my.cnf
+    aliases: [cat ~/.my.cnf]
+    output: |
+      [client]
+      user=oncall
+      password=********
+      （只读账号 + PROCESS、CONNECTION_ADMIN、SYSTEM_VARIABLES_ADMIN 权限。值班用的。）
+
+  - name: cat /etc/hosts
+    output: |
+      127.0.0.1    localhost
+      10.0.1.12    jump-01
+      10.0.3.51    order-db-01
+      10.0.3.52    order-db-02
+
+  - name: ssh order-db-01
+    aliases: ["ssh * order-db-01", "ssh *@order-db-01", "ssh 10.0.3.51"]
+    enter: db
+    help: 登录订单库主库机器
+    output: "Last login: Tue Jun 16 10:11:52 2026 from jump-01"
+
+  - name: ssh order-db-02
+    aliases: ["ssh * order-db-02", "ssh *@order-db-02", "ssh 10.0.3.52"]
+    output: |
+      Last login: Tue Jun 16 10:12:40 2026 from jump-01
+      （从库很闲：CPU 4%，复制延迟 0 秒。下单不走从库。）
+      logout
+
+  - name: ssh {host}
+    aliases: ["ssh * {host}"]
+    args: { host: {} }
+    variants:
+      - when: contains(host, 'order-api') || contains(host, '10.244.')
+        output: "ssh: connect to host {{host}} port 22: Connection refused\n（Pod 里没有 sshd。用 kubectl exec。）"
+    output: "ssh: Could not resolve hostname {{host}}: Name or service not known"
+
+  - name: ping {h}
+    aliases: ["ping ** {h}"]
+    args: { h: {} }
+    output: |
+      PING {{h}}: 56 data bytes
+      64 bytes from {{h}}: icmp_seq=0 ttl=63 time=0.391 ms
+      64 bytes from {{h}}: icmp_seq=1 ttl=63 time=0.402 ms
+      ^C
+      （网络是通的。）
+
+  # ---------------------------------------------- 代码仓库（只读镜像）
+  - name: cd order-api
+    aliases: ["cd ~/order-api", "cd /home/oncall/order-api", "cd order-api/"]
+    output: ""
+
+  - name: git log **
+    aliases: [git log, "git -C * log **", "git -C * log"]
+    help: 看 order-api 的提交记录
+    clue: release
+    variants:
+      - when: contains(input, 'oneline')
+        output: |
+          a91c3e2 (HEAD -> master, tag: v3.14.0, origin/master) feat(order): 618 下单前接入风控 SaaS 预校验 (RISK-2231)
+          5be0d77 (tag: v3.13.2) fix(order): 满减券叠加时分摊金额四舍五入误差
+          e0c41a9 chore: 升级 spring-boot 3.2.5
+          77d2b13 (tag: v3.13.1) feat(order): 618 预售尾款单支持合并支付
+          c3f9e58 perf(order): 下单查询 sku_stock 走主键
+    output: |
+      commit a91c3e27f0d4b8c615e2d9a3f7b0c84e1d2f6a95 (HEAD -> master, tag: v3.14.0, origin/master)
+      Author: ajie <ajie@shop.internal>
+      Date:   Wed Jun 17 21:48:12 2026 +0800
+
+          feat(order): 618 下单前接入风控 SaaS 预校验 (RISK-2231)
+
+      commit 5be0d7714c2a9e83f61b0d25a8c7e9f3d4b16c02 (tag: v3.13.2)
+      Author: xiaoqin <xiaoqin@shop.internal>
+      Date:   Mon Jun 15 16:20:41 2026 +0800
+
+          fix(order): 满减券叠加时分摊金额四舍五入误差
+
+      commit e0c41a9b3d8f2e61c70a95d4b1f8e3a2c6d7b904
+      Author: xiaoqin <xiaoqin@shop.internal>
+      Date:   Fri Jun 12 11:02:09 2026 +0800
+
+          chore: 升级 spring-boot 3.2.5
+
+  - name: git show
+    aliases:
+      - "git show HEAD **"
+      - "git show HEAD"
+      - "git -C * show **"
+      - "git diff v3.13.2 **"
+      - "git diff 5be0d77 **"
+      - "git diff HEAD~1 **"
+      - "git diff HEAD^ **"
+      - "git diff HEAD~1"
+      - "git diff HEAD^"
+      - "git log -p **"
+      - "git -C * diff **"
+    help: 看某次提交改了什么
+    clue: in_trx
+    output: &git_diff |
+      commit a91c3e27f0d4b8c615e2d9a3f7b0c84e1d2f6a95 (HEAD -> master, tag: v3.14.0, origin/master)
+      Author: ajie <ajie@shop.internal>
+      Date:   Wed Jun 17 21:48:12 2026 +0800
+
+          feat(order): 618 下单前接入风控 SaaS 预校验 (RISK-2231)
+
+      diff --git a/src/main/java/com/shop/order/service/OrderService.java b/src/main/java/com/shop/order/service/OrderService.java
+      index 3c1f0a2..9e7b4d1 100644
+      --- a/src/main/java/com/shop/order/service/OrderService.java
+      +++ b/src/main/java/com/shop/order/service/OrderService.java
+      @@ -86,12 +86,22 @@ public class OrderService {
+           @Transactional(rollbackFor = Exception.class)
+           public OrderResult createOrder(CreateOrderCmd cmd) {
+               Order order = orderAssembler.build(cmd);
+               orderMapper.insert(order);
+               stockMapper.deduct(cmd.getSkuId(), cmd.getQty());
+               couponClient.use(cmd.getCouponId(), order.getId());
+      +        // 618 防羊毛：下单前同步调风控 SaaS 预校验，不通过整单回滚
+      +        try {
+      +            RiskResult r = riskClient.precheck(order, cmd.getDeviceId());
+      +            if (r.isReject()) {
+      +                throw new RiskRejectException(r.getReason());
+      +            }
+      +        } catch (RiskException e) {
+      +            couponClient.release(cmd.getCouponId(), order.getId());
+      +            throw e;
+      +        }
+               orderMapper.updateStatus(order.getId(), OrderStatus.CREATED);
+               return OrderResult.of(order);
+           }
+      diff --git a/src/main/resources/application-prod.yml b/src/main/resources/application-prod.yml
+      index 71d0e3c..b2f9a85 100644
+      --- a/src/main/resources/application-prod.yml
+      +++ b/src/main/resources/application-prod.yml
+      @@ -41,3 +41,11 @@ spring:
+             maximum-pool-size: 50
+             connection-timeout: 30000
+      +
+      +risk:
+      +  precheck:
+      +    enabled: true
+      +    fail-open: false
+      +  client:
+      +    base-url: https://open.risksaas.net
+      +    connect-timeout-ms: 1000
+      +    read-timeout-ms: 30000   # 和 SaaS 接入文档示例保持一致
+      （新加的 riskClient.precheck() 在 createOrder 里面——就在 @Transactional 下面，INSERT、扣库存之后，提交之前。）
+
+  - name: git show {rev} **
+    args: { rev: {} }
+    clue: in_trx
+    variants:
+      - when: contains(rev, '5be0') || contains(rev, 'v3.13.2')
+        clue: release
+        output: |
+          commit 5be0d7714c2a9e83f61b0d25a8c7e9f3d4b16c02 (tag: v3.13.2)
+          Author: xiaoqin <xiaoqin@shop.internal>
+          Date:   Mon Jun 15 16:20:41 2026 +0800
+
+              fix(order): 满减券叠加时分摊金额四舍五入误差
+          （改了 8 行金额计算，和连接、事务都没关系。）
+      - when: "!contains(rev, 'a91c') && !contains(rev, 'v3.14') && !contains(rev, '-')"
+        output: |
+          fatal: ambiguous argument '{{rev}}': unknown revision or path not in the working tree.
+          Use '--' to separate paths from revisions, like this:
+          'git <command> [<revision>...] -- [<file>...]'
+    output: *git_diff
+
+  - name: cat **OrderService.java
+    aliases: ["less **OrderService.java", "vim **OrderService.java", "vi **OrderService.java", "grep ** **OrderService.java"]
+    clue: in_trx
+    output: |2
+          @Transactional(rollbackFor = Exception.class)
+          public OrderResult createOrder(CreateOrderCmd cmd) {
+              Order order = orderAssembler.build(cmd);
+              orderMapper.insert(order);
+              stockMapper.deduct(cmd.getSkuId(), cmd.getQty());
+              couponClient.use(cmd.getCouponId(), order.getId());
+              // 618 防羊毛：下单前同步调风控 SaaS 预校验，不通过整单回滚
+              try {
+                  RiskResult r = riskClient.precheck(order, cmd.getDeviceId());
+                  if (r.isReject()) {
+                      throw new RiskRejectException(r.getReason());
+                  }
+              } catch (RiskException e) {
+                  couponClient.release(cmd.getCouponId(), order.getId());
+                  throw e;
+              }
+              orderMapper.updateStatus(order.getId(), OrderStatus.CREATED);
+              return OrderResult.of(order);
+          }
+      （事务从第一行 insert 就开始了，一直到方法返回才提交。中间那次 HTTP 调用有多久，这个事务就开多久。）
+
+  - name: find **
+    aliases: ["grep -r** **"]
+    output: |
+      ./src/main/java/com/shop/order/service/OrderService.java
+      ./src/main/java/com/shop/order/risk/RiskClient.java
+      ./src/main/resources/application-prod.yml
+      （直接 cat 吧，比如 cat order-api/src/main/java/com/shop/order/service/OrderService.java）
+
+  - name: cat **application-prod.yml
+    aliases: ["less **application-prod.yml", "vim **application-prod.yml"]
+    clue: timeout30
+    output: |
+      spring:
+        datasource:
+          url: jdbc:mysql://order-db-01:3306/trade?useSSL=false&rewriteBatchedStatements=true
+          username: order_app
+          hikari:
+            maximum-pool-size: 50
+            connection-timeout: 30000
+
+      risk:
+        precheck:
+          enabled: true
+          fail-open: false
+        client:
+          base-url: https://open.risksaas.net
+          connect-timeout-ms: 1000
+          read-timeout-ms: 30000   # 和 SaaS 接入文档示例保持一致
+      （线上以配置中心为准：cfgctl get order-api。）
+
+  - name: cat **RiskClient.java
+    aliases: ["less **RiskClient.java", "vim **RiskClient.java"]
+    output: |
+      @Component
+      public class RiskClient {
+          private final RestTemplate restTemplate;   // 超时取 risk.client.*，热更新
+
+          public RiskResult precheck(Order order, String deviceId) {
+              if (!props.getPrecheck().isEnabled()) {
+                  return RiskResult.pass("precheck disabled");
+              }
+              try {
+                  return restTemplate.postForObject("/v2/precheck", toReq(order, deviceId), RiskResult.class);
+              } catch (ResourceAccessException e) {          // 超时、连接失败
+                  if (props.getPrecheck().isFailOpen()) {
+                      log.warn("precheck fail-open, orderId={}, cause={}", order.getId(), e.getMessage());
+                      return RiskResult.pass("fail-open").markForReview();
+                  }
+                  throw new RiskTimeoutException(e);       // extends RiskException
+              }
+          }
+      }
+
+  - name: git **
+    aliases: [git]
+    variants:
+      - when: contains(input, 'status')
+        output: |
+          On branch master
+          Your branch is up to date with 'origin/master'.
+
+          nothing to commit, working tree clean
+      - when: contains(input, 'blame')
+        output: |
+          5be0d771 (xiaoqin 2026-06-15 16:20:41 +0800  86)     @Transactional(rollbackFor = Exception.class)
+          a91c3e27 (ajie    2026-06-17 21:48:12 +0800  94)             RiskResult r = riskClient.precheck(order, cmd.getDeviceId());
+      - when: contains(input, 'pull') || contains(input, 'fetch')
+        output: "Already up to date."
+    output: "（这是一个只读镜像，git log / git show 就够用了。）"
+
+  - name: systemctl **
+    aliases: [systemctl, "service **"]
+    output: "（跳板机上没有跑业务服务。order-api 在 K8s 里，MySQL 在 order-db-01 上。）"
+
+  - name: redis-cli **
+    aliases: [redis-cli]
+    output: "-bash: redis-cli: command not found\n（交易域这条链路上没有 Redis。）"
+
+  - name: kubectl get svc **
+    aliases: [kubectl get svc, kubectl get service **, kubectl get services **]
+    output: |
+      NAME         TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)             AGE
+      coupon-api   ClusterIP   10.96.41.201    <none>        8080/TCP            201d
+      order-api    ClusterIP   10.96.12.87     <none>        8080/TCP,8081/TCP   412d
+      pay-api      ClusterIP   10.96.12.133    <none>        8080/TCP,8081/TCP   412d
+
+  # ---------------------------------------------- MySQL 客户端
+  - name: mysql -h order-db-01 **
+    aliases:
+      - mysql -h order-db-01
+      - "mysql ** order-db-01 **"
+      - "mysql ** order-db-01"
+      - "mysql ** 10.0.3.51 **"
+      - "mysql ** 10.0.3.51"
+      - "mysql -horder-db-01 **"
+    help: 连接订单库主库
+    variants:
+      - when: db_down
+        output: "ERROR 2003 (HY000): Can't connect to MySQL server on 'order-db-01:3306' (111)"
+      - when: over
+        enter: mysql
+        output: |
+          ERROR 1040 (HY000): Too many connections
+          （连接满了。好在 MySQL 给有 CONNECTION_ADMIN 权限的账号留了一个额外的连接，你第二次挤了进去。）
+          Welcome to the MySQL monitor.  Commands end with ; or \g.
+          Server version: 8.0.36 MySQL Community Server - GPL
+        do: [{ set: { from_db: 0 } }]
+    enter: mysql
+    output: |
+      Welcome to the MySQL monitor.  Commands end with ; or \g.
+      Your MySQL connection id is {{9120000 + minute * 811 + 77}}
+      Server version: 8.0.36 MySQL Community Server - GPL
+
+      Copyright (c) 2000, 2024, Oracle and/or its affiliates.
+
+      Type 'help;' or '\h' for help. Type '\c' to clear the current input statement.
+    do: [{ set: { from_db: 0 } }]
+
+  - name: mysql -h order-db-02 **
+    aliases: [mysql -h order-db-02, "mysql ** order-db-02 **", "mysql ** order-db-02", "mysql ** 10.0.3.52 **"]
+    output: |
+      （从库很闲：Threads_running 2，复制延迟 0 秒。下单只写主库 order-db-01。）
+
+  - name: mysql
+    aliases: ["mysql -u **", "mysql -e **"]
+    output: "ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/var/run/mysqld/mysqld.sock' (2)\n（跳板机上没有 MySQL。要加 -h order-db-01。）"
+
+  # ---------------------------------------------- 风控 SaaS
+  - name: curl ** status.risksaas.net **
+    aliases: ["curl ** status.risksaas.net", "curl status.risksaas.net **", "curl ** *status.risksaas.net*", "curl ** *status.risksaas.net* **"]
+    clue: vendor_slow
+    output: |
+      {"page":"risksaas status","updated_at":"2026-06-18T{{clock}}:02+08:00","components":[
+        {"name":"API Gateway (华北)","status":"operational"},
+        {"name":"API Gateway (华东)","status":"{{vendor_ok ? 'operational' : 'degraded_performance'}}"},
+        {"name":"/v2/precheck","status":"{{vendor_ok ? 'operational' : 'degraded_performance'}}"},
+        {"name":"/v2/review","status":"operational"}],
+       "incidents":[{"name":"华东节点 precheck 接口延迟升高","started_at":"2026-06-18T00:31:00+08:00","status":"investigating",
+         "updates":["00:52 我们正在紧急扩容，部分请求响应时间可能超过 20 秒，建议客户端开启降级策略"]}]}
+
+  - name: curl ** open.risksaas.net **
+    aliases: ["curl ** open.risksaas.net", "curl ** *open.risksaas.net*", "curl ** *open.risksaas.net* **", "curl *open.risksaas.net*", "curl *open.risksaas.net* **"]
+    clue: vendor_slow
+    output: |
+      {"code":0,"decision":"PASS","score":12,"request_id":"pc-0618-{{zpad(minute % 97, 2)}}9a1cf3"}
+      {{#if contains(input, '-w') || contains(input, 'time')}}
+      time_connect: 0.031  time_starttransfer: {{fixed(risk_lat - 0.03, 3)}}  time_total: {{fixed(risk_lat, 3)}}
+      {{/if}}
+      （{{vendor_ok ? '0.1 秒就回来了。' : '光标闪了 26 秒，才吐出这一行。连接 31 毫秒就建好了，慢的是对方处理。'}}）
+
+  # ---------------------------------------------- Pod 的 actuator（跳板机上用 Pod IP）
+  - name: curl ** *hikaricp.connections.usage* **
+    aliases: ["curl ** *hikaricp.connections.usage*", "curl *hikaricp.connections.usage*"]
+    help: 看连接被借出去多久
+    clue: hold
+    variants:
+      - &localhost_refused
+        when: contains(input, 'localhost') || contains(input, '127.0.0.1')
+        output: "curl: (7) Failed to connect to localhost port 8081 after 0 ms: Connection refused\n（这是跳板机。用 Pod IP，或者 kubectl exec 进 Pod 里。）"
+    output: &usage_out |
+      {"name":"hikaricp.connections.usage","description":"Connection usage time","baseUnit":"seconds","measurements":[{"statistic":"COUNT","value":{{round(81231 + minute * served / ready * 60)}}.0},{"statistic":"TOTAL_TIME","value":{{fixed(312004.1 + minute * served / ready * 60 * hold, 1)}}},{"statistic":"MAX","value":{{fixed(min(30.0, hold + 3.6), 3)}}}],"availableTags":[{"tag":"pool","values":["HikariPool-1"]}]}
+      {{#if hold > 1}}
+      （一个连接借出去以后，平均要 {{fixed(hold, 1)}} 秒才还回来。MySQL 那边的 SQL 都是毫秒级的。）
+      {{/if}}
+
+  - name: curl ** *hikaricp.connections.pending* **
+    aliases: ["curl ** *hikaricp.connections.pending*", "curl ** *hikaricp.connections.active* **", "curl ** *hikaricp.connections.active*", "curl *hikaricp.connections.pending*", "curl *hikaricp.connections.active*"]
+    variants:
+      - *localhost_refused
+    output: &pending_out |
+      {"name":"{{contains(input, 'active') ? 'hikaricp.connections.active' : 'hikaricp.connections.pending'}}","measurements":[{"statistic":"VALUE","value":{{contains(input, 'active') ? act : wpp}}.0}],"availableTags":[{"tag":"pool","values":["HikariPool-1"]}]}
+
+  - name: curl ** *hikaricp.connections.acquire* **
+    aliases: ["curl ** *hikaricp.connections.acquire*", "curl *hikaricp.connections.acquire*", "curl ** *hikaricp.connections.timeout* **", "curl ** *hikaricp.connections.timeout*"]
+    variants:
+      - *localhost_refused
+    output: &acquire_out |
+      {"name":"hikaricp.connections.acquire","baseUnit":"seconds","measurements":[{"statistic":"COUNT","value":{{round(912311 + minute * Deff / ready * 60)}}.0},{"statistic":"MAX","value":{{hold > 1 ? '30.001' : '0.002'}}}]}
+      {{#if hold > 1}}
+      （拿一个连接最长要等 30 秒，然后就超时了。）
+      {{/if}}
+
+  - name: curl ** *actuator/metrics* **
+    aliases: ["curl ** *actuator/metrics*", "curl *actuator/metrics*", "curl *actuator/metrics* **"]
+    variants:
+      - *localhost_refused
+    output: &metrics_out |
+      {"names":["hikaricp.connections","hikaricp.connections.acquire","hikaricp.connections.active","hikaricp.connections.creation","hikaricp.connections.idle","hikaricp.connections.max","hikaricp.connections.pending","hikaricp.connections.timeout","hikaricp.connections.usage","http.server.requests","jvm.threads.live","jvm.threads.states","tomcat.threads.busy","tomcat.threads.config.max"]}
+
+  - name: curl ** *actuator/health* **
+    aliases: ["curl ** *actuator/health*", "curl *actuator/health*", "curl *actuator/health* **"]
+    variants:
+      - *localhost_refused
+    output: &health_out |
+      {"status":"UP","groups":["liveness","readiness"]}
+      （存活和就绪探针都是 UP。K8s 眼里，这些 Pod 健康得很。）
+
+  - name: curl **
+    aliases: [curl]
+    output: |
+      curl: (6) Could not resolve host
+      （想查 Pod 指标就 curl http://<Pod IP>:8081/actuator/metrics/...，Pod IP 用 kubectl get pods -o wide 看。）
+
+  # ---------------------------------------------- K8s
+  # 带了 -n：不是 prod 的话，kubectl 会说出你查的那个命名空间
+  - name: kubectl get pods -n {ns} **
+    aliases:
+      - kubectl get pods -n {ns}
+      - kubectl get po -n {ns} **
+      - kubectl get po -n {ns}
+      - kubectl get pod -n {ns} **
+      - kubectl get pod -n {ns}
+      - kubectl -n {ns} get pods **
+      - kubectl -n {ns} get pods
+      - kubectl -n {ns} get po **
+      - kubectl -n {ns} get po
+      - kubectl get pods --namespace {ns} **
+      - kubectl get pods --namespace {ns}
+    args: { ns: { type: str } }
+    variants:
+      - when: "ns != 'prod'"
+        output: "No resources found in {{ns}} namespace."
+      - &pods_wide
+        when: contains(input, 'wide')
+        output: |
+          NAME                          READY   STATUS    RESTARTS   AGE     IP             NODE
+          {{padr(pn0, 30)}}{{roll_left > 0 ? '0/1     ContainerCreating   0          12s  ' : '1/1     Running   0          ' + padr(page, 8)}}{{padr(ip0, 15)}}node-prod-01
+          {{padr(pn1, 30)}}{{roll_left > 0 ? '0/1     ContainerCreating   0          12s  ' : '1/1     Running   0          ' + padr(page, 8)}}{{padr(ip1, 15)}}node-prod-02
+          {{padr(pn2, 30)}}1/1     Running   0          {{padr(page, 8)}}{{padr(ip2, 15)}}node-prod-03
+          {{padr(pn3, 30)}}1/1     Running   0          {{padr(page, 8)}}{{padr(ip3, 15)}}node-prod-04
+          {{padr(pn4, 30)}}1/1     Running   0          {{padr(page, 8)}}{{padr(ip4, 15)}}node-prod-01
+          {{padr(pn5, 30)}}1/1     Running   0          {{padr(page, 8)}}{{padr(ip5, 15)}}node-prod-02
+          {{padr(pn6, 30)}}1/1     Running   0          {{padr(page, 8)}}{{padr(ip6, 15)}}node-prod-03
+          {{padr(pn7, 30)}}1/1     Running   0          {{padr(page, 8)}}{{padr(ip7, 15)}}node-prod-04
+          {{#each i in range(max(0, min(8, pods - 8)))}}
+          {{padr('order-api-' + rsh + '-' + (i == 0 ? 'fh2kq' : i == 1 ? '8wdz3' : i == 2 ? 'ml5tc' : i == 3 ? 'p9vr7' : i == 4 ? 'xq4bn' : i == 5 ? '2jcs6' : i == 6 ? 'kt8yw' : 'r3gmd'), 30)}}{{scale_left > 0 ? '0/1     Running   0          40s     ' : '1/1     Running   0          3m      '}}{{padr('10.244.' + str(i % 4 + 1) + '.' + str(200 + i), 15)}}node-prod-0{{i % 4 + 1}}
+          {{/each}}
+    output: &pods_list |
+      NAME                          READY   STATUS              RESTARTS   AGE
+      {{padr(pn0, 30)}}{{roll_left > 0 ? '0/1     ContainerCreating   0          12s' : '1/1     Running             0          ' + page}}
+      {{padr(pn1, 30)}}{{roll_left > 0 ? '0/1     ContainerCreating   0          12s' : '1/1     Running             0          ' + page}}
+      {{padr(pn2, 30)}}1/1     Running             0          {{page}}
+      {{padr(pn3, 30)}}1/1     Running             0          {{page}}
+      {{padr(pn4, 30)}}1/1     Running             0          {{page}}
+      {{padr(pn5, 30)}}1/1     Running             0          {{page}}
+      {{padr(pn6, 30)}}1/1     Running             0          {{page}}
+      {{padr(pn7, 30)}}1/1     Running             0          {{page}}
+      {{#each i in range(max(0, min(8, pods - 8)))}}
+      {{padr('order-api-' + rsh + '-' + (i == 0 ? 'fh2kq' : i == 1 ? '8wdz3' : i == 2 ? 'ml5tc' : i == 3 ? 'p9vr7' : i == 4 ? 'xq4bn' : i == 5 ? '2jcs6' : i == 6 ? 'kt8yw' : 'r3gmd'), 30)}}{{scale_left > 0 ? '0/1     Running             0          40s' : '1/1     Running             0          3m'}}
+      {{/each}}
+      pay-api-6c8d7f9b5-2mqxk       1/1     Running             0          9d
+      pay-api-6c8d7f9b5-7tzwp       1/1     Running             0          9d
+      pay-api-6c8d7f9b5-c4hnd       1/1     Running             0          9d
+      pay-api-6c8d7f9b5-jx8rv       1/1     Running             0          9d
+      pay-api-6c8d7f9b5-q2bsl       1/1     Running             0          9d
+      pay-api-6c8d7f9b5-w9fkm       1/1     Running             0          9d
+      coupon-api-5f7b9c6d4-8hrzn    1/1     Running             0          13d
+      coupon-api-5f7b9c6d4-m3kqd    1/1     Running             0          13d
+      {{#if roll_left == 0 && scale_left == 0}}
+      （全是 Running，一次重启都没有。K8s 觉得一切都好。）
+      {{/if}}
+
+  - name: kubectl get pods **
+    aliases: [kubectl get pods, kubectl get po **, kubectl get pod **]
+    help: 看 Pod
+    variants:
+      - when: "!contains(input, 'prod') && !contains(input, '-A') && !contains(input, 'all-namespaces')"
+        output: "No resources found in default namespace."
+      - *pods_wide
+    output: *pods_list
+
+  - name: kubectl top pods **
+    aliases: [kubectl top pods, kubectl top pod **, "kubectl -n prod top pods **"]
+    output: |
+      NAME                          CPU(cores)   MEMORY(bytes)
+      {{padr(pn0, 30)}}{{padr(str(round(90 + served * 1.6)) + 'm', 13)}}1342Mi
+      {{padr(pn1, 30)}}{{padr(str(round(88 + served * 1.5)) + 'm', 13)}}1318Mi
+      {{padr(pn2, 30)}}{{padr(str(round(93 + served * 1.6)) + 'm', 13)}}1355Mi
+      {{padr(pn3, 30)}}{{padr(str(round(85 + served * 1.4)) + 'm', 13)}}1301Mi
+      {{padr(pn4, 30)}}{{padr(str(round(91 + served * 1.5)) + 'm', 13)}}1349Mi
+      {{padr(pn5, 30)}}{{padr(str(round(87 + served * 1.6)) + 'm', 13)}}1322Mi
+      {{padr(pn6, 30)}}{{padr(str(round(89 + served * 1.5)) + 'm', 13)}}1337Mi
+      {{padr(pn7, 30)}}{{padr(str(round(92 + served * 1.4)) + 'm', 13)}}1340Mi
+      pay-api-6c8d7f9b5-2mqxk       61m          802Mi
+      {{#if hold > 1}}
+      （order-api 每个 Pod 才一百来 m 的 CPU，limit 是 4 核。它也很闲——线程都在等。）
+      {{/if}}
+
+  - name: kubectl get deploy **
+    aliases: [kubectl get deploy, kubectl get deployment **, kubectl get deployments **]
+    output: |
+      NAME         READY   UP-TO-DATE   AVAILABLE   AGE
+      order-api    {{ready}}/{{pods}}     {{roll_left > 0 ? 2 : pods}}            {{ready}}           412d
+      pay-api      6/6     6            6           412d
+      coupon-api   2/2     2            2           201d
+
+  - name: kubectl get hpa **
+    aliases: [kubectl get hpa]
+    output: "No resources found in prod namespace.\n（order-api 是固定 8 副本，618 前定的。）"
+
+  - name: kubectl describe ** *order-api* **
+    aliases: ["kubectl describe ** *order-api*", "kubectl -n prod describe ** *order-api* **"]
+    clue: release
+    output: |
+      Name:                   order-api
+      Namespace:              prod
+      Annotations:            deployment.kubernetes.io/revision: {{42 + count('rollout_any')}}
+                              kubernetes.io/change-cause: {{img == 1 ? 'v3.13.2 rollback' : 'v3.14.0 下单前接入风控 SaaS 预校验 (RISK-2231) by ajie 2026-06-17 22:31'}}
+      Replicas:               {{pods}} desired | {{pods}} updated | {{pods}} total | {{ready}} available
+      StrategyType:           RollingUpdate
+      RollingUpdateStrategy:  25% max unavailable, 25% max surge
+      Pod Template:
+        Containers:
+         order-api:
+          Image:      registry.shop.internal/trade/order-api:{{ver}}
+          Ports:      8080/TCP, 8081/TCP
+          Limits:     cpu: 4, memory: 4Gi
+          Liveness:   http-get http://:8081/actuator/health/liveness delay=60s timeout=1s period=10s #failure=3
+          Readiness:  http-get http://:8081/actuator/health/readiness delay=20s timeout=1s period=5s #failure=3
+          Environment:
+            SPRING_PROFILES_ACTIVE:  prod
+            JAVA_OPTS:               -Xms3g -Xmx3g -XX:+UseG1GC
+      Events:          <none>
+      （探针走的是 8081 管理端口，和业务的 8080 不是一个线程池。业务线程全卡住了，探针照样 200。）
+
+  - name: kubectl rollout history **
+    help: 看发布历史
+    clue: release
+    output: |
+      deployment.apps/order-api
+      REVISION  CHANGE-CAUSE
+      39        v3.13.0 618 满减叠加规则 by xiaoqin 2026-06-09 20:12
+      40        v3.13.1 预售尾款单合并支付 by xiaoqin 2026-06-12 21:03
+      41        v3.13.2 满减券分摊金额四舍五入 by xiaoqin 2026-06-15 20:40
+      42        v3.14.0 下单前接入风控 SaaS 预校验 (RISK-2231) by ajie 2026-06-17 22:31
+      {{#each i in range(count('rollout_any'))}}
+      {{43 + i}}        （你在 {{clock}} 前后的操作）
+      {{/each}}
+
+  - name: kubectl rollout undo ** *order-api* **
+    aliases: ["kubectl rollout undo ** *order-api*", "kubectl -n prod rollout undo ** *order-api* **"]
+    help: 回滚 order-api
+    variants:
+      - when: roll_left > 0
+        output: "（上一次滚动还没结束，等一下。）"
+    tag: undo
+    output: |
+      deployment.apps/order-api rolled back
+      （滚动替换 8 个 Pod，每次 2 个，大约 4 分钟。{{img == 0 ? '目标版本：v3.13.2。' : '目标版本：v3.14.0——你又回到了带风控预校验的那一版。'}}）
+    do:
+      - tag: rollout_any
+      - tag: roll_started
+        set: { roll_left: 4, roll_kind: 1, img_target: "1 - img", rs: rs + 1, pod_born: minute, roll_pending: 1 }
+
+  - name: kubectl rollout undo **
+    output: "Error from server (NotFound): deployments.apps not found\n（要回滚哪个？kubectl rollout undo deploy/order-api -n prod）"
+
+  - name: kubectl rollout restart ** *order-api* **
+    aliases: ["kubectl rollout restart ** *order-api*", "kubectl -n prod rollout restart ** *order-api* **"]
+    help: 滚动重启 order-api
+    variants:
+      - when: roll_left > 0
+        output: "（上一次滚动还没结束，等一下。）"
+    tag: restart_app
+    output: |
+      deployment.apps/order-api restarted
+      （滚动重启 8 个 Pod，每次 2 个，大约 4 分钟。）
+    do:
+      - tag: rollout_any
+      - tag: roll_started
+        set: { roll_left: 4, roll_kind: 0, img_target: img, rs: rs + 1, pod_born: minute, roll_pending: 1 }
+
+  - name: kubectl rollout restart **
+    output: "error: you must specify a resource, e.g. kubectl rollout restart deploy/order-api -n prod"
+
+  - name: kubectl delete pod **
+    aliases: ["kubectl delete pods **", "kubectl delete po **", "kubectl -n prod delete pod **"]
+    tag: delete_pod
+    output: |
+      pod "{{pn0}}" deleted
+      （新 Pod 一分钟后起来，连接池从 0 开始建，一秒钟内又借光了。）
+
+  - name: kubectl rollout status **
+    output: |
+      {{#if roll_left > 0}}
+      Waiting for deployment "order-api" rollout to finish: {{8 - roll_left * 2}} out of 8 new replicas have been updated...
+      {{else}}
+      deployment "order-api" successfully rolled out
+      {{/if}}
+
+  - name: kubectl scale ** *order-api* ** --replicas={n} **
+    aliases:
+      - "kubectl scale ** *order-api* --replicas={n} **"
+      - "kubectl scale ** *order-api* --replicas={n}"
+      - "kubectl scale ** --replicas={n} ** *order-api* **"
+      - "kubectl scale ** --replicas={n} ** *order-api*"
+      - "kubectl scale --replicas={n} ** *order-api* **"
+      - "kubectl scale --replicas={n} ** *order-api*"
+      - "kubectl -n prod scale ** *order-api* ** --replicas={n} **"
+    args: { n: { type: int } }
+    usage: "error: invalid --replicas"
+    help: 扩缩容 order-api
+    variants:
+      - when: n < 1 || n > 64
+        output: "error: the deployment order-api quota exceeded: replicas must be between 1 and 64"
+      - when: n == pods
+        output: "deployment.apps/order-api scaled\n（本来就是 {{pods}} 个。）"
+      - when: n < pods
+        tag: scale_down
+        output: "deployment.apps/order-api scaled"
+        do: [{ set: { pods: n, old_pods: n } }]
+    tag: scale_up
+    output: |
+      deployment.apps/order-api scaled
+      （{{n - pods}} 个新 Pod 正在启动，每个自带一个 maximum-pool-size={{pool_cfg}} 的连接池。）
+    do: [{ set: { old_pods: pods, pods: n, scale_left: 2 } }]
+
+  - name: kubectl scale **
+    output: "error: you must specify the name of resource to scale, e.g. kubectl scale deploy/order-api -n prod --replicas=8"
+
+  - name: kubectl logs ** *order-api* **
+    aliases: ["kubectl logs ** *order-api*", "kubectl -n prod logs ** *order-api* **", "kubectl logs *order-api* **", "kubectl logs *order-api*"]
+    help: 看 order-api 日志
+    variants:
+      - when: db_down
+        output: |
+          2026-06-18 {{clock}}:02.118 ERROR 1 --- [nio-8080-exec-77] com.zaxxer.hikari.pool.HikariPool        : HikariPool-1 - Exception during pool initialization.
+          com.mysql.cj.jdbc.exceptions.CommunicationsException: Communications link failure
+          2026-06-18 {{clock}}:02.402 ERROR 1 --- [nio-8080-exec-91] c.s.order.web.OrderController            : POST /api/order/create 500 3ms: CannotCreateTransactionException
+      - when: kill_left > 0
+        output: |
+          2026-06-18 {{clock}}:11.204 WARN  1 --- [nio-8080-exec-12] com.zaxxer.hikari.pool.PoolBase          : HikariPool-1 - Failed to validate connection com.mysql.cj.jdbc.ConnectionImpl@5e1a2c9b (No operations allowed after connection closed.). Possibly consider using a shorter maxLifetime value.
+          2026-06-18 {{clock}}:11.871 ERROR 1 --- [nio-8080-exec-87] c.s.order.web.OrderController            : POST /api/order/create 500 24113ms: org.springframework.transaction.TransactionSystemException: Could not commit JDBC transaction; nested exception is java.sql.SQLNonTransientConnectionException: Communications link failure
+          2026-06-18 {{clock}}:11.872 ERROR 1 --- [nio-8080-exec-31] c.s.order.web.OrderController            : POST /api/order/create 500 19820ms: org.springframework.transaction.TransactionSystemException: Could not commit JDBC transaction
+          2026-06-18 {{clock}}:12.006 INFO  1 --- [onnection adder] com.zaxxer.hikari.pool.HikariPool        : HikariPool-1 - Added connection com.mysql.cj.jdbc.ConnectionImpl@41b7f0d3
+          （提交的时候连接已经被杀了。事务回滚了，可在那之前 couponClient.use() 已经把券核销掉了。）
+      - when: risk_on && !fail_open && t_s < risk_lat
+        clue: vendor_slow
+        output: |
+          2026-06-18 {{clock}}:20.118 WARN  1 --- [nio-8080-exec-12] c.s.order.risk.RiskClient                : precheck failed: I/O error on POST request for "https://open.risksaas.net/v2/precheck": Read timed out
+          2026-06-18 {{clock}}:20.119 ERROR 1 --- [nio-8080-exec-12] c.s.order.web.OrderController            : POST /api/order/create 400 {{t_ms + 41}}ms: RiskTimeoutException: 风控校验超时
+          2026-06-18 {{clock}}:20.130 WARN  1 --- [nio-8080-exec-40] c.s.order.risk.RiskClient                : precheck failed: I/O error on POST request for "https://open.risksaas.net/v2/precheck": Read timed out
+          2026-06-18 {{clock}}:20.131 ERROR 1 --- [nio-8080-exec-40] c.s.order.web.OrderController            : POST /api/order/create 400 {{t_ms + 38}}ms: RiskTimeoutException: 风控校验超时
+          （连接池不堵了。可每一单都在 {{t_ms}}ms 后被「风控校验超时」拒掉。）
+      - when: risk_on && fail_open && t_s < risk_lat
+        output: |
+          2026-06-18 {{clock}}:20.118 WARN  1 --- [nio-8080-exec-12] c.s.order.risk.RiskClient                : precheck fail-open, orderId=6180{{zpad(minute, 3)}}91203, cause=Read timed out
+          2026-06-18 {{clock}}:20.121 INFO  1 --- [nio-8080-exec-12] c.s.order.web.OrderController            : POST /api/order/create 200 {{t_ms + 52}}ms
+          2026-06-18 {{clock}}:20.140 WARN  1 --- [nio-8080-exec-40] c.s.order.risk.RiskClient                : precheck fail-open, orderId=6180{{zpad(minute, 3)}}91207, cause=Read timed out
+          2026-06-18 {{clock}}:20.143 INFO  1 --- [nio-8080-exec-40] c.s.order.web.OrderController            : POST /api/order/create 200 {{t_ms + 47}}ms
+          {{#if hold > 1.2}}
+          2026-06-18 {{clock}}:20.512 WARN  1 --- [nio-8080-exec-77] com.zaxxer.hikari.pool.HikariPool        : HikariPool-1 - Connection is not available, request timed out after 30000ms (total={{pool}}, active={{act}}, idle=0, waiting={{wpp}})
+          {{/if}}
+          （超时放行，订单打了复核标记。{{hold > 1.2 ? '不过每单还是要占 ' + fixed(hold, 1) + ' 秒连接，池子还是不够用。' : ''}}）
+      - when: ok_now
+        output: |
+          2026-06-18 {{clock}}:02.118 INFO  1 --- [nio-8080-exec-3] c.s.order.web.OrderController            : POST /api/order/create 200 {{round(hold * 1000 + 12)}}ms
+          2026-06-18 {{clock}}:02.390 INFO  1 --- [nio-8080-exec-9] c.s.order.web.OrderController            : POST /api/order/create 200 {{round(hold * 1000 + 15)}}ms
+          2026-06-18 {{clock}}:02.402 INFO  1 --- [nio-8080-exec-14] c.s.order.web.OrderController            : POST /api/order/create 200 {{round(hold * 1000 + 9)}}ms
+    clue: pool_full
+    output: |
+      2026-06-18 {{clock}}:14.502 ERROR 1 --- [nio-8080-exec-87] c.s.order.web.OrderController            : POST /api/order/create 500 30004ms: org.springframework.jdbc.CannotGetJdbcConnectionException: Failed to obtain JDBC Connection
+      java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms (total={{pool}}, active={{act}}, idle=0, waiting={{wpp}})
+      2026-06-18 {{clock}}:14.509 ERROR 1 --- [nio-8080-exec-91] c.s.order.web.OrderController            : POST /api/order/create 500 30001ms: org.springframework.jdbc.CannotGetJdbcConnectionException: Failed to obtain JDBC Connection
+      java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms (total={{pool}}, active={{act}}, idle=0, waiting={{wpp}})
+      2026-06-18 {{clock}}:14.611 WARN  1 --- [nio-8080-exec-14] c.s.order.risk.RiskClient                : precheck failed: I/O error on POST request for "https://open.risksaas.net/v2/precheck": Read timed out
+      2026-06-18 {{clock}}:14.612 ERROR 1 --- [nio-8080-exec-14] c.s.order.web.OrderController            : POST /api/order/create 400 30087ms: RiskTimeoutException: 风控校验超时
+      2026-06-18 {{clock}}:14.713 INFO  1 --- [nio-8080-exec-23] c.s.order.web.OrderController            : POST /api/order/create 200 26518ms
+      2026-06-18 {{clock}}:14.720 ERROR 1 --- [nio-8080-exec-61] c.s.order.web.OrderController            : POST /api/order/create 500 30002ms: org.springframework.jdbc.CannotGetJdbcConnectionException: Failed to obtain JDBC Connection
+      （大部分请求排队 30 秒拿不到连接。拿到连接的那几单，成功的也要 26 秒。）
+
+  - name: kubectl logs ** *pay-api* **
+    aliases: ["kubectl logs ** *pay-api*", "kubectl -n prod logs ** *pay-api* **", "kubectl logs *pay-api* **", "kubectl logs *pay-api*"]
+    variants:
+      - when: db_down || kill_pay > 0 || pay_err > 0.05
+        output: |
+          2026-06-18 {{clock}}:31.004 ERROR 1 --- [nio-8080-exec-12] c.s.pay.callback.PayCallbackHandler      : handle callback failed, outTradeNo=P6180{{zpad(minute, 3)}}1120: {{db_down ? 'Communications link failure' : kill_pay > 0 ? 'No operations allowed after connection closed.' : 'HikariPool-1 - Connection is not available, request timed out after 3000ms; Data source rejected establishment of connection, message from server: "Too many connections"'}}
+          2026-06-18 {{clock}}:31.118 WARN  1 --- [nio-8080-exec-40] c.s.pay.callback.PayCallbackHandler      : callback will be retried by channel, outTradeNo=P6180{{zpad(minute, 3)}}1127
+    output: |
+      2026-06-18 {{clock}}:31.004 INFO  1 --- [nio-8080-exec-12] c.s.pay.callback.PayCallbackHandler      : callback ok, outTradeNo=P6180{{zpad(minute, 3)}}1120, cost=14ms
+      2026-06-18 {{clock}}:31.118 INFO  1 --- [nio-8080-exec-40] c.s.pay.callback.PayCallbackHandler      : callback ok, outTradeNo=P6180{{zpad(minute, 3)}}1127, cost=11ms
+      （支付回调很顺。只是回调量少得可怜——下单都下不进来。）
+
+  - name: kubectl logs **
+    output: "error: expected 'logs [-f] [-p] (POD | TYPE/NAME) [-c CONTAINER]'.\n（比如 kubectl logs deploy/order-api -n prod --tail=50）"
+
+  - name: kubectl get events **
+    aliases: [kubectl get events, kubectl get ev **]
+    output: |
+      LAST SEEN   TYPE     REASON              OBJECT                          MESSAGE
+      {{#if did('rollout_any')}}
+      2m          Normal   ScalingReplicaSet   deployment/order-api            Scaled up replica set order-api-{{rsh}} to 8
+      {{/if}}
+      136m        Normal   ScalingReplicaSet   deployment/order-api            Scaled up replica set order-api-7f9c6d5b8 to 8
+      136m        Normal   ScalingReplicaSet   deployment/order-api            Scaled down replica set order-api-69d7b8c5f to 0
+      （没有探针失败，没有 OOM，没有重启。）
+
+  - name: kubectl exec ** jstack **
+    aliases: ["kubectl exec ** jcmd ** Thread.print **", "kubectl exec ** jcmd ** Thread.print"]
+    help: 抓线程栈
+    variants:
+      - &jstack_ok
+        when: "!(risk_on && hold > 1)"
+        output: |
+          "http-nio-8080-exec-12" #61 daemon prio=5 os_prio=0 cpu=1203.33ms elapsed=8812.20s tid=0x00007f3c1c0b9800 nid=0x3d waiting on condition  [0x00007f3b9e8f6000]
+             java.lang.Thread.State: WAITING (parking)
+                  at jdk.internal.misc.Unsafe.park(java.base@17.0.11/Native Method)
+                  at org.apache.tomcat.util.threads.TaskQueue.take(TaskQueue.java:141)
+          ...
+          （大部分 Tomcat 线程在 TaskQueue.take 上空等活儿干。很健康。）
+    clue: in_trx
+    output: &jstack_out |
+      "http-nio-8080-exec-87" #136 daemon prio=5 os_prio=0 cpu=2210.41ms elapsed=8812.20s tid=0x00007f3c1c0b9800 nid=0x9a runnable  [0x00007f3b9e8f6000]
+         java.lang.Thread.State: RUNNABLE
+              at sun.nio.ch.Net.poll(java.base@17.0.11/Native Method)
+              at sun.nio.ch.NioSocketImpl.park(java.base@17.0.11/NioSocketImpl.java:186)
+              at sun.nio.ch.NioSocketImpl.timedRead(java.base@17.0.11/NioSocketImpl.java:290)
+              at sun.nio.ch.NioSocketImpl.implRead(java.base@17.0.11/NioSocketImpl.java:314)
+              at java.net.Socket$SocketInputStream.read(java.base@17.0.11/Socket.java:976)
+              at sun.security.ssl.SSLSocketInputRecord.read(java.base@17.0.11/SSLSocketInputRecord.java:484)
+              at org.apache.http.impl.io.SessionInputBufferImpl.fillBuffer(SessionInputBufferImpl.java:153)
+              at org.springframework.http.client.HttpComponentsClientHttpRequest.executeInternal(HttpComponentsClientHttpRequest.java:95)
+              at org.springframework.web.client.RestTemplate.doExecute(RestTemplate.java:878)
+              at org.springframework.web.client.RestTemplate.postForObject(RestTemplate.java:481)
+              at com.shop.order.risk.RiskClient.precheck(RiskClient.java:58)
+              at com.shop.order.service.OrderService.createOrder(OrderService.java:94)
+              at com.shop.order.service.OrderService$$SpringCGLIB$$0.invoke(<generated>)
+              at org.springframework.aop.framework.CglibAopProxy$CglibMethodInvocation.invokeJoinpoint(CglibAopProxy.java:779)
+              at org.springframework.transaction.interceptor.TransactionInterceptor$1.proceedWithInvocation(TransactionInterceptor.java:123)
+              at org.springframework.transaction.interceptor.TransactionAspectSupport.invokeWithinTransaction(TransactionAspectSupport.java:392)
+              at org.springframework.transaction.interceptor.TransactionInterceptor.invoke(TransactionInterceptor.java:119)
+              at com.shop.order.web.OrderController.create(OrderController.java:47)
+      ...
+      "http-nio-8080-exec-91" #140 daemon prio=5 os_prio=0 cpu=1876.02ms elapsed=8812.20s tid=0x00007f3c1c0c2000 nid=0x9e waiting on condition  [0x00007f3b9e4f2000]
+         java.lang.Thread.State: TIMED_WAITING (parking)
+              at jdk.internal.misc.Unsafe.park(java.base@17.0.11/Native Method)
+              at java.util.concurrent.SynchronousQueue$TransferStack.transfer(java.base@17.0.11/SynchronousQueue.java:401)
+              at com.zaxxer.hikari.util.ConcurrentBag.borrow(ConcurrentBag.java:151)
+              at com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:181)
+              at org.springframework.jdbc.datasource.DataSourceTransactionManager.doBegin(DataSourceTransactionManager.java:265)
+              at org.springframework.transaction.interceptor.TransactionInterceptor.invoke(TransactionInterceptor.java:119)
+              at com.shop.order.web.OrderController.create(OrderController.java:47)
+      ...
+      （{{act}} 个线程卡在 RiskClient.precheck 的 socket read 上——往下翻，它们都在 TransactionInterceptor 里面，手里攥着连接。
+        另外 {{min(200 - act, wpp)}} 个线程在 HikariPool.getConnection 排队，等的就是前面那 {{act}} 个。）
+
+  - name: kubectl exec -it * ** -- bash
+    aliases:
+      - "kubectl exec -it * ** -- sh"
+      - "kubectl exec -it * ** -- /bin/bash"
+      - "kubectl exec -it * ** -- /bin/sh"
+      - "kubectl exec -ti * ** -- bash"
+      - "kubectl exec -ti * ** -- sh"
+      - "kubectl -n prod exec -it * ** -- bash"
+      - "kubectl -n prod exec -it * ** -- sh"
+      - "kubectl exec * -it ** -- bash"
+      - "kubectl exec * -it ** -- sh"
+    help: 进 Pod 里看看
+    variants:
+      - when: contains(input, 'pay-api') || contains(input, 'coupon-api')
+        output: "（今晚出问题的是 order-api。）"
+      - when: "!contains(input, 'order-api')"
+        output: "Error from server (NotFound): pods not found"
+    enter: pod
+    output: ""
+    do:
+      - set:
+          cur: "contains(input, sx1) ? 1 : contains(input, sx2) ? 2 : contains(input, sx3) ? 3 : contains(input, sx4) ? 4 : contains(input, sx5) ? 5 : contains(input, sx6) ? 6 : contains(input, sx7) ? 7 : 0"
+
+  - name: kubectl exec ** curl **
+    output: "（这个镜像里的 curl 在 /usr/bin/curl。直接 kubectl exec -it <pod> -n prod -- bash 进去敲更方便。）"
+
+  - name: kubectl exec **
+    output: "error: you must specify at least one command for the container\n（比如 kubectl exec -it <pod> -n prod -- bash）"
+
+  - name: kubectl get nodes **
+    aliases: [kubectl get nodes]
+    output: |
+      NAME           STATUS   ROLES    AGE    VERSION
+      node-prod-01   Ready    <none>   311d   v1.28.9
+      node-prod-02   Ready    <none>   311d   v1.28.9
+      node-prod-03   Ready    <none>   311d   v1.28.9
+      node-prod-04   Ready    <none>   311d   v1.28.9
+
+  - name: kubectl edit **
+    output: "（生产环境禁止 kubectl edit，走 cfgctl 或者 kubectl scale / rollout。）"
+
+  - name: kubectl version **
+    aliases: [kubectl version]
+    output: "Client Version: v1.28.9\nServer Version: v1.28.9"
+
+  - name: kubectl **
+    aliases: [kubectl]
+    output: "（kubectl get pods -n prod / logs / describe / rollout / scale / exec 都可以。）"
+
+  # ---------------------------------------------- 配置中心
+  - name: cfgctl
+    aliases: [cfgctl help, cfgctl --help, cfgctl -h]
+    help: 配置中心命令行
+    output: |
+      cfgctl - config center cli v2.3.1
+      usage:
+        cfgctl get <app> [key]            查看配置
+        cfgctl set <app> <key>=<value>    修改并发布（应用热更新）
+        cfgctl history <app>              发布历史
+        cfgctl apps                       列出应用
+
+  - name: cfgctl apps
+    aliases: [cfgctl list, cfgctl ls]
+    output: |
+      order-api      prod  release #{{218 + count('cfg_change')}}  {{did('cfg_change') ? '2026-06-18 ' + clock : '2026-06-17 22:30'}}
+      pay-api        prod  release #96   2026-06-08 14:12
+      coupon-api     prod  release #154  2026-06-16 19:40
+
+  - name: cfgctl get order-api
+    aliases: ["cfgctl get order-api **", "cfgctl show order-api"]
+    help: 查看 order-api 的配置
+    clue: timeout30
+    output: |
+      # app=order-api  env=prod  release={{did('cfg_change') ? '20260618-' + clock + ' (#' + str(218 + count('cfg_change')) + ')' : '20260617-2230 (#218)'}}
+      spring.datasource.hikari.maximum-pool-size   = {{pool_cfg}}
+      spring.datasource.hikari.minimum-idle        = 10
+      spring.datasource.hikari.connection-timeout  = 30000
+      spring.datasource.hikari.max-lifetime        = 1800000
+      coupon.client.read-timeout-ms                = 800
+      risk.precheck.enabled                        = {{precheck ? 'true' : 'false'}}
+      risk.precheck.fail-open                      = {{fail_open ? 'true' : 'false'}}
+      risk.client.base-url                         = https://open.risksaas.net
+      risk.client.connect-timeout-ms               = 1000
+      risk.client.read-timeout-ms                  = {{t_ms}}
+      {{#if pool_cfg != pool}}
+      （maximum-pool-size 已经改成 {{pool_cfg}}，但正在跑的 Pod 还是 {{pool}}：Hikari 的池子大小启动时才读。）
+      {{/if}}
+
+  - name: cfgctl get pay-api
+    aliases: ["cfgctl get pay-api **"]
+    output: |
+      # app=pay-api  env=prod  release=20260608-1412 (#96)
+      spring.datasource.hikari.maximum-pool-size   = 12
+      spring.datasource.hikari.connection-timeout  = 3000
+      pay.callback.retry.max                       = 8
+
+  - name: cfgctl get {app}
+    aliases: ["cfgctl get {app} **"]
+    args: { app: {} }
+    output: "（{{app}} 的配置看起来和今晚的事没关系。）"
+
+  - name: cfgctl history order-api
+    aliases: ["cfgctl history order-api **", "cfgctl log order-api", "cfgctl history"]
+    help: 看 order-api 配置的修改历史
+    clue: release
+    output: |
+      #    TIME                 OPERATOR  KEY                                         OLD    NEW
+      {{#if did('cfg_change')}}
+      {{218 + count('cfg_change')}}  2026-06-18 {{clock}}:{{zpad((minute * 13) % 60, 2)}}  oncall    {{cfg_text}}
+      {{/if}}
+      218  2026-06-17 22:30:12  ajie      risk.client.read-timeout-ms                 -      30000
+      217  2026-06-17 22:30:12  ajie      risk.precheck.fail-open                     -      false
+      216  2026-06-17 22:30:12  ajie      risk.precheck.enabled                       -      true
+      215  2026-06-09 20:05:41  xiaoqin   coupon.client.read-timeout-ms               3000   800
+      214  2026-05-26 15:12:09  laozhang  spring.datasource.hikari.maximum-pool-size  80     50
+      （#214 的备注：「618 连接数预算，order-api 8×50，pay-api 6×12，别再往上加了 —— 老张」）
+
+  - name: cfgctl history {app}
+    aliases: ["cfgctl history {app} **"]
+    args: { app: {} }
+    output: "（{{app}} 最近一周没有配置变更。）"
+
+  - name: cfgctl set order-api spring.datasource.hikari.maximum-pool-size={n}
+    aliases:
+      - "cfgctl set order-api spring.datasource.hikari.maximum-pool-size {n}"
+      - "cfgctl set order-api spring.datasource.hikari.maximum-pool-size={n} **"
+      - "cfgctl set order-api *maximum-pool-size={n}"
+    args: { n: { type: int } }
+    usage: "cfgctl: invalid value, usage: cfgctl set order-api spring.datasource.hikari.maximum-pool-size=<数字>"
+    help: 改 order-api 的连接池大小
+    variants:
+      - when: n == pool_cfg
+        output: "[cfgctl] spring.datasource.hikari.maximum-pool-size is already {{n}}, nothing to publish"
+      - when: n < 1
+        output: "cfgctl: invalid value {{n}}"
+      - when: n > pool_cfg
+        tag: raise_pool
+        output: |
+          [cfgctl] order-api/prod  spring.datasource.hikari.maximum-pool-size: {{pool_cfg}} -> {{n}}
+          [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+          [cfgctl] {{pods}}/{{pods}} instances acked (2.0s)
+          [cfgctl] WARN spring.datasource.hikari.maximum-pool-size is not refreshable, restart required
+          （{{pods}} × {{n}} = {{pods * n}} 个连接。order-db-01 的 max_connections 是 {{max_conn}}。）
+        do:
+          - set: { last_cfg: 1, last_old: pool_cfg, last_new: n }
+          - set: { pool_cfg: n }
+            tag: cfg_change
+    tag: cfg_change
+    output: |
+      [cfgctl] order-api/prod  spring.datasource.hikari.maximum-pool-size: {{pool_cfg}} -> {{n}}
+      [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+      [cfgctl] {{pods}}/{{pods}} instances acked (1.9s)
+      [cfgctl] WARN spring.datasource.hikari.maximum-pool-size is not refreshable, restart required
+    do:
+      - set: { last_cfg: 1, last_old: pool_cfg, last_new: n }
+      - set: { pool_cfg: n }
+
+  - name: cfgctl set order-api risk.client.read-timeout-ms={n}
+    aliases:
+      - "cfgctl set order-api risk.client.read-timeout-ms {n}"
+      - "cfgctl set order-api risk.client.read-timeout-ms={n} **"
+      - "cfgctl set order-api *read-timeout-ms={n}"
+    args: { n: { type: int } }
+    usage: "cfgctl: invalid value, usage: cfgctl set order-api risk.client.read-timeout-ms=<毫秒>"
+    help: 改风控客户端的读超时
+    variants:
+      - when: n == t_ms
+        output: "[cfgctl] risk.client.read-timeout-ms is already {{n}}, nothing to publish"
+      - when: n < 1
+        output: "cfgctl: invalid value {{n}}"
+    tag: cfg_change
+    output: |
+      [cfgctl] order-api/prod  risk.client.read-timeout-ms: {{t_ms}} -> {{n}}
+      [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+      [cfgctl] {{pods}}/{{pods}} instances acked (1.8s)
+    do:
+      - set: { last_cfg: 2, last_old: t_ms, last_new: n }
+      - set: { t_ms: n }
+      - when: n < 26400
+        tag: timeout_short
+
+  - name: cfgctl set order-api {kv...}
+    args: { kv: {} }
+    help: 修改 order-api 的配置（热更新）
+    usage: "usage: cfgctl set order-api <key>=<value>"
+    variants:
+      - when: contains(kv, 'precheck.enabled') && contains(kv, 'false') && !precheck
+        output: "[cfgctl] risk.precheck.enabled is already false, nothing to publish"
+      - when: contains(kv, 'precheck.enabled') && contains(kv, 'false')
+        tag: precheck_off
+        output: |
+          [cfgctl] order-api/prod  risk.precheck.enabled: true -> false
+          [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+          [cfgctl] {{pods}}/{{pods}} instances acked (1.7s)
+          {{#if img == 0}}
+          （从下一单开始，RiskClient.precheck() 直接返回 pass，不再发 HTTP 请求。）
+          {{/if}}
+        do:
+          - set: { last_cfg: 3, last_old: 1, last_new: 0 }
+          - set: { precheck: false }
+            tag: cfg_change
+      - when: contains(kv, 'precheck.enabled') && contains(kv, 'true') && precheck
+        output: "[cfgctl] risk.precheck.enabled is already true, nothing to publish"
+      - when: contains(kv, 'precheck.enabled') && contains(kv, 'true')
+        tag: precheck_on
+        output: |
+          [cfgctl] order-api/prod  risk.precheck.enabled: false -> true
+          [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+          [cfgctl] {{pods}}/{{pods}} instances acked (1.7s)
+        do:
+          - set: { last_cfg: 3, last_old: 0, last_new: 1 }
+          - set: { precheck: true }
+            tag: cfg_change
+      - when: contains(kv, 'fail-open') && contains(kv, 'true') && fail_open
+        output: "[cfgctl] risk.precheck.fail-open is already true, nothing to publish"
+      - when: contains(kv, 'fail-open') && contains(kv, 'true')
+        tag: failopen_on
+        output: |
+          [cfgctl] order-api/prod  risk.precheck.fail-open: false -> true
+          [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+          [cfgctl] {{pods}}/{{pods}} instances acked (1.6s)
+          （风控调用超时以后，订单放行并打上复核标记，而不是整单回滚。{{t_ms > 5000 ? '不过超时还是 ' + str(t_ms) + 'ms：要先等这么久才轮得到「放行」。' : ''}}）
+        do:
+          - set: { last_cfg: 4, last_old: 0, last_new: 1 }
+          - set: { fail_open: true }
+            tag: cfg_change
+      - when: contains(kv, 'fail-open') && contains(kv, 'false') && !fail_open
+        output: "[cfgctl] risk.precheck.fail-open is already false, nothing to publish"
+      - when: contains(kv, 'fail-open') && contains(kv, 'false')
+        output: |
+          [cfgctl] order-api/prod  risk.precheck.fail-open: true -> false
+          [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+          [cfgctl] {{pods}}/{{pods}} instances acked (1.6s)
+        do:
+          - set: { last_cfg: 4, last_old: 1, last_new: 0 }
+          - set: { fail_open: false }
+            tag: cfg_change
+      - when: contains(kv, 'read-timeout-ms') || contains(kv, 'maximum-pool-size')
+        output: "cfgctl: invalid value, usage: cfgctl set order-api {{contains(kv, 'pool') ? 'spring.datasource.hikari.maximum-pool-size' : 'risk.client.read-timeout-ms'}}=<数字>"
+      - when: contains(kv, 'connection-timeout') && contains(kv, 'hikari')
+        tag: cfg_change
+        output: |
+          [cfgctl] order-api/prod  {{kv}}
+          [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+          [cfgctl] {{pods}}/{{pods}} instances acked (1.8s)
+          （排队等连接的请求会更早报错。失败得更快，但能下成功的单还是那么多。）
+        do: [{ set: { last_cfg: 9 } }]
+      - when: contains(kv, 'connect-timeout') || contains(kv, 'minimum-idle') || contains(kv, 'max-lifetime') || contains(kv, 'coupon.client')
+        tag: cfg_change
+        output: |
+          [cfgctl] order-api/prod  {{kv}}
+          [cfgctl] release 20260618-{{clock}} (#{{219 + count('cfg_change')}}) published, notifying {{pods}} instances...
+          [cfgctl] {{pods}}/{{pods}} instances acked (1.8s)
+          （这个和今晚的问题关系不大。）
+        do: [{ set: { last_cfg: 9 } }]
+      - when: contains(kv, 'base-url')
+        output: "[cfgctl] permission denied: risk.client.base-url 由风控组维护（找老周）"
+      - when: "!contains(kv, '=')"
+        output: "usage: cfgctl set order-api <key>=<value>"
+    output: |
+      [cfgctl] WARN key not found in order-api/prod: {{kv}}
+      [cfgctl] 已取消发布。先 cfgctl get order-api 看看 key 叫什么？
+
+  - name: cfgctl set {app} {kv...}
+    args: { app: {}, kv: {} }
+    output: "[cfgctl] permission denied: oncall 在 {{app}}/prod 上没有发布权限（找 {{app}} 的 owner）"
+
+  - name: cfgctl {x...}
+    args: { x: {} }
+    hidden: true
+    output: "cfgctl: unknown command \"{{x}}\"，试试 cfgctl help"
+
+  # ---------------------------------------------- 批量杀连接（跳板机或库机器上的 shell 管道）
+  - name: mysql ** | mysql **
+    context: "*"
+    aliases: ["mysql ** | sh", "mysql ** | bash"]
+    variants:
+      - when: db_down
+        output: "ERROR 2003 (HY000): Can't connect to MySQL server on 'order-db-01:3306' (111)"
+      - when: "!contains(input, 'kill')"
+        output: "（管道两头都是 mysql，可前面的语句里没有 KILL。）"
+    tag: kill_trx
+    output: |
+      （没有任何输出。几秒钟以后，processlist 短了一大截。）
+    do:
+      - set:
+          killed_trx: "killed_trx + (contains(input, 'order_app') || contains(input, 'Sleep') || contains(input, 'sleep') ? idle_trx : idle_trx + 60)"
+          kill_left: 1
+          kill_pay: "contains(input, 'order_app') ? kill_pay : 1"
+          pay_killed: "contains(input, 'order_app') ? pay_killed : pay_killed + 1"
+      - add: { coupons_lost: "round(idle_trx * 0.35)", loss: "round(idle_trx * 0.35) * 20" }
+
+  # ======================================================== 订单库机器 order-db-01
+  - name: ls
+    context: db
+    aliases: [ls ~]
+    output: "pt-kill.log"
+  - name: ls -l
+    context: db
+    aliases: [ll, ls -lh]
+    output: |
+      total 4
+      -rw-r--r-- 1 oncall oncall 1204 Nov 11  2025 pt-kill.log
+  - name: ls -la
+    context: db
+    aliases: [ls -al, ls -a, la]
+    output: |
+      total 24
+      drwxr-x--- 2 oncall oncall 4096 Jun 16 10:11 .
+      drwxr-xr-x 5 root   root   4096 Mar  2 10:23 ..
+      -rw------- 1 oncall oncall 2210 Jun 16 10:13 .bash_history
+      -rw-r--r-- 1 oncall oncall 3771 Mar  2 10:23 .bashrc
+      -rw------- 1 oncall oncall  112 Apr 11 14:05 .my.cnf
+      -rw-r--r-- 1 oncall oncall 1204 Nov 11  2025 pt-kill.log
+
+  - name: cat pt-kill.log
+    context: db
+    aliases: [cat ~/pt-kill.log, tail pt-kill.log, tail ** pt-kill.log]
+    output: |
+      # 2025-11-11T00:41:12 KILL 7781203 (Query 31 sec) SELECT o.*, i.* FROM order_main o JOIN order_item i ...
+      # 2025-11-11T00:41:12 KILL 7781219 (Query 29 sec) SELECT o.*, i.* FROM order_main o JOIN order_item i ...
+      （去年双十一老张杀运营后台慢查询留下的。当时杀的是 Query，不是 Sleep。）
+
+  - name: top
+    context: db
+    aliases: ["htop", "top **", "top -c"]
+    clue: db_idle
+    output: |
+      {{#if db_down}}
+      top - {{clock}}:41 up 211 days,  load average: 0.41, 2.20, 3.77
+      （mysqld 不在了。）
+      {{else}}
+      top - {{clock}}:41 up 211 days,  6:12,  1 user,  load average: {{fixed(db_cpu * 0.08 + 0.3, 2)}}, {{fixed(db_cpu * 0.08 + 0.4, 2)}}, {{fixed(db_cpu * 0.09 + 0.5, 2)}}
+      Tasks: 312 total,   1 running, 311 sleeping,   0 stopped,   0 zombie
+      %Cpu(s): {{fixed(db_cpu * 0.8, 1)}} us, {{fixed(db_cpu * 0.2, 1)}} sy,  0.0 ni, {{fixed(max(0, 100 - db_cpu), 1)}} id,  {{bp_warm < 0.95 ? '9.8' : '0.1'}} wa,  0.0 hi,  0.1 si,  0.0 st
+      MiB Mem :  64215.3 total,   {{fixed(14820 - connected * 3.2, 1)}} free,  {{fixed(45102 + connected * 3.2, 1)}} used,   4293.0 buff/cache
+
+          PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+         1388 mysql     20   0   52.1g {{fixed(43.2 + connected * 0.0031, 1)}}g  38.1m S {{pad(fixed(db_cpu * 16, 1), 5)}}  {{fixed(68 + connected * 0.005, 1)}} 3812:44 mysqld
+          902 root      20   0 1214.1m  68.2m  11.8m S   0.3   0.1  41:01.02 node_exporter
+      {{#if db_cpu < 20}}
+      （16 个核，几乎全在 idle。这台库闲得发慌。）
+      {{/if}}
+      {{/if}}
+
+  - name: uptime
+    context: db
+    output: " {{clock}}:41 up 211 days,  6:12,  1 user,  load average: {{fixed(db_cpu * 0.08 + 0.3, 2)}}, {{fixed(db_cpu * 0.08 + 0.4, 2)}}, {{fixed(db_cpu * 0.09 + 0.5, 2)}}"
+
+  - name: vmstat **
+    aliases: [vmstat]
+    context: db
+    output: |
+      procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+       r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+       {{round(1 + tr / 4)}}  0      0 {{round(14820000 - connected * 3200)}}  91204 4302088    0    0  {{bp_warm < 0.95 ? '31231' : '   21'}}  {{round(800 + served * 9)}} {{round(4000 + qps * 2)}} {{round(6000 + qps * 3)}}  {{round(db_cpu * 0.8)}}  {{round(db_cpu * 0.2)}} {{round(max(0, 100 - db_cpu))}}  0  0
+       {{round(1 + tr / 4)}}  0      0 {{round(14818000 - connected * 3200)}}  91204 4302112    0    0  {{bp_warm < 0.95 ? '29720' : '   12'}}  {{round(780 + served * 9)}} {{round(3900 + qps * 2)}} {{round(5900 + qps * 3)}}  {{round(db_cpu * 0.8)}}  {{round(db_cpu * 0.2)}} {{round(max(0, 100 - db_cpu))}}  0  0
+
+  - name: free -g
+    aliases: ["free", "free **"]
+    context: db
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:             62{{pad(str(round(44 + connected * 0.0031)), 12)}}{{pad(str(round(max(0, 14 - connected * 0.0031))), 12)}}           0           4{{pad(str(round(max(0, 17 - connected * 0.0031))), 12)}}
+      Swap:             0           0           0
+      （innodb_buffer_pool_size 40G。每个连接自己还要几 MB 的 buffer。）
+
+  - name: df -h
+    aliases: ["df", "df **"]
+    context: db
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/nvme0n1p1   99G   21G   78G  22% /
+      /dev/nvme1n1    1.8T  612G  1.2T  35% /data
+
+  - name: iostat **
+    aliases: [iostat]
+    context: db
+    output: |
+      Device            r/s     w/s     rkB/s     wkB/s  %util
+      nvme1n1      {{pad(bp_warm < 0.95 ? '9812.0' : '12.0', 10)}}  {{pad(str(round(80 + served * 2)), 6)}}.0  {{pad(bp_warm < 0.95 ? '157001.0' : '192.0', 9)}}  {{pad(str(round(900 + served * 30)), 7)}}.0  {{bp_warm < 0.95 ? '91.30' : ' 1.80'}}
+      {{#if bp_warm >= 0.95}}
+      （磁盘也很闲。）
+      {{/if}}
+
+  - name: ps aux
+    aliases: ["ps aux **", "ps -aux", "ps auxf"]
+    context: db
+    output: |
+      USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      root           1  0.0  0.0 167812 11920 ?        Ss    2025   2:12 /sbin/init
+      {{#if !db_down}}
+      mysql       1388 {{pad(fixed(db_cpu * 16, 1), 4)}} {{fixed(68 + connected * 0.005, 1)}} 54632012 {{round(45300000 + connected * 3200)}} ? Ssl {{did('restart_mysql') || did('db_oom') ? clock : ' 2025'}} 3812:44 /usr/sbin/mysqld
+      {{/if}}
+      root         902  0.3  0.1 1243212 69812 ?       Ssl   2025  41:01 /usr/local/bin/node_exporter
+      oncall     {{40000 + minute}}  0.0  0.0  10072  3300 pts/0    R+   {{clock}}   0:00 ps aux
+
+  - name: ps -ef
+    aliases: ["ps -ef **", "ps -e", "ps"]
+    context: db
+    output: |
+      UID          PID    PPID  C STIME TTY          TIME CMD
+      root           1       0  0  2025 ?        00:02:12 /sbin/init
+      {{#if !db_down}}
+      mysql       1388       1 {{pad(str(round(db_cpu)), 2)}} {{did('restart_mysql') || did('db_oom') ? clock : ' 2025'}} ?        2-15:32:44 /usr/sbin/mysqld
+      {{/if}}
+      root         902       1  0  2025 ?        00:41:01 /usr/local/bin/node_exporter
+      oncall     {{40000 + minute}}   {{39990 + minute}}  0 {{clock}} pts/0    00:00:00 ps -ef
+
+  - name: ss -s
+    aliases: ["ss -s **", "netstat -s", "ss -tnp **", "ss -tn **", "netstat -an **", "netstat -antp **", "ss -ant **"]
+    context: db
+    output: |
+      Total: {{connected + 210}}
+      TCP:   {{connected + 180}} (estab {{connected + 12}}, closed 41, orphaned 0, timewait 38)
+      （3306 上 {{connected}} 个连接，max_connections 是 {{max_conn}}。）
+
+  - name: dmesg
+    aliases: ["dmesg **", "journalctl **"]
+    context: db
+    output: |
+      {{#if did('db_oom')}}
+      [18210102.118] mysqld invoked oom-killer: gfp_mask=0x140cca(GFP_HIGHUSER_MOVABLE|__GFP_COMP), order=0, oom_score_adj=0
+      [18210102.402] Out of memory: Killed process 1388 (mysqld) total-vm:68772608kB, anon-rss:64213440kB
+      {{else}}
+      [18110211.902] EXT4-fs (nvme1n1): re-mounted. Opts: (null)
+      （内核日志里没什么异常。）
+      {{/if}}
+
+  - name: mysql
+    aliases: ["mysql **", "sudo mysql"]
+    context: db
+    variants:
+      - when: db_down
+        output: "ERROR 2002 (HY000): Can't connect to local MySQL server through socket '/var/run/mysqld/mysqld.sock' (2)"
+    enter: mysql
+    output: |
+      Welcome to the MySQL monitor.  Commands end with ; or \g.
+      Your MySQL connection id is {{9120000 + minute * 811 + 79}}
+      Server version: 8.0.36 MySQL Community Server - GPL
+    do: [{ set: { from_db: 1 } }]
+
+  - name: pt-kill **
+    context: db
+    help: 按条件批量 KILL 连接
+    variants:
+      - when: db_down
+        output: "DBI connect(';host=localhost;mysql_read_default_group=client','',...) failed: Can't connect to local MySQL server through socket '/var/run/mysqld/mysqld.sock' (2)"
+      - when: "!contains(input, '--kill') && !contains(input, '--print')"
+        output: "Specify at least one of --kill, --kill-query, --print, --execute-command or --stop.  Type 'pt-kill --help' for complete help."
+      - when: "!contains(input, '--kill')"
+        output: |
+          # {{clock}}:12 KILL {{9120000 + minute * 811 + 3}} (Sleep {{trx_age - 2}} sec) NULL
+          # {{clock}}:12 KILL {{9120000 + minute * 811 + 9}} (Sleep {{trx_age - 7}} sec) NULL
+          # {{clock}}:12 KILL {{9120000 + minute * 811 + 17}} (Sleep {{trx_age - 1}} sec) NULL
+          ...
+          （--print 只打印不执行。一共会匹配 {{contains(input, 'order_app') ? idle_trx : idle_trx + 60}} 个连接。）
+    tag: kill_trx
+    output: |
+      # {{clock}}:12 KILL {{9120000 + minute * 811 + 3}} (Sleep {{trx_age - 2}} sec) NULL
+      # {{clock}}:12 KILL {{9120000 + minute * 811 + 9}} (Sleep {{trx_age - 7}} sec) NULL
+      # {{clock}}:12 KILL {{9120000 + minute * 811 + 17}} (Sleep {{trx_age - 1}} sec) NULL
+      # {{clock}}:12 KILL {{9120000 + minute * 811 + 22}} (Sleep {{trx_age - 11}} sec) NULL
+      ...
+      # {{clock}}:13 KILL {{9120000 + minute * 811 + 801}} (Sleep 3 sec) NULL
+      （一共杀了 {{contains(input, 'order_app') ? idle_trx : idle_trx + 60}} 个连接。）
+    do:
+      - set:
+          killed_trx: "killed_trx + (contains(input, 'order_app') ? idle_trx : idle_trx + 60)"
+          kill_left: 1
+          kill_pay: "contains(input, 'order_app') ? kill_pay : 1"
+          pay_killed: "contains(input, 'order_app') ? pay_killed : pay_killed + 1"
+      - add: { coupons_lost: "round(idle_trx * 0.35)", loss: "round(idle_trx * 0.35) * 20" }
+
+  - name: systemctl restart mysqld
+    aliases: [systemctl restart mysql, service mysqld restart, service mysql restart, systemctl stop mysqld, systemctl stop mysql, "/etc/init.d/mysql restart"]
+    context: db
+    help: 重启 MySQL
+    variants:
+      - when: db_down
+        output: "（mysqld 还在启动中。）"
+    tag: restart_mysql
+    output: |
+      （mysqld 关闭时，{{idle_trx}} 个没提交的事务全部回滚……用了 40 秒。）
+      （然后启动，40G 的 buffer pool 是空的。）
+      {{#if max_conn != conf_max_conn}}
+      （你用 SET GLOBAL 改的 max_connections 没有持久化，回到了 {{conf_max_conn}}。）
+      {{/if}}
+    do:
+      - add: { coupons_lost: "round(idle_trx * 0.35)", loss: "30000 + round(idle_trx * 0.35) * 20" }
+      - set: { db_down_left: 3, bp_warm: 0.3, max_conn: conf_max_conn }
+        alert: { level: p0, text: "[order-db-01] MySQL 不可用：Can't connect to MySQL server on 'order-db-01:3306' (111)" }
+
+  - name: systemctl status mysqld
+    aliases: [systemctl status mysql, service mysql status, service mysqld status]
+    context: db
+    output: |
+      ● mysql.service - MySQL Community Server
+           Loaded: loaded (/lib/systemd/system/mysql.service; enabled; vendor preset: enabled)
+           Active: {{db_down ? 'activating (start)' : 'active (running)'}} since {{did('restart_mysql') || did('db_oom') ? 'Thu 2026-06-18 ' + clock : 'Sun 2025-11-19 03:01:12 CST; 6 months 29 days ago'}}
+         Main PID: 1388 (mysqld)
+           Status: "Server is operational"
+
+  - name: tail -f /var/log/mysql/error.log
+    aliases: ["tail ** error.log", "tail ** /var/log/mysql/error.log", "less /var/log/mysql/error.log", "cat /var/log/mysql/error.log", "tail /var/log/mysql/error.log"]
+    context: db
+    output: |
+      {{#if did('restart_mysql') || did('db_oom')}}
+      2026-06-18T{{clock}}:01.118204+08:00 0 [System] [MY-010116] [Server] /usr/sbin/mysqld (mysqld 8.0.36) starting as process 33102
+      2026-06-18T{{clock}}:19.402118+08:00 0 [System] [MY-010931] [Server] /usr/sbin/mysqld: ready for connections. Version: '8.0.36'  socket: '/var/run/mysqld/mysqld.sock'  port: 3306  MySQL Community Server - GPL.
+      {{/if}}
+      {{#if killed_trx > 0}}
+      2026-06-18T{{clock}}:12.881023+08:00 {{9120000 + minute * 811 + 3}} [Note] [MY-010914] [Server] Aborted connection {{9120000 + minute * 811 + 3}} to db: 'trade' user: 'order_app' host: '10.244.1.19' (Got an error reading communication packets).
+      {{/if}}
+      {{#if over}}
+      2026-06-18T{{clock}}:13.002871+08:00 0 [Warning] [MY-010055] [Server] Too many connections
+      {{/if}}
+      （没有崩溃，没有死锁，没有慢查询告警。）
+
+  - name: tail -f /var/log/mysql/slow.log
+    aliases: ["tail ** slow.log", "tail ** /var/log/mysql/slow.log", "less /var/log/mysql/slow.log", "cat /var/log/mysql/slow.log", "tail /var/log/mysql/slow.log"]
+    context: db
+    output: |
+      # Time: 2026-06-17T15:12:09.002112+08:00
+      # User@Host: admin_ro[admin_ro] @  [10.0.5.31]  Id: 7712031
+      # Query_time: 1.204411  Lock_time: 0.000011 Rows_sent: 31  Rows_examined: 812331
+      （最近十个小时没有新的慢查询。每条 SQL 都很快。）
+
+  - name: cat /etc/my.cnf
+    aliases: ["cat /etc/mysql/my.cnf", "cat /etc/mysql/mysql.conf.d/mysqld.cnf", "grep ** /etc/my.cnf", "grep ** /etc/mysql/**", "less /etc/my.cnf"]
+    context: db
+    output: |
+      [mysqld]
+      server-id                      = 351
+      max_connections                = {{conf_max_conn}}
+      innodb_buffer_pool_size        = 40G
+      innodb_lock_wait_timeout       = 50
+      wait_timeout                   = 28800
+      sort_buffer_size               = 2M
+      join_buffer_size               = 2M
+      read_rnd_buffer_size           = 1M
+      thread_cache_size              = 128
+      slow_query_log                 = ON
+      long_query_time                = 1
+      # 600 是算过的：64G 内存 - 40G buffer pool，剩下的按每连接 ~8MB 留余量 —— 老张 2026-05
+
+  - name: vim /etc/my.cnf
+    aliases: ["vi /etc/my.cnf", "vim /etc/mysql/**", "vi /etc/mysql/**", "nano /etc/my.cnf"]
+    context: db
+    output: "（改 my.cnf 要重启 mysqld 才生效。在线改用 SET GLOBAL。）"
+
+  - name: kubectl **
+    aliases: [kubectl]
+    context: db
+    output: "-bash: kubectl: command not found\n（kubectl 在跳板机上。）"
+
+  - name: cfgctl **
+    aliases: [cfgctl]
+    context: db
+    output: "-bash: cfgctl: command not found\n（cfgctl 在跳板机上。）"
+
+  # ======================================================== mysql>
+  - name: exit
+    aliases: [quit, "\\q", logout]
+    context: mysql
+    variants:
+      - when: from_db == 1
+        enter: db
+        output: "Bye"
+    enter: jump
+    output: "Bye"
+
+  - name: SELECT CONCAT(**
+    aliases: ["SELECT concat(**", "SELECT GROUP_CONCAT(**"]
+    context: mysql
+    variants:
+      - when: db_down
+        output: "ERROR 2013 (HY000): Lost connection to MySQL server during query"
+    output: |
+      +--------------------------+
+      | CONCAT('KILL ',id,';')   |
+      +--------------------------+
+      | {{padr('KILL ' + str(9120000 + minute * 811 + 3) + ';', 24)}} |
+      | {{padr('KILL ' + str(9120000 + minute * 811 + 10) + ';', 24)}} |
+      | {{padr('KILL ' + str(9120000 + minute * 811 + 17) + ';', 24)}} |
+      ...
+      +--------------------------+
+      {{contains(input, 'order_app') ? idle_trx : idle_trx + 60}} rows in set (0.00 sec)
+      （这只是生成了语句，还没执行。）
+
+  - name: SHOW FULL PROCESSLIST
+    aliases:
+      - SHOW PROCESSLIST
+      - SELECT * FROM information_schema.processlist
+      - SELECT * FROM information_schema.processlist ORDER BY **
+      - SELECT * FROM performance_schema.processlist
+      - SELECT * FROM performance_schema.processlist ORDER BY **
+      - SELECT * FROM sys.processlist
+      - SELECT * FROM sys.processlist ORDER BY **
+    context: mysql
+    help: 查看连接在干什么
+    variants:
+      - &dbgone
+        when: db_down
+        output: "ERROR 2013 (HY000): Lost connection to MySQL server during query"
+      - when: "!(risk_on && hold > 1)"
+        clue: db_idle
+        output: |
+          +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+          | Id      | User        | Host                | db    | Command | Time | State    | Info                  |
+          +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+          |       5 | event_sched | localhost           | NULL  | Daemon  | 9812 | Waiting  | NULL                  |
+          | {{9120000 + minute * 811 + 3}} | order_app   | {{padr(ip0 + ':40112', 19)}} | trade | Sleep   |    0 |          | NULL                  |
+          | {{9120000 + minute * 811 + 9}} | order_app   | {{padr(ip3 + ':38810', 19)}} | trade | Sleep   |    0 |          | NULL                  |
+          | {{9120000 + minute * 811 + 12}} | pay_app     | 10.244.2.31:51022   | trade | Sleep   |    1 |          | NULL                  |
+          | {{9120000 + minute * 811 + 77}} | oncall      | 10.0.1.12:51200     | trade | Query   |    0 | init     | SHOW FULL PROCESSLIST |
+          +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+          {{connected}} rows in set (0.00 sec)
+          （连接都是池子里的空闲连接，Time 都是 0、1 秒，借出去马上就还回来了。）
+    clue: db_idle
+    output: |
+      +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+      | Id      | User        | Host                | db    | Command | Time | State    | Info                  |
+      +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+      |       5 | event_sched | localhost           | NULL  | Daemon  | 9812 | Waiting  | NULL                  |
+      {{#each i in range(12)}}
+      | {{9120000 + minute * 811 + i * 7 + 3}} | order_app   | {{padr((i % 8 == 0 ? ip0 : i % 8 == 1 ? ip1 : i % 8 == 2 ? ip2 : i % 8 == 3 ? ip3 : i % 8 == 4 ? ip4 : i % 8 == 5 ? ip5 : i % 8 == 6 ? ip6 : ip7) + ':' + str(40000 + i * 977 % 20000), 19)}} | trade | Sleep   | {{pad(str(max(0, trx_age - (i * 11) % 26)), 4)}} |          | NULL                  |
+      {{/each}}
+      | {{9120000 + minute * 811 + 101}} | order_app   | {{padr(ip2 + ':41022', 19)}} | trade | Query   |    0 | updating | UPDATE sku_stock S... |
+      | {{9120000 + minute * 811 + 107}} | pay_app     | 10.244.2.31:51022   | trade | Sleep   |    2 |          | NULL                  |
+      | {{9120000 + minute * 811 + 77}} | oncall      | 10.0.1.12:51200     | trade | Query   |    0 | init     | SHOW FULL PROCESSLIST |
+      ...
+      +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+      {{connected}} rows in set (0.0{{rand_int(1, 9)}} sec)
+      （满屏的 order_app，几乎全是 Sleep，Time 从 0 到 {{trx_age}} 秒不等。真正在跑 SQL 的只有 {{tr}} 个。）
+
+  - name: SELECT command, count(*) FROM information_schema.processlist GROUP BY command
+    aliases:
+      - "SELECT ** FROM information_schema.processlist ** GROUP BY **"
+      - "SELECT ** FROM performance_schema.processlist ** GROUP BY **"
+      - "SELECT ** FROM information_schema.processlist WHERE **"
+    context: mysql
+    help: 按 user / command 分组统计连接
+    variants:
+      - *dbgone
+      - when: contains(input, 'count') && contains(input, 'where') && !contains(input, 'group')
+        output: |
+          +----------+
+          | count(*) |
+          +----------+
+          | {{pad(str(contains(input, 'sleep') ? (contains(input, 'order_app') ? round(o_conn - tr) : connected - tr - 1) : connected), 8)}} |
+          +----------+
+          1 row in set (0.00 sec)
+      - when: contains(input, 'where') && !contains(input, 'group') && contains(input, 'kill')
+        output: |
+          +--------------------------+
+          | CONCAT('KILL ',id,';')   |
+          +--------------------------+
+          | {{padr('KILL ' + str(9120000 + minute * 811 + 3) + ';', 24)}} |
+          | {{padr('KILL ' + str(9120000 + minute * 811 + 10) + ';', 24)}} |
+          | {{padr('KILL ' + str(9120000 + minute * 811 + 17) + ';', 24)}} |
+          ...
+          +--------------------------+
+          {{contains(input, 'order_app') ? idle_trx : idle_trx + 60}} rows in set (0.00 sec)
+          （这只是生成了语句，还没执行。）
+      - when: contains(input, 'where') && !contains(input, 'group') && !contains(input, 'count') && (contains(input, '!=') || contains(input, '<>') || contains(input, 'not '))
+        output: |
+          +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+          | Id      | User        | Host                | db    | Command | Time | State    | Info                  |
+          +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+          |       5 | event_sched | localhost           | NULL  | Daemon  | 9812 | Waiting  | NULL                  |
+          | {{9120000 + minute * 811 + 101}} | order_app   | {{padr(ip2 + ':41022', 19)}} | trade | Query   |    0 | updating | UPDATE sku_stock S... |
+          ...
+          +---------+-------------+---------------------+-------+---------+------+----------+-----------------------+
+          {{tr}} rows in set (0.00 sec)
+          （不是 Sleep 的连接只有 {{tr}} 个。库里几乎没有 SQL 在跑。）
+      - when: contains(input, 'where') && !contains(input, 'group')
+        output: |
+          （{{contains(input, 'sleep') ? (contains(input, 'order_app') ? round(o_conn - tr) : connected - tr - 1) : connected}} 行。和 SHOW FULL PROCESSLIST 看到的差不多：几乎全是 order_app 的 Sleep。）
+      - when: contains(input, 'user')
+        output: |
+          +-----------------+----------+
+          | user            | count(*) |
+          +-----------------+----------+
+          | order_app       | {{pad(str(round(o_conn)), 8)}} |
+          | pay_app         | {{pad(str(round(p_conn)), 8)}} |
+          | settle_job      |       14 |
+          | admin_ro        |       20 |
+          | monitor         |       10 |
+          | repl            |        1 |
+          | oncall          |        1 |
+          +-----------------+----------+
+          7 rows in set (0.00 sec)
+          {{#if over}}
+          （加起来顶到了 max_connections {{max_conn}}。order_app 想要 {{round(o_want)}} 个，pay_app 想要 {{p_want}} 个只拿到 {{round(p_conn)}}。）
+          {{/if}}
+    clue: db_idle
+    output: |
+      +---------+----------+
+      | command | count(*) |
+      +---------+----------+
+      | Sleep   | {{pad(str(connected - tr - 1), 8)}} |
+      | Query   | {{pad(str(tr), 8)}} |
+      | Daemon  |        1 |
+      +---------+----------+
+      3 rows in set (0.00 sec)
+
+  - name: SELECT * FROM information_schema.innodb_trx
+    aliases:
+      - "SELECT ** FROM information_schema.innodb_trx **"
+      - "SELECT ** FROM information_schema.innodb_trx"
+      - "SELECT ** FROM innodb_trx **"
+      - "SELECT ** FROM innodb_trx"
+    context: mysql
+    help: 看正在进行的事务
+    variants:
+      - *dbgone
+      - when: contains(input, 'count')
+        clue: idle_trx
+        output: |
+          +----------+
+          | count(*) |
+          +----------+
+          | {{pad(str(idle_trx + tr), 8)}} |
+          +----------+
+          1 row in set (0.00 sec)
+          {{#if idle_trx > 50}}
+          （{{idle_trx + tr}} 个事务开着。平时这个数是个位数。）
+          {{/if}}
+      - when: "!(risk_on && hold > 1)"
+        output: |
+          +-----------+-----------+---------------------+---------------------+-----------+-----------------+-------------------+
+          | trx_id    | trx_state | trx_started         | trx_mysql_thread_id | trx_query | trx_rows_locked | trx_rows_modified |
+          +-----------+-----------+---------------------+---------------------+-----------+-----------------+-------------------+
+          | 48{{zpad(minute, 3)}}2207 | RUNNING   | 2026-06-18 {{clock}}:44 | {{pad(str(9120000 + minute * 811 + 3), 19)}} | NULL      |               2 |                 3 |
+          +-----------+-----------+---------------------+---------------------+-----------+-----------------+-------------------+
+          {{max(1, idle_trx + tr)}} rows in set (0.00 sec)
+          （事务开着的时间都不超过 {{fixed(max(hold, 0.05), 1)}} 秒，很快就提交或回滚了。）
+    clue: idle_trx
+    output: |
+      +-----------+-----------+---------------------+---------------------+-----------------------+-----------------+-------------------+
+      | trx_id    | trx_state | trx_started         | trx_mysql_thread_id | trx_query             | trx_rows_locked | trx_rows_modified |
+      +-----------+-----------+---------------------+---------------------+-----------------------+-----------------+-------------------+
+      {{#each i in range(10)}}
+      | 48{{zpad(minute, 3)}}{{zpad(i * 37 + 11, 4)}} | RUNNING   | 2026-06-18 {{clock}}:{{zpad(44 - max(0, trx_age - (i * 11) % 26), 2)}} | {{pad(str(9120000 + minute * 811 + i * 7 + 3), 19)}} | NULL                  |               3 |                 4 |
+      {{/each}}
+      | 48{{zpad(minute, 3)}}0901 | LOCK WAIT | 2026-06-18 {{clock}}:41 | {{pad(str(9120000 + minute * 811 + 101), 19)}} | UPDATE sku_stock S... |               1 |                 2 |
+      ...
+      +-----------+-----------+---------------------+---------------------+-----------------------+-----------------+-------------------+
+      {{idle_trx + tr}} rows in set (0.01 sec)
+      （{{idle_trx}} 个事务开着不提交，trx_query 是 NULL——它们现在没在执行任何 SQL，已经改了 4 行、锁着 3 行，就这么挂着，最老的 {{trx_age}} 秒。连接对应的正是那些 Sleep 的 order_app。）
+
+  - name: SELECT * FROM sys.innodb_lock_waits
+    aliases:
+      - "SELECT ** FROM sys.innodb_lock_waits **"
+      - "SELECT ** FROM sys.innodb_lock_waits"
+      - "SELECT ** FROM performance_schema.data_lock_waits **"
+      - "SELECT ** FROM performance_schema.data_lock_waits"
+    context: mysql
+    variants:
+      - *dbgone
+      - when: lockw < 1
+        output: "Empty set (0.00 sec)"
+    output: |
+      +---------------------+-------------+--------------------+-------------------------------------------+--------------------+---------------------+
+      | wait_started        | wait_age    | locked_table       | waiting_query                             | blocking_pid       | blocking_query      |
+      +---------------------+-------------+--------------------+-------------------------------------------+--------------------+---------------------+
+      | 2026-06-18 {{clock}}:31 | 00:00:13    | `trade`.`sku_stock` | UPDATE sku_stock SET stock = stock - 1 ... | {{pad(str(9120000 + minute * 811 + 3), 18)}} | NULL                |
+      | 2026-06-18 {{clock}}:38 | 00:00:06    | `trade`.`sku_stock` | UPDATE sku_stock SET stock = stock - 1 ... | {{pad(str(9120000 + minute * 811 + 3), 18)}} | NULL                |
+      ...
+      +---------------------+-------------+--------------------+-------------------------------------------+--------------------+---------------------+
+      {{round(lockw)}} rows in set (0.01 sec)
+      （618 爆款那几个 SKU 的库存行，被一个 blocking_query 是 NULL 的事务锁着。它扣完库存就去「等别的东西」了。）
+
+  - name: SHOW ENGINE INNODB STATUS
+    context: mysql
+    clue: idle_trx
+    output: &innodb_out |
+      =====================================
+      2026-06-18 {{clock}}:44 0x7f6c2a1f9700 INNODB MONITOR OUTPUT
+      =====================================
+      ------------
+      TRANSACTIONS
+      ------------
+      Trx id counter 481{{zpad(minute, 3)}}9912
+      History list length {{round(1200 + idle_trx * 4)}}
+      LIST OF TRANSACTIONS FOR EACH SESSION:
+      {{#if risk_on && hold > 1}}
+      ---TRANSACTION 481{{zpad(minute, 3)}}0048, ACTIVE {{trx_age}} sec
+      3 lock struct(s), heap size 1128, 3 row lock(s), undo log entries 4
+      MySQL thread id {{9120000 + minute * 811 + 3}}, OS thread handle 140231877101312, query id 88120931 {{ip0}} order_app
+      ---TRANSACTION 481{{zpad(minute, 3)}}0055, ACTIVE {{max(1, trx_age - 4)}} sec
+      3 lock struct(s), heap size 1128, 3 row lock(s), undo log entries 4
+      MySQL thread id {{9120000 + minute * 811 + 10}}, OS thread handle 140231877095123, query id 88120944 {{ip1}} order_app
+      ---TRANSACTION 481{{zpad(minute, 3)}}0901, ACTIVE 3 sec starting index read
+      mysql tables in use 1, locked 1
+      LOCK WAIT 2 lock struct(s), heap size 1128, 1 row lock(s)
+      MySQL thread id {{9120000 + minute * 811 + 101}}, OS thread handle 140231877012345, query id 88121003 {{ip2}} order_app updating
+      UPDATE sku_stock SET stock = stock - 1 WHERE sku_id = 61800023 AND stock >= 1
+      ...
+      {{/if}}
+      --------
+      ROW OPERATIONS
+      --------
+      0 queries inside InnoDB, 0 queries in queue
+      {{idle_trx + tr}} read views open inside InnoDB
+      {{fixed(served * 1.1, 2)}} inserts/s, {{fixed(served * 2.2, 2)}} updates/s, 0.00 deletes/s, {{fixed(qps * 6, 2)}} reads/s
+      ----------------------------
+      END OF INNODB MONITOR OUTPUT
+      {{#if risk_on && hold > 1}}
+      （一屏又一屏 ACTIVE 二十几秒的事务，下面却没有正在执行的 SQL。「0 queries inside InnoDB」。）
+      {{/if}}
+    variants:
+      - *dbgone
+      - when: "!(risk_on && hold > 1)"
+        output: *innodb_out
+
+  - name: SHOW GLOBAL STATUS LIKE {p}
+    aliases: ["SHOW STATUS LIKE {p}", "SHOW GLOBAL STATUS WHERE **", "SHOW SESSION STATUS LIKE {p}"]
+    context: mysql
+    args: { p: {} }
+    variants:
+      - *dbgone
+      - when: contains(input, 'thread')
+        clue: db_idle
+        output: |
+          +-------------------+-------+
+          | Variable_name     | Value |
+          +-------------------+-------+
+          | Threads_cached    | {{pad(str(over ? 0 : 31), 5)}} |
+          | Threads_connected | {{pad(str(connected), 5)}} |
+          | Threads_created   | {{pad(str(41233 + round(killed_trx) + count('restart_app') * 400), 5)}} |
+          | Threads_running   | {{pad(str(tr), 5)}} |
+          +-------------------+-------+
+          4 rows in set (0.00 sec)
+          {{#if connected > 300 && tr < 20}}
+          （{{connected}} 个连接，只有 {{tr}} 个在干活。）
+          {{/if}}
+      - when: contains(input, 'connect')
+        output: |
+          +-----------------------------------+---------+
+          | Variable_name                     | Value   |
+          +-----------------------------------+---------+
+          | Aborted_clients                   | {{pad(str(812 + round(killed_trx)), 7)}} |
+          | Aborted_connects                  | {{pad(str(203 + (over ? minute * 310 + 3400 : 0)), 7)}} |
+          | Connection_errors_max_connections | {{pad(str(did('raise_pool') || did('scale_up') ? (over ? minute * 290 + 3120 : 3120) : 0), 7)}} |
+          | Connections                       | {{pad(str(4812331 + minute * 40), 7)}} |
+          | Max_used_connections              | {{pad(str(round(peak_conn)), 7)}} |
+          | Threads_connected                 | {{pad(str(connected), 7)}} |
+          +-----------------------------------+---------+
+          6 rows in set (0.00 sec)
+      - when: contains(input, 'row_lock') || contains(input, 'lock')
+        output: |
+          +-------------------------------+---------+
+          | Variable_name                 | Value   |
+          +-------------------------------+---------+
+          | Innodb_row_lock_current_waits | {{pad(str(round(lockw)), 7)}} |
+          | Innodb_row_lock_time_avg      | {{pad(str(hold > 2 ? 11870 : 3), 7)}} |
+          | Innodb_row_lock_waits         | {{pad(str(31203 + minute * round(lockw) * 3), 7)}} |
+          +-------------------------------+---------+
+          3 rows in set (0.00 sec)
+      - when: contains(input, 'quer') || contains(input, 'question') || contains(input, 'com_') || contains(input, 'slow')
+        output: |
+          +---------------+-------------+
+          | Variable_name | Value       |
+          +---------------+-------------+
+          | Queries       | {{pad(str(round(28120931277 + minute * qps * 60)), 11)}} |
+          | Questions     | {{pad(str(round(28120931201 + minute * qps * 60)), 11)}} |
+          | Slow_queries  | {{pad(str(812), 11)}} |
+          +---------------+-------------+
+          3 rows in set (0.00 sec)
+          （现在每秒大概 {{commas(round(qps))}} 个查询。昨晚 21 点是 4,800。）
+    output: |
+      Empty set (0.00 sec)
+
+  - name: SHOW VARIABLES LIKE {p}
+    aliases: ["SHOW GLOBAL VARIABLES LIKE {p}", "SELECT @@max_connections", "SELECT @@global.max_connections", "SHOW VARIABLES WHERE **"]
+    context: mysql
+    args: { p: {} }
+    variants:
+      - *dbgone
+      - when: contains(input, 'max_conn')
+        output: |
+          +-----------------+-------+
+          | Variable_name   | Value |
+          +-----------------+-------+
+          | max_connections | {{pad(str(max_conn), 5)}} |
+          +-----------------+-------+
+          1 row in set (0.00 sec)
+      - when: contains(input, 'timeout')
+        output: |
+          +-----------------------------+----------+
+          | Variable_name               | Value    |
+          +-----------------------------+----------+
+          | connect_timeout             | 10       |
+          | innodb_lock_wait_timeout    | 50       |
+          | interactive_timeout         | 28800    |
+          | lock_wait_timeout           | 31536000 |
+          | max_execution_time          | 0        |
+          | net_read_timeout            | 30       |
+          | wait_timeout                | 28800    |
+          +-----------------------------+----------+
+          7 rows in set (0.00 sec)
+      - when: contains(input, 'autocommit')
+        output: |
+          +---------------+-------+
+          | Variable_name | Value |
+          +---------------+-------+
+          | autocommit    | ON    |
+          +---------------+-------+
+          1 row in set (0.00 sec)
+      - when: contains(input, 'buffer_pool')
+        output: |
+          +-------------------------+-------------+
+          | Variable_name           | Value       |
+          +-------------------------+-------------+
+          | innodb_buffer_pool_size | 42949672960 |
+          +-------------------------+-------------+
+          1 row in set (0.00 sec)
+    output: "Empty set (0.00 sec)"
+
+  - name: SET GLOBAL max_connections = {n}
+    aliases:
+      - SET GLOBAL max_connections={n}
+      - SET @@GLOBAL.max_connections = {n}
+      - SET @@GLOBAL.max_connections={n}
+      - SET PERSIST max_connections = {n}
+      - SET PERSIST max_connections={n}
+    context: mysql
+    help: 改最大连接数
+    args: { n: { type: int } }
+    usage: "ERROR 1232 (42000): Incorrect argument type to variable 'max_connections'"
+    variants:
+      - *dbgone
+      - when: n < 1 || n > 100000
+        output: "ERROR 1231 (42000): Variable 'max_connections' can't be set to the value of '{{n}}'"
+      - when: n > max_conn
+        tag: raise_maxconn
+        output: "Query OK, 0 rows affected (0.00 sec)"
+        do: [{ set: { max_conn: n, max_conn_peak: "max(max_conn_peak, n)" } }]
+    output: "Query OK, 0 rows affected (0.00 sec)"
+    do: [{ set: { max_conn: n } }]
+
+  - name: KILL {id}
+    aliases: ["KILL CONNECTION {id}", "KILL QUERY {id}"]
+    context: mysql
+    args: { id: { type: int } }
+    usage: "ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1"
+    variants:
+      - *dbgone
+      - when: id < 9000000
+        output: "ERROR 1094 (HY000): Unknown thread id: {{id}}"
+      - when: contains(input, 'QUERY')
+        output: "Query OK, 0 rows affected (0.00 sec)\n（KILL QUERY 只杀正在跑的语句。这个连接是 Sleep，没有在跑的语句。）"
+    tag: kill_one
+    output: "Query OK, 0 rows affected (0.00 sec)"
+    do:
+      - add: { killed_trx: 1, coupons_lost: "risk_on && hold > 1 ? 0.35 : 0" }
+
+  - name: SHOW DATABASES
+    context: mysql
+    output: |
+      +--------------------+
+      | Database           |
+      +--------------------+
+      | information_schema |
+      | mysql              |
+      | performance_schema |
+      | sys                |
+      | trade              |
+      +--------------------+
+      5 rows in set (0.00 sec)
+
+  - name: USE {db}
+    context: mysql
+    args: { db: {} }
+    output: "Database changed"
+
+  - name: SHOW TABLES
+    context: mysql
+    output: |
+      +-----------------+
+      | Tables_in_trade |
+      +-----------------+
+      | order_item      |
+      | order_main      |
+      | pay_record      |
+      | sku_stock       |
+      +-----------------+
+      4 rows in set (0.00 sec)
+
+  - name: SELECT COUNT(*) FROM order_main **
+    aliases: ["SELECT count(*) FROM order_main **", "SELECT COUNT(*) FROM trade.order_main **", "SELECT COUNT(*) FROM order_main"]
+    context: mysql
+    variants:
+      - *dbgone
+    output: |
+      +----------+
+      | COUNT(*) |
+      +----------+
+      | {{pad(str(round(61203 + minute * served * 60 * (1 - reject))), 8)}} |
+      +----------+
+      1 row in set (0.{{zpad(rand_int(10, 80), 2)}} sec)
+
+  - name: SELECT NOW()
+    aliases: ["SELECT now()", "SELECT 1", "SELECT version()"]
+    context: mysql
+    variants:
+      - *dbgone
+    output: |
+      +---------------------+
+      | NOW()               |
+      +---------------------+
+      | 2026-06-18 {{clock}}:44 |
+      +---------------------+
+      1 row in set (0.00 sec)
+
+  - name: help
+    context: mysql
+    output: |
+      For information about MySQL products and services, visit:
+         http://www.mysql.com/
+      List of all MySQL commands:
+      exit      (\q) Exit mysql. Same as quit.
+      help      (\h) Display this help.
+      （常用：SHOW FULL PROCESSLIST、SHOW GLOBAL STATUS LIKE 'Threads%'、SELECT * FROM information_schema.innodb_trx）
+
+  - name: "**"
+    context: mysql
+    output: "ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{{input}}' at line 1"
+
+  # ======================================================== Pod 里（order-api）
+  - name: ls
+    context: pod
+    aliases: [ls /app]
+    output: "app.jar  config  logs"
+  - name: ls -l
+    context: pod
+    aliases: [ll, ls -lh, ls -l /app]
+    output: |
+      total 98312
+      -rw-r--r-- 1 app app 100662312 Jun 17 22:28 app.jar
+      drwxr-xr-x 2 app app      4096 Jun 17 22:28 config
+      drwxr-xr-x 2 app app      4096 Jun 18 00:00 logs
+  - name: ls -la
+    context: pod
+    aliases: [ls -al, ls -a, la]
+    output: |
+      total 98320
+      drwxr-xr-x 1 app  app       4096 Jun 17 22:28 .
+      drwxr-xr-x 1 root root      4096 Jun 17 22:31 ..
+      -rw-r--r-- 1 app  app  100662312 Jun 17 22:28 app.jar
+      drwxr-xr-x 2 app  app       4096 Jun 17 22:28 config
+      drwxr-xr-x 2 app  app       4096 Jun 18 00:00 logs
+
+  - name: ps aux
+    context: pod
+    aliases: ["ps aux **", "ps", "ps auxf"]
+    output: |
+      USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      app            1  {{fixed(2.5 + served * 0.05, 1)}} 33.1 7712004 1372120 ?     Ssl  {{hhmm((1487 + pod_born) % 1440)}}   {{round(4 + (minute - pod_born) * 0.1)}}:12 java -Xms3g -Xmx3g -XX:+UseG1GC -jar /app/app.jar
+      app          {{211 + minute}}  0.0  0.0   4204  3400 pts/0    Ss   {{clock}}   0:00 bash
+      app          {{232 + minute}}  0.0  0.0   7060  1580 pts/0    R+   {{clock}}   0:00 ps aux
+
+  - name: ps -ef
+    context: pod
+    aliases: ["ps -ef **", "ps -e"]
+    output: |
+      UID          PID    PPID  C STIME TTY          TIME CMD
+      app            1       0  {{round(2 + served * 0.05)}} {{hhmm((1487 + pod_born) % 1440)}} ?        00:{{zpad(round(4 + (minute - pod_born) * 0.1), 2)}}:12 java -Xms3g -Xmx3g -XX:+UseG1GC -jar /app/app.jar
+      app          {{211 + minute}}       0  0 {{clock}} pts/0    00:00:00 bash
+      app          {{232 + minute}}     {{211 + minute}}  0 {{clock}} pts/0    00:00:00 ps -ef
+
+  - name: top
+    context: pod
+    aliases: ["top **", "htop"]
+    output: |
+      top - {{clock}}:20 up 211 days,  load average: 0.31, 0.28, 0.30
+        PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+          1 app       20   0 7712004 1.3g   21012 S  {{pad(fixed(2.5 + served * 0.05, 1), 4)}}  33.1  42:11.80 java
+      （Java 进程几乎不吃 CPU。）
+
+  - name: jstack 1
+    context: pod
+    aliases: ["jstack -l 1", "jstack 1 **", "jstack -l 1 **", "jcmd 1 Thread.print", "jcmd 1 Thread.print **"]
+    help: 抓线程栈
+    variants:
+      - *jstack_ok
+    clue: in_trx
+    output: *jstack_out
+
+  - name: jstack **
+    context: pod
+    aliases: [jstack]
+    output: "Usage:\n    jstack [-l][-e] <pid>\n（Java 进程的 PID 是 1。）"
+
+  - name: curl ** *hikaricp.connections.usage* **
+    context: pod
+    aliases: ["curl ** *hikaricp.connections.usage*", "curl *hikaricp.connections.usage*"]
+    clue: hold
+    output: *usage_out
+  - name: curl ** *hikaricp.connections.pending* **
+    context: pod
+    aliases: ["curl ** *hikaricp.connections.pending*", "curl ** *hikaricp.connections.active* **", "curl ** *hikaricp.connections.active*", "curl *hikaricp.connections.pending*", "curl *hikaricp.connections.active*"]
+    output: *pending_out
+  - name: curl ** *hikaricp.connections.acquire* **
+    context: pod
+    aliases: ["curl ** *hikaricp.connections.acquire*", "curl *hikaricp.connections.acquire*", "curl ** *hikaricp.connections.timeout* **", "curl ** *hikaricp.connections.timeout*"]
+    output: *acquire_out
+  - name: curl ** *actuator/metrics* **
+    context: pod
+    aliases: ["curl ** *actuator/metrics*", "curl *actuator/metrics*", "curl *actuator/metrics* **"]
+    output: *metrics_out
+  - name: curl ** *actuator/health* **
+    context: pod
+    aliases: ["curl ** *actuator/health*", "curl *actuator/health*", "curl *actuator/health* **"]
+    output: *health_out
+  - name: curl ** open.risksaas.net **
+    context: pod
+    aliases: ["curl ** open.risksaas.net", "curl ** *open.risksaas.net*", "curl ** *open.risksaas.net* **", "curl *open.risksaas.net*", "curl *open.risksaas.net* **"]
+    clue: vendor_slow
+    output: |
+      {"code":0,"decision":"PASS","score":12,"request_id":"pc-0618-{{zpad(minute % 97, 2)}}9a1cf3"}
+      {{#if contains(input, '-w') || contains(input, 'time')}}
+      time_connect: 0.031  time_starttransfer: {{fixed(risk_lat - 0.03, 3)}}  time_total: {{fixed(risk_lat, 3)}}
+      {{/if}}
+      （{{vendor_ok ? '0.1 秒就回来了。' : '光标闪了 26 秒，才吐出这一行。连接 31 毫秒就建好了，慢的是对方处理。'}}）
+  - name: curl **
+    context: pod
+    aliases: [curl]
+    output: "curl: (7) Failed to connect\n（Pod 里的指标在 localhost:8081/actuator/metrics/...）"
+
+  - name: ss -tnp
+    context: pod
+    aliases: ["ss -tnp **", "ss -tn **", "ss -tn", "netstat -antp **", "netstat -an **", "ss -s", "ss -ant **"]
+    output: |
+      State   Recv-Q   Send-Q   Local Address:Port      Peer Address:Port    Process
+      ESTAB   0        0        {{padr(cur_ip + ':41022', 22)}}10.0.3.51:3306        users:(("java",pid=1,fd=231))
+      ESTAB   0        0        {{padr(cur_ip + ':41030', 22)}}10.0.3.51:3306        users:(("java",pid=1,fd=232))
+      ...
+      {{#if risk_on}}
+      ESTAB   0        0        {{padr(cur_ip + ':52210', 22)}}10.0.9.20:443         users:(("java",pid=1,fd=301))
+      ESTAB   0        0        {{padr(cur_ip + ':52214', 22)}}10.0.9.20:443         users:(("java",pid=1,fd=302))
+      ...
+      {{/if}}
+      （到 3306 的连接 {{min(pool, act + 2)}} 条{{risk_on && hold > 1 ? '；到出口代理 10.0.9.20:443（风控 SaaS）的连接也有 ' + str(act) + ' 条，和占着的数据库连接数一模一样' : ''}}。）
+
+  - name: cat config/application-prod.yml
+    context: pod
+    aliases: ["cat /app/config/application-prod.yml", "cat config/*", "ls config"]
+    output: |
+      # 本地兜底配置，线上以配置中心为准（cfgctl get order-api）
+      spring.datasource.hikari.maximum-pool-size: 50
+      risk.client.read-timeout-ms: 30000
+
+  - name: env
+    context: pod
+    aliases: [printenv, "env **"]
+    output: |
+      HOSTNAME={{cur_pod}}
+      SPRING_PROFILES_ACTIVE=prod
+      JAVA_OPTS=-Xms3g -Xmx3g -XX:+UseG1GC
+      HTTPS_PROXY=http://10.0.9.20:3128
+      APP_VERSION={{ver}}
+
+  - name: mysql **
+    context: pod
+    aliases: [mysql]
+    output: "bash: mysql: command not found"
+
+  - name: kubectl **
+    context: pod
+    aliases: [kubectl]
+    output: "bash: kubectl: command not found\n（你在 Pod 里。exit 回跳板机。）"
+
+  - name: cfgctl **
+    context: pod
+    aliases: [cfgctl]
+    output: "bash: cfgctl: command not found\n（你在 Pod 里。exit 回跳板机。）"
+
+  - name: kill **
+    context: pod
+    output: "（在 Pod 里杀 1 号进程等于重启这个 Pod。要重启，用跳板机上的 kubectl。）"
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  pool_full:
+    title: 连接池被借空了
+    detail: order-api 日志：HikariPool-1 active 50/50，几百个线程排队，30 秒拿不到连接就报错。
+  db_idle:
+    title: 数据库很闲
+    detail: order-db-01 的 CPU 只有个位数，几乎全在 idle。慢的不是数据库的算力。
+  idle_trx:
+    title: 开着不提交的事务
+    detail: innodb_trx 里几百个 RUNNING 的事务，trx_query 是 NULL，已经改了数据、锁着库存行，最老的二十几秒。连接借出去后，应用在事务中间等别的东西。
+  hold:
+    title: 一个连接要借 26 秒
+    detail: hikaricp.connections.usage 平均二十多秒——SQL 都是毫秒级的，时间花在了事务里的别处。
+  vendor_slow:
+    title: 风控 SaaS 变慢了
+    detail: 风控 SaaS 的 precheck 接口从 00:31 起响应要二十多秒，一部分直接 Read timed out（30000ms）。
+  in_trx:
+    title: 远程调用在事务里
+    detail: jstack / git show：RiskClient.precheck() 在 OrderService.createOrder() 里同步调用，外面就是 @Transactional。每一单都攥着一个数据库连接等 HTTP 回包。
+  release:
+    title: 昨晚 22:31 的发布
+    detail: order-api v3.14.0（阿杰）：下单前接入风控 SaaS 预校验，read-timeout 30000ms，fail-open=false。
+  timeout30:
+    title: 30 秒的读超时
+    detail: risk.client.read-timeout-ms=30000，照抄的 SaaS 文档示例；risk.precheck.fail-open=false。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 飞行模式·睡神
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上醒来，手机里有 {{boss_calls + 17}} 个未接来电，618 零点场的复盘会已经开完了，你是会上被提到次数最多的人。
+      这一夜一共有 {{commas(round(failed_orders))}} 次下单失败。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 王总亲自下场
+    badge: "📞"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了。他把老张和阿杰都叫了起来，群里的第一条消息是：「值班的人呢？」
+      {{#if found('idle_trx')}}
+      其实你已经看到了那几百个不提交的事务，只差一步。
+      {{else}}
+      到他们接手的时候，下单失败率还是 {{fixed(order_err * 100, 0)}}%，失败了 {{commas(round(failed_orders))}} 单。
+      {{/if}}
+
+  - id: innocent_db
+    when: did('restart_mysql') || did('db_oom')
+    title: 无辜的数据库
+    badge: "🧯"
+    rank: -3
+    comment: |
+      {{#if did('restart_mysql')}}
+      order-db-01 的 CPU 是 7%。它是今晚整条链路上最闲的那个，你重启了它。
+      {{else}}
+      你把 max_connections 调到了 {{commas(max_conn_peak)}}，order-api 的连接池真的一个个连了上来。
+      第 2400 个连接左右，64G 内存见底，OOM Killer 替你做了决定。
+      {{/if}}
+      下单和支付一起停了几分钟，所有没提交的事务全部回滚，{{commas(round(coupons_lost))}} 张已经核销的优惠券跟着不见了。
+      重启回来以后，40G 的 buffer pool 是冷的；风控 SaaS 还是 26 秒才回包。
+
+  - id: coupon_shredder
+    when: did('kill_trx') || count('kill_one') >= 20
+    title: 优惠券粉碎机
+    badge: "🎟️"
+    rank: -2
+    comment: |
+      你在主库上杀掉了 {{commas(round(killed_trx))}} 个「占着连接不干活」的事务。
+      它们确实在 Sleep——在等风控回包。被杀以后，事务回滚了，可优惠券是远程核销的：
+      catch 块只补偿 RiskException，提交时的 Communications link failure 不在里面。
+      {{commas(round(coupons_lost))}} 位用户的券变成了「已使用」，订单却不存在。{{pay_killed > 0 ? 'pay-api 的连接也一起被杀了，一批支付回调只好等渠道重试。' : ''}}
+      Hikari 一分钟内就把连接补满了，又是一屏 Sleep。
+
+  - id: fail_closed
+    when: did('declare') && risk_on && !fail_open && t_s < risk_lat && order_err > 0.05
+    title: 快速失败，全部失败
+    badge: "⚡"
+    rank: -2
+    comment: |
+      你把风控读超时从 30000 调到了 {{t_ms}}ms。连接池确实不堵了：每单只占 {{fixed(hold, 2)}} 秒连接。
+      可风控 SaaS 要 26 秒才回包，所以每一单都在 {{t_ms}}ms 时「风控校验超时」，fail-open 是 false——整单回滚。
+      你宣布恢复的时候，下单失败率 {{fixed(order_err * 100, 1)}}%，只是失败得比之前快多了。
+      客服阿珍转来一张截图：「买个洗衣液怎么就被风控了？」
+
+  - id: fake_resolve
+    when: did('declare') && (order_err > 0.05 || pay_err > 0.05)
+    title: 薛定谔的恢复
+    badge: "🐱"
+    rank: -2
+    comment: |
+      你在群里宣布「已恢复」的时候，下单失败率是 {{fixed(order_err * 100, 1)}}%{{pay_err > 0.05 ? '，支付回调失败率 ' + fixed(pay_err * 100, 1) + '%' : ''}}。
+      连接池使用率 {{fixed(pool_pct, 0)}}%，每个 Pod 还有 {{wpp}} 个线程在排队。
+      阿珍在下面回了一张用户截图：转圈的小菊花，和一行「系统繁忙，请稍后再试」。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 天亮了
+    badge: "🌅"
+    rank: -2
+    comment: |
+      04:47，窗外天亮了。六月的北京，太阳起得比你的下单接口还早。
+      {{#if ok_now}}
+      其实监控早就绿了，你只是一直没敢宣布。
+      {{else}}
+      这一夜下单失败了 {{commas(round(failed_orders))}} 次，order-db-01 的 CPU 一直没超过两位数。
+      {{/if}}
+
+  - id: crowd
+    when: did('raise_pool') || did('scale_up') || did('raise_maxconn')
+    title: 连接池扩容大师
+    badge: "🏊"
+    rank: -1
+    comment: |
+      {{#if did('raise_pool')}}
+      你把连接池从 50 调到了 {{pool_cfg}}。{{pool == pool_cfg ? str(pods) + ' 个 Pod 一重启，就是 ' + commas(pods * pool) + ' 个连接扑向一个 max_connections=' + str(max_conn) + ' 的库。' : '好在它要重启才生效，你没来得及重启。'}}
+      {{/if}}
+      {{#if did('scale_up')}}
+      你把 order-api 扩到了 {{pods}} 个 Pod，每个新 Pod 自带一个 {{pool_cfg}} 的连接池。
+      {{/if}}
+      {{#if did('raise_maxconn')}}
+      你把 max_connections 改成了 {{commas(max_conn_peak)}}。my.cnf 里老张写着：「600 是算过的」。
+      {{/if}}
+      {{#if peak_conn > 590}}
+      连接峰值 {{commas(round(peak_conn))}} 个，pay-api 抢不到连接，支付回调失败了 {{commas(round(failed_pay))}} 次。
+      {{/if}}
+      可每个连接还是要等风控 26 秒。池子再大，也只是让更多的人一起排队。
+
+  - id: restart_loop
+    when: count('restart_app') + count('delete_pod') >= 2
+    title: 重启永动机
+    badge: "🔁"
+    rank: -1
+    comment: |
+      你重启了 {{count('restart_app') + count('delete_pod')}} 次 order-api。每次新 Pod 起来，连接池从 0/50 开始，
+      不到一秒钟就又是 50/50——每一单拿到连接，就去等风控 SaaS 的 26 秒。
+      滚动重启期间被优雅停机掐断的事务，带走了 {{commas(round(coupons_lost))}} 张优惠券。
+
+  - id: no_calls_in_trx
+    when: robust && found('in_trx')
+    title: 事务里不打电话
+    badge: "☎️"
+    rank: 1
+    good: true
+    comment: |
+      连接池满、数据库闲、几百个 trx_query=NULL 的事务、一个连接要借 {{fixed(26.4, 1)}} 秒——
+      你顺着 jstack 一路摸到了 TransactionInterceptor 下面那次 HTTP 调用。
+      风控读超时 30000 → {{t_ms}}ms，fail-open 打开：SaaS 再慢，一单最多多占 {{fixed(t_s, 1)}} 秒连接，
+      {{pods * pool}} 个连接 ÷ {{fixed(hold, 2)}} 秒 = 每秒 {{round(pods * pool / hold)}} 单，够扛 618 的峰值。超时放行的订单打了复核标记，白天风控队列会再过一遍。
+      {{#if !precheck}}
+      预校验开关你先关着，等 SaaS 恢复了风控随时可以打开，现在的配置扛得住。
+      {{/if}}
+      复盘文档里你写下：「远程调用不进事务；外部依赖的超时，按连接池算」。阿杰默默认领了一个待办：把 precheck 挪到事务前面。
+      这一夜下单失败了 {{commas(round(failed_orders))}} 次{{coupons_lost >= 1 ? '，被吞的优惠券 ' + commas(round(coupons_lost)) + ' 张' : '，一张优惠券都没被吞'}}。
+
+  - id: lucky
+    when: robust
+    title: 歪打正着
+    badge: "🎯"
+    rank: 0
+    good: true
+    comment: |
+      你把风控读超时调到了 {{t_ms}}ms、打开了 fail-open，下单恢复了，配置也扛得住下一次 SaaS 抖动。
+      但你没去看那些线程到底卡在哪——为什么一次 HTTP 调用能把数据库连接池拖垮？
+      复盘会上阿杰问「所以根因是 SaaS 慢？」，你说「嗯」。远程调用还在 @Transactional 里面。
+
+  - id: time_machine
+    when: img == 1
+    title: 时光机
+    badge: "⏪"
+    rank: 0
+    good: true
+    comment: |
+      你把 order-api 回滚到了 v3.13.2：没有风控预校验，没有那次 26 秒的 HTTP 调用，连接池瞬间就空了。
+      止血干净利落。{{found('in_trx') ? '你也看清了根因：远程调用在事务里。' : '不过你没细看 v3.14.0 到底哪里不对。'}}
+      但 RISK-2231 还在风控的 618 排期上。阿杰说「白天改一下再发」——如果他只是把超时改小一点，
+      原样再发一次，下一次 SaaS 抖动，同一个事务还会攥着同一个连接。
+
+  - id: unplugged
+    title: 先把风控拔了
+    badge: "🔌"
+    rank: 0
+    good: true
+    comment: |
+      {{#if !precheck}}
+      你关掉了风控预校验，下单在一分钟内恢复。这一夜下单失败了 {{commas(round(failed_orders))}} 次。
+      但 read-timeout 还是 {{t_ms}}ms，fail-open 还是 {{fail_open ? 'true' : 'false'}}。
+      老周说早上 8 点作战会要把开关打开。如果那时 SaaS 还没缓过来，同一个连接池会在同一个地方再满一次——这次是早高峰。
+      {{else}}
+      下单恢复了。可风控的读超时还是 {{t_ms}}ms，SaaS 只要再慢一点，连接池就会再满一次。
+      {{/if}}
+
+report:
+  loss: loss
+  stats:
+    - { label: 失败的下单, value: "{{commas(round(failed_orders))}} 次" }
+    - { label: 排队等连接的线程峰值, value: "{{commas(round(peak_wait))}} 个" }
+    - { label: 被吞掉的优惠券, value: "{{commas(round(coupons_lost))}} 张" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+
+fallback:
+  - "zsh: command not found: {{cmd}}（你在慌乱中敲错了命令。）"
+  - "{{cmd}}: command not found（手在抖。深呼吸。）"
+  - "bash: {{cmd}}: 未找到命令。凌晨一点的你，和白天的你不是同一个人。"
+  - "{{cmd}}: command not found（要不先看看 help？）"
+  - "-bash: {{cmd}}: command not found（连接池满了，命令行倒是还有空位。）"

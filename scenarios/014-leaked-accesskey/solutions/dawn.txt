@@ -1,0 +1,7 @@
+# 修好了但一直没宣布
+# expect: dawn
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+cloud iam delete-access-key --user ops-monitor --access-key-id LTAI5tFAKEr8mZq2Wn4xh
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+incident update 机器清掉了，消费速率回落，在观察
+@wait 240

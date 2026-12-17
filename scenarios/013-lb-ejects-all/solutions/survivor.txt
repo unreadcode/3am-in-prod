@@ -1,0 +1,13 @@
+# 改对了 LB 的检查，但没去弄清楚 /health 为什么今晚变慢
+# expect: survivor
+ssh lb-01
+cat /etc/nginx/conf.d/api.conf
+exit
+curl -s -w ' %{http_code} %{time_total}\n' http://10.0.2.13:8080/health
+curl -s -w ' %{http_code} %{time_total}\n' http://10.0.2.13:8080/health/readiness
+ssh lb-01
+sed -i 's#/health HTTP#/health/readiness HTTP#' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 2
+incident resolve

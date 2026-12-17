@@ -1,0 +1,26 @@
+# 只在群里同步进展，不修，一直等到超时
+# expect: dawn
+incident update 还在排查，第 1 次同步
+@wait 20
+incident update 还在排查，第 2 次同步
+@wait 20
+incident update 还在排查，第 3 次同步
+@wait 20
+incident update 还在排查，第 4 次同步
+@wait 20
+incident update 还在排查，第 5 次同步
+@wait 20
+incident update 还在排查，第 6 次同步
+@wait 20
+incident update 还在排查，第 7 次同步
+@wait 20
+incident update 还在排查，第 8 次同步
+@wait 20
+incident update 还在排查，第 9 次同步
+@wait 20
+incident update 还在排查，第 10 次同步
+@wait 20
+incident update 还在排查，第 11 次同步
+@wait 20
+incident update 还在排查，第 12 次同步
+@wait 20

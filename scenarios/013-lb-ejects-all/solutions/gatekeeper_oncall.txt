@@ -1,0 +1,21 @@
+# mode: oncall
+# 最优解（值班模式）：少看几条，直奔要害
+# expect: gatekeeper
+ssh lb-01
+tail -f /var/log/nginx/error.log
+cat /etc/nginx/conf.d/api.conf
+exit
+ansible app -m shell -a "curl -s -o /dev/null -w '%{http_code} %{time_total}' localhost:8080/health"
+ansible app -m shell -a "curl -s -o /dev/null -w '%{http_code} %{time_total}' localhost:8080/health/readiness"
+cfgctl get mall-api
+ssh reco-01
+top
+exit
+incident update LB 的健康检查 /health 依赖推荐服务，推荐在加载新模型很慢，6 台被全摘。正在把检查切到 /health/readiness
+ssh lb-01
+sed -i 's#/health HTTP#/health/readiness HTTP#' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 2
+curl -s 'http://127.0.0.1:8081/upstream_status?format=csv'
+incident resolve

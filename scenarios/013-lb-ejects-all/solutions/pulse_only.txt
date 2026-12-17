@@ -1,0 +1,18 @@
+# 查清了根因，但 LB 检查切到了 liveness
+# expect: pulse_only
+ssh lb-01
+cat /etc/nginx/conf.d/api.conf
+exit
+ssh app-02
+curl -s -w ' %{http_code} %{time_total}\n' http://localhost:8080/health
+jstack 21903
+exit
+ssh reco-01
+top
+exit
+ssh lb-01
+sed -i 's#/health HTTP#/health/liveness HTTP#' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 2
+incident resolve

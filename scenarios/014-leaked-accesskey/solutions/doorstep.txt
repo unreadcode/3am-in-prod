@@ -1,0 +1,11 @@
+# 停 key、删后门都做了，但只清理了默认地域 cn-east-1
+# expect: doorstep
+cloud ecs list
+cloud audit lookup --start-time 2026-03-05T01:00:00
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+cloud iam delete-access-key --user ops-monitor --access-key-id LTAI5tFAKEr8mZq2Wn4xh
+cloud iam detach-policy --user ops-monitor --policy AdministratorAccess
+cloud iam delete-user --user ops-monitor
+cloud ecs list --instance-type gpu.v100x8 -q | xargs cloud ecs delete --force --instance-ids
+cloud ecs list
+incident resolve

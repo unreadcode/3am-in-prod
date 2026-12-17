@@ -1,0 +1,10 @@
+# 连接池调到 500 并滚动重启：抢光 max_connections，pay-api 拿不到连接；最后关掉预校验才止血
+# expect: crowd
+kubectl logs deploy/order-api -n prod --tail=50
+cfgctl set order-api spring.datasource.hikari.maximum-pool-size=500
+kubectl rollout restart deploy/order-api -n prod
+@wait 6
+kubectl logs deploy/pay-api -n prod --tail=20
+cfgctl set order-api risk.precheck.enabled=false
+@wait 4
+incident resolve

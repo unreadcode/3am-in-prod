@@ -1,0 +1,13 @@
+# 先停 key、删后门、换 key，但在默认地域不加过滤就 list -q | xargs delete --force，误删了 8 个 k8s 节点
+# expect: friendly_fire
+cloud audit lookup
+cloud iam get-access-key-last-used --access-key-id LTAI5tFAKEci7Qx9dPloy
+cloud iam create-access-key --user ci-deploy
+kubectl set env deploy/order-service -n prod OSS_ACCESS_KEY_ID=LTAI5tFAKEnw4Hq7Lc2vT OSS_ACCESS_KEY_SECRET=FAKEsecretForGameOnly0nw4Hq7Lc2vTk
+@wait 3
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+cloud ecs list -q | xargs cloud ecs delete --force --instance-ids
+kubectl get nodes
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+@wait 12
+incident resolve

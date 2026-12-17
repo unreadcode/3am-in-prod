@@ -1,0 +1,7 @@
+# 在调度中心点「终止」，看到成功就宣布恢复
+# expect: placebo
+jobctl logs 37
+jobctl kill 918274
+jobctl kill 918301
+jobctl stop 37
+incident resolve

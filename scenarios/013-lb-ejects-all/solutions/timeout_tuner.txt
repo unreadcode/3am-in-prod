@@ -1,0 +1,9 @@
+# 把健康检查超时调到 30 秒
+# expect: timeout_tuner
+ssh lb-01
+cat /etc/nginx/conf.d/api.conf
+sed -i 's/timeout=2000/timeout=30000/' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 3
+incident resolve

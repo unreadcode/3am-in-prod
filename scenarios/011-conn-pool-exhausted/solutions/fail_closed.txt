@@ -1,0 +1,8 @@
+# 看到 30 秒超时就把它改短，但没打开 fail-open：每一单都被「风控校验超时」拒掉
+# expect: fail_closed
+kubectl logs deploy/order-api -n prod --tail=50
+cfgctl get order-api
+cfgctl set order-api risk.client.read-timeout-ms=800
+@wait 4
+kubectl get pods -n prod
+incident resolve

@@ -1,0 +1,3 @@
+# 什么都不做，也不在群里说话
+# expect: taken_over
+@wait 240

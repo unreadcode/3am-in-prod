@@ -1,0 +1,11 @@
+# 一上来就停掉了泄露的 key，后门和机器都清干净了，但 order-service 的上传一直是挂的
+# expect: no_upload
+cloud audit lookup
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+cloud audit lookup --user ops-monitor
+cloud iam delete-access-key --user ops-monitor --access-key-id LTAI5tFAKEr8mZq2Wn4xh
+cloud iam detach-policy --user ops-monitor --policy AdministratorAccess
+cloud iam delete-user --user ops-monitor
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+@wait 5
+incident resolve

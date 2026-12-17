@@ -1,0 +1,12 @@
+# 先退款后止血：退的是快照
+# expect: half_refund
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id --dry-run
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id
+incident update 重复扣款正在原路退回
+@wait 5
+redis-cli -h billing-redis
+set job:switch:memberAutoRenewJobHandler off
+exit
+jobctl update 37 --fail-retry 0
+@wait 2
+incident resolve

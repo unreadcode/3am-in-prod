@@ -1,0 +1,9 @@
+# 绕开 LB 的检查，proxy_pass 直接指向 app-01
+# expect: one_man_army
+ssh lb-01
+cat /etc/nginx/conf.d/api.conf
+sed -i 's#proxy_pass http://mall_api#proxy_pass http://10.0.2.11:8080#' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 6
+incident resolve

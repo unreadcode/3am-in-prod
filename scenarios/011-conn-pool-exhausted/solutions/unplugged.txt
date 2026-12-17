@@ -1,0 +1,9 @@
+# 查清了根因，但止血用的是直接关掉风控预校验；超时和 fail-open 都没动
+# expect: unplugged
+kubectl logs deploy/order-api -n prod --tail=50
+kubectl exec -it order-api-7f9c6d5b8-k2x9m -n prod -- bash
+jstack 1
+exit
+cfgctl set order-api risk.precheck.enabled=false
+@wait 5
+incident resolve

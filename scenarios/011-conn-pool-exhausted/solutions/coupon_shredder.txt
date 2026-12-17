@@ -1,0 +1,13 @@
+# 听实习生的，在主库上用 pt-kill 杀掉所有 Sleep 连接；后来虽然找到了正解，券已经被吞了
+# expect: coupon_shredder
+kubectl logs deploy/order-api -n prod --tail=50
+ssh order-db-01
+mysql
+SHOW FULL PROCESSLIST;
+exit
+pt-kill --match-command Sleep --idle-time 5 --kill --victims all
+exit
+@wait 3
+cfgctl set order-api risk.precheck.enabled=false
+@wait 4
+incident resolve

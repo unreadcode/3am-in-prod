@@ -1,0 +1,8 @@
+# 扩容 order-api 到 16 个 Pod：每个新 Pod 自带 50 个连接
+# expect: crowd
+kubectl get pods -n prod
+kubectl scale deploy/order-api -n prod --replicas=16
+@wait 5
+kubectl rollout undo deploy/order-api -n prod
+@wait 6
+incident resolve

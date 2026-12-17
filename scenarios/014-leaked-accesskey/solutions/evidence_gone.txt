@@ -1,0 +1,5 @@
+# 听了实习生的，把被攻击者动过的 trail 删了
+# expect: evidence_gone
+cloud audit describe-trails
+cloud audit delete-trail --name prod-audit
+incident resolve

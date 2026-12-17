@@ -1,0 +1,2486 @@
+# yaml-language-server: $schema=../../schema/scenario.schema.json
+#
+# 02:16 定时任务跑了两遍，会员被扣了两次钱
+#
+# 隐藏根因：
+#   每月 1 号 02:00，XXL-JOB 调度 member-auto-renew（jobId 37，memberAutoRenewJobHandler）给 152,380 个到期订阅代扣月费
+#   （VIP 月卡 ¥25；有 12,725 个用户同时开了听书月卡 ¥15，一人两条订阅）。上个月 6 分 41 秒跑完。
+#   两个本身都说得过去的决定叠在一起：
+#     1) 11-18 阿杰给任务加了「兜底」：executorTimeout 0 -> 600，failRetryCount 0 -> 1（10 月渠道挂过一次，任务卡了一晚上）；
+#     2) 代扣渠道 12 月起把日切窗口挪到了 02:00–03:00，今晚单笔代扣 P99 从 85ms 涨到 900ms+。
+#   02:10:00 member-job-01 上的执行（logId 918274）超时：JobThread 记 502 并 interrupt 执行线程，
+#   可 chargePage() 把 InterruptedException catch 掉继续跑了（「渠道 SDK 偶尔抛这个，别让一个用户卡住整批」）。
+#   调度中心认为它失败了，02:10:01 按失败重试、路由策略 ROUND 把任务派到了 member-job-02（logId 918301）。
+#   「单机串行」只管同一台执行器，而且超时以后 JobThread 已经空闲，根本看不见那个孤儿线程。
+#   任务分两阶段：先把所有候选扣一遍款，最后才统一延长有效期——所以 02 重新查候选时，01 已经扣过的人一个不少。
+#   out_trade_no = RN + 日期 + 调度 logId + 序号，每次触发都不一样；renew_order 只在 out_trade_no 上有唯一键，
+#   (sub_id, period) 上没有。渠道看到的是两笔不同的订单，照扣不误。
+#   两个执行一前一后（差 10 分钟）扫同一份名单：02 每扣一笔就是一笔重复。不管的话 03:12 / 03:22 先后跑完，14 万笔重复扣款。
+#   02:20:01 918301 也超时（重试次数已用完），调度中心上两条都是「失败」，可两个线程都还在扣。
+#
+# 线索：
+#   - jobctl logs 37：918274 502 job execute timeout，紧接着 918301「失败重试触发」到 10.0.4.22（clue retry）
+#   - jobctl info 37：ROUND / SERIAL_EXECUTION / timeout 600 / failRetry 1，updateTime 11-18（clue config）
+#   - member-job-01 上的执行日志：timeout 之后照样一页一页往下扣，interrupted ... ignore and continue（clue orphan，要换机器看）
+#   - 两台机器的 app.log：同一个 subId 两个 outTradeNo、cost=900ms（clue slow / dup）
+#   - renew_order：同一订阅两行，job_log_id 不同；SHOW CREATE TABLE 只有 uk_out_trade_no（clue dup / nouk）
+#   - 客服报的用户 10288731：VIP 两笔 + 听书一笔——一个人本来就该扣两笔（clue twosub）
+#   - member_subscription 里到期的还是 152,380 条：有效期最后才统一延长（clue phase2）
+#
+# 正确姿势：先止血再还钱。
+#   jobctl logs/info 看清是重试并发 → 执行器日志确认 01 超时后还在跑 → 用 runbook 里的扣款开关
+#   SET job:switch:memberAutoRenewJobHandler off（两个执行都在当前页结束后正常退出，并做收尾续期）→
+#   SQL 按 (user_id, sub_id) 量化重复 → batch_refund.py --mode dedup --key user_id,sub_id --dry-run 核对 → 真退 →
+#   jobctl update 37 --fail-retry 0（不幂等的任务不能自动重试）→ incident update 给客服口径（原路退回、几天到账）→ resolve。
+#   复盘：幂等键用 sub_id + period（唯一索引 + 渠道侧商户订单号固定），超时不能靠 interrupt，
+#   阻塞策略只管单机、超时后也不认识孤儿线程，DISCARD_LATER / SERIAL 都救不了。
+#
+# 主要的坑（都是数值模拟）：
+#   - jobctl kill：918274 已经是 502，调度中心不让杀；918301 在 02:20 之前能「终止成功」，但 interrupt 被吞了，照扣
+#   - jobctl stop 37：只停以后的调度，不管正在跑的
+#   - kill -9 / systemctl stop|restart member-job：JVM 没了，在途 8 笔结果未知；续期是最后统一做的，
+#     杀掉 01 等于它扣过、02 还没追上的那些人付了钱却不会续期（unext）。只杀 02 倒是能止血（surgeon 结局）
+#   - 再跑一遍（jobctl trigger 37）：又一个执行从头扣，ROUND 派到 03，重复变三重；failRetry 还是 1 的话超时后再来一个
+#   - batch_refund.py --mode all：今晚所有续费全退，正常续费的十几万人白拿一个月
+#   - --key user_id：双开用户的听书卡是正常扣款，按人分组会被当成重复退掉
+#   - 先退款后止血：退的是快照，退完还在产生新的重复
+#   - 改 block 策略 / 路由不改重试：下个月照样
+#
+# 设计单（浓缩）：
+#   id double-charge，queue，难度 3，12 月 1 日（周二）02:16 醒，02:09 第一条告警，already_elapsed 7。
+#   人物：王总（CTO）、Lily（客服主管）、老周（财务）、阿杰（会员组后端，写任务、改了超时重试）、苗苗（支付中台）、小李（实习生）。
+#   结局 15 个：airplane / taken_over / triple_charge / refund_all / friendly_fire / pull_plug / placebo /
+#   fake_resolve / dawn / no_refund / half_refund / time_bomb / surgeon / clean_ledger（最好）/ survivor（兜底）。
+
+schema_version: 1
+id: double-charge
+title: "02:16 定时任务跑了两遍，会员被扣了两次钱"
+summary: 每月 1 号凌晨的会员自动续费，今晚给很多人扣了两次钱。客服群炸了，财务在对账，调度中心上显示任务「执行失败」——可钱还在扣。
+authors: [unreadcode]
+difficulty: 3
+domain: queue
+tags: [XXL-JOB, 定时任务, 幂等, 失败重试, 代扣, 退款, MySQL]
+
+teaser:
+  date: 12月1日 星期二
+  notifications:
+    - { app: 告警中心, time: "02:09", title: "[P1] 代扣渠道 UNIPAY", text: "代扣接口 P99 921ms（基线 85ms）" }
+    - { app: 【P0】会员续费重复扣款, time: "02:13", title: Lily, text: "@值班 好多用户说会员被扣了两次钱，截图都是两条 25 块" }
+    - { app: 告警中心, time: "02:15", title: "[P0] 客诉监控", text: "「扣了两次」「重复扣款」近 5 分钟 112 条" }
+    - { app: 电话, time: "02:16", title: 王总, text: 未接来电（2） }
+
+clock:
+  start: "02:16"
+  already_elapsed: 7       # 02:09 第一条告警；02:10:01 重试开始重复扣款
+  max_minutes: 240
+  seconds_per_minute: 3
+
+rank: { prefix: P, start: 7, min: 3, max: 10 }
+
+intro: |
+  [P0] 客诉监控  「扣了两次」「重复扣款」累计 {{commas(round(complaints))}} 条进线
+  [P1] 代扣渠道 UNIPAY  代扣接口 P99 921ms（基线 85ms）
+
+  02:16，手机在床头柜上震个不停。
+  今天是 12 月 1 号。每个月 1 号凌晨两点，会员自动续费任务会把十几万个会员的月费扣掉——平时没人注意到它。
+  今晚大家都注意到了。
+  你是会员中心本周的值班。你摸黑打开电脑，连上了跳板机。
+
+  提示：输入 help 看看你记得哪些命令，cat runbook.md 看值班手册，Tab 自动补全。
+  修好之后记得执行 incident resolve 宣布恢复。
+
+chat:
+  group: "【P0】会员续费重复扣款"
+  me: 值班工程师（你）
+  people:
+    boss:   { name: 王总, title: CTO }
+    cs:     { name: Lily, title: 客服主管 }
+    fin:    { name: 老周, title: 财务 }
+    dev:    { name: 阿杰, title: 会员组后端 }
+    pay:    { name: 苗苗, title: 支付中台 }
+    intern: { name: 小李, title: 实习生 }
+
+# ---------------------------------------------------------------- 状态
+
+state:
+  # ---- 四个执行（同一份名单、同样的顺序，p = 已经扣到第几条订阅）
+  p1:  { init: 33600, doc: "918274 @member-job-01，02:00:00 开始，每分钟 2100 条" }
+  p2:  { init: 12600, doc: "918301 @member-job-02，02:10:01 失败重试" }
+  p3:  { init: 0, doc: 你手动触发的那次 }
+  p4:  { init: 0, doc: 第二次手动触发 / 手动那次超时后的失败重试 }
+  st3: { init: -999, doc: 第 3 个执行开始的分钟 }
+  st4: { init: -999 }
+  lid3: { init: 0 }
+  lid4: { init: 0 }
+  h3:  { init: 3, doc: 第 3 个执行落在哪台执行器 }
+  # ---- 任务配置
+  fail_retry: { init: 1, min: 0, max: 10 }
+  block:      { init: 0, doc: "0 SERIAL_EXECUTION 1 DISCARD_LATER 2 COVER_EARLY" }
+  route:      { init: 0, doc: "0 ROUND 1 FIRST 2 LAST 3 CONSISTENT_HASH" }
+  tmo:        { init: 600 }
+  # ---- 退款
+  refunded:   { init: 0, doc: 已退掉的重复扣款笔数 }
+  wrong_ref:  { init: 0, doc: 误退的正常扣款笔数 }
+  ref_amt:    { init: 0 }
+  wrong_amt:  { init: 0 }
+  # ---- 其他
+  orphan:     { init: 0, doc: 被 kill 时在途、结果未知的扣款 }
+  pid1: { init: 2817 }
+  pid2: { init: 2794 }
+  pid3: { init: 2833 }
+  cur:  { init: 1, doc: ssh 到了哪台执行器 }
+  end2: { init: 999, doc: 918301 在第几分钟真正停下 }
+  ui2_min: { init: -1, doc: 你在第几分钟从调度中心终止了 918301 }
+  complaints:  { init: 340, doc: 客诉进线 }
+  peak_dup_pm: { init: 1995 }
+  grow_min:    { init: 0, doc: 重复扣款还在增长的分钟数（从醒来算） }
+  boss_patience: { init: 100, min: 0, max: 100 }
+  cs_anger:      { init: 55, min: 0, max: 100 }
+  boss_calls:    { init: 0 }
+  loss:          { init: 12000, doc: 客诉处理、渠道手续费（不含误退和补偿） }
+
+flags:
+  run1: true
+  run2: true
+  run3: false
+  run4: false
+  k1: false     # 被硬杀（kill -9 / systemctl stop）
+  k2: false
+  k3: false
+  k4: false
+  g1: false     # 读到开关 off，正常退出并做了收尾续期
+  g2: false
+  g3: false
+  g4: false
+  c1: false     # 自己跑完了
+  c2: false
+  c3: false
+  c4: false
+  to3: false    # 第 3 个执行已经超时
+  sw_off: false
+  job_on: true
+
+derived:
+  maxp: "max(p1, p2, p3, p4)"
+  sump: p1 + p2 + p3 + p4
+  second: "max(min(p1, p2), min(p1, p3), min(p1, p4), min(p2, p3), min(p2, p4), min(p3, p4))"
+  third: "max(min(p1, p2, p3), min(p1, p2, p4), min(p1, p3, p4), min(p2, p3, p4))"
+  dupc: round((sump - maxp) * 0.95)
+  dup_audio: round(dupc * 0.0835)
+  dup_amt: (dupc - dup_audio) * 25 + dup_audio * 15
+  dup_groups: round(second * 0.95)
+  triple_subs: round(third * 0.95)
+  unref: max(0, dupc - refunded)
+  unref_amt: "dupc > 0 ? round(dup_amt * unref / dupc) : 0"
+  succ_rows: round(sump * 0.95)
+  fail_rows: sump - succ_rows
+  two_both: round(12725 * pow(maxp / 152380, 2) * 0.9)
+  # 正在「重扣」已经扣过的人
+  re1: "run1 && p1 < max(p2, p3, p4)"
+  re2: "run2 && p2 < max(p1, p3, p4)"
+  re3: "run3 && p3 < max(p1, p2, p4)"
+  re4: "run4 && p4 < max(p1, p2, p3)"
+  n_re: "(re1 ? 1 : 0) + (re2 ? 1 : 0) + (re3 ? 1 : 0) + (re4 ? 1 : 0)"
+  n_run: "(run1 ? 1 : 0) + (run2 ? 1 : 0) + (run3 ? 1 : 0) + (run4 ? 1 : 0)"
+  growing: n_re > 0
+  dup_pm: n_re * 1995
+  paying: n_run * 8 + orphan
+  # 续期：正常结束的执行在收尾时续期；被杀掉的没有收尾
+  maxk: "max(k1 ? p1 : 0, k2 ? p2 : 0, k3 ? p3 : 0, k4 ? p4 : 0)"
+  maxg: "max(!k1 ? p1 : 0, !k2 ? p2 : 0, !k3 ? p3 : 0, !k4 ? p4 : 0)"
+  unext: round(max(0, maxk - maxg) * 0.95)
+  maxdone: "max(g1 || c1 ? p1 : 0, g2 || c2 ? p2 : 0, g3 || c3 ? p3 : 0, g4 || c4 ? p4 : 0)"
+  due_left: 152380 - round(maxdone * 0.95)
+  retry_safe: fail_retry == 0
+  pg1: floor(p1 / 500)
+  pg2: floor(p2 / 500)
+  pg3: floor(p3 / 500)
+  pg4: floor(p4 / 500)
+  # 执行开始的绝对秒数（从 00:00 算）
+  s3: (136 + st3) * 60 + 12
+  s4: (136 + st4) * 60 + 7
+  cs_pm: "unref * 0.0011 * (hour >= 7 ? 3 : 1) + (p3 + p4 > 0 && unref > 0 ? 4 : 0)"
+  loss_total: loss + wrong_amt + unext * 15 + orphan * 25
+  # 客服报的那个用户：VIP 订阅在名单第 6600 条，听书卡在第 18900 条
+  ev2: "did('ui_kill2') && ui2_min < 4 ? floor((6 + ui2_min) * 4.2) + 1 : 43"
+  jt_to: "cur == 1 ? true : (cur == 2 ? minute >= 4 || did('ui_kill2') : minute >= st3 + 10)"
+  jt_id: "cur == 1 ? 1796061600000 : (cur == 2 ? 1796062201000 : 1796061600000 + (16 + st3) * 60000 + 12000)"
+  u_vip2: "p2 >= 6600"
+  u_aud2: "p2 >= 18900"
+  u_vip3: "p3 >= 6600"
+  u_aud3: "p3 >= 18900"
+
+# ---------------------------------------------------------------- 演化规则（每分钟）
+
+rules:
+  # 开关：每页（约 14 秒）读一次，读到 off 当前页结束后退出，收尾续期
+  - id: switch
+    when: sw_off
+    do:
+      - when: run1
+        set: { run1: false, g1: true }
+      - when: run2
+        set: { run2: false, g2: true, end2: minute }
+      - when: run3
+        set: { run3: false, g3: true }
+      - when: run4
+        set: { run4: false, g4: true }
+
+  - id: progress
+    do:
+      - when: run1
+        set: { p1: "min(152380, p1 + 2100)" }
+      - when: run1 && p1 >= 152380
+        set: { run1: false, c1: true }
+      - when: run2
+        set: { p2: "min(152380, p2 + 2100)" }
+      - when: run2 && p2 >= 152380
+        set: { run2: false, c2: true }
+      - when: run3
+        set: { p3: "min(152380, p3 + 2100)" }
+      - when: run3 && p3 >= 152380
+        set: { run3: false, c3: true }
+      - when: run4
+        set: { p4: "min(152380, p4 + 2100)" }
+      - when: run4 && p4 >= 152380
+        set: { run4: false, c4: true }
+
+  # 918301 自己的超时（02:20:01）：重试次数已经是 0，只发一封告警邮件
+  - id: run2-timeout
+    when: minute == 4 && run2 && !did('ui_kill2')
+    do:
+      - alert: { level: p2, text: "[调度中心] 任务 37 member-auto-renew 执行失败：job execute timeout（logId 918301，剩余重试 0 次）" }
+
+  # 你手动触发的那次也会超时；failRetry 还没改的话，调度中心再派一个
+  - id: run3-timeout
+    when: run3 && !to3 && minute >= st3 + 10
+    do:
+      - set: { to3: true }
+      - alert: { level: p2, text: "[调度中心] 任务 37 member-auto-renew 执行失败：job execute timeout（logId {{lid3}}）" }
+      - when: fail_retry > 0 && lid4 == 0
+        set: { run4: "!sw_off", g4: sw_off, st4: minute, lid4: lid3 + 31 }
+        tag: retry_again
+        alert: { level: p2, text: "[调度中心] 任务 37 失败重试触发：logId {{lid3 + 31}} → 10.0.4.21:9999" }
+
+  - id: money
+    do:
+      - add:
+          complaints: cs_pm
+          loss: dup_pm * 25 * 0.006 + cs_pm * 30
+          boss_patience: "-(0.12 + (growing ? 0.4 : 0) + (unref > 50 ? 0.12 : 0) + (p3 + p4 > 0 && growing ? 0.5 : 0))"
+          cs_anger: "cs_pm * 0.07 - (did('cs_script') ? 0.9 : 0.4)"
+      - set:
+          peak_dup_pm: max(peak_dup_pm, dup_pm)
+          grow_min: "growing ? grow_min + 1 : grow_min"
+      # 老板最受不了的不是故障，是没有消息
+      - when: minute > 20 && since('status_update') > 25 && (growing || unref > 50)
+        add: { boss_patience: -0.8 }
+
+# ---------------------------------------------------------------- 群聊 & 告警
+
+events:
+  - at: 0
+    alert: { level: p0, text: "[客诉监控] 「扣了两次」「重复扣款」累计 {{commas(round(complaints))}} 条进线" }
+  - at: 0
+    alert: { level: p1, text: "[代扣渠道 UNIPAY] 代扣接口 P99 921ms（基线 85ms），成功率 95.1%" }
+  - at: 0
+    chat: { from: cs, text: "@值班 会员自动续费扣了两次！用户截图都是两条「自动续费扣款成功 ¥25.00」，前后差十分钟。进线已经 300+ 了 😭" }
+  - at: 1
+    chat: { from: cs, text: "举个例子，用户 ID 10288731，02:03 一笔、02:13 一笔，都是 VIP 月卡 25 块。用户在微博上 @ 我们了" }
+  - at: 2
+    chat: { from: fin, text: "对账平台上 renew_order 02:10 以后的流水量是平时的两倍。渠道那边也在问我们是不是在重放请求" }
+  - at: 3
+    chat: { from: boss, text: "@值班 什么情况？还在扣吗？先别让它继续扣！" }
+  - at: 6
+    when: "!did('rerun') && growing"
+    chat: { from: intern, text: "调度中心上任务显示「失败」耶……要不手动再触发一次，让它正常跑完一遍就对了？" }
+  - at: 8
+    when: "!found('orphan')"
+    chat: { from: dev, text: "刚爬起来……任务是我写的。上个月 6 分 40 秒就跑完了，而且调度上配的是单机串行，不可能同时跑两个啊？" }
+  - at: 10
+    when: "!found('slow')"
+    chat: { from: pay, text: "我这边看到代扣渠道今晚特别慢，P99 九百多毫秒。他们上周发过通知，12 月起日切窗口挪到 02:00–03:00 了" }
+  - at: 12
+    when: growing || unref > 50
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 15
+    when: growing
+    chat: { from: cs, text: "进线 {{commas(round(complaints))}} 了。有用户说「我以为被盗刷了，信用卡都挂失了」……" }
+  - at: 17
+    when: "!did('refund_all') && !did('refund') && (growing || unref > 50)"
+    chat: { from: intern, text: "要不直接把今晚扣过款的全部退了？宁可错退，不能多扣嘛" }
+  - at: 22
+    when: growing || unref > 50
+    chat: { from: boss, text: "给我一个 ETA。还有，钱什么时候能退回去？" }
+    do: [{ add: { boss_patience: -4 } }]
+  - at: 27
+    when: growing || unref > 50
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -6, boss_calls: 1 } }]
+  - at: 40
+    when: growing || unref > 50
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -7, boss_calls: 1 } }]
+  - at: 55
+    when: growing || unref > 50
+    chat: { from: boss, text: "📞 王总 邀请你语音通话……（未接听）" }
+    do: [{ add: { boss_patience: -7, boss_calls: 1 } }]
+
+  # ---- 线索触发
+  - id: dev-retry
+    when: found('retry') && !found('orphan')
+    chat: { from: dev, text: "918274 是超时失败的……超时的时候调度中心会 interrupt 执行线程，按理说 01 上那个应该已经停了才对" }
+  - id: dev-orphan
+    when: found('orphan')
+    chat: { from: dev, text: "……我在 chargePage 里把 InterruptedException catch 掉 continue 了。渠道 SDK 偶尔抛这个，当时是怕一个用户卡住整批。所以 01 根本没停，调度中心以为它挂了，又在 02 上从头来了一遍" }
+  - id: dev-config
+    when: found('config') && found('orphan')
+    chat: { from: dev, text: "超时和重试是我 11 月中旬加的，10 月那次渠道挂了任务卡了一整晚……加个「兜底」，结果兜出个底朝天 😞" }
+  - id: dev-dup
+    when: found('dup') && !did('dev_dup')
+    chat: { from: dev, text: "out_trade_no 里带了调度 logId，每次触发都不一样，渠道当然当成新订单。表上也只有 out_trade_no 的唯一键……幂等键本来应该是 sub_id + 账期" }
+    do: [{ tag: dev_dup }]
+  - id: pay-refund
+    when: found('dup') && !did('refund') && !did('refund_dry')
+    chat: { from: pay, text: "退款可以走 ~/scripts/batch_refund.py，原路退回，渠道限流 300 笔/秒。记得先 --dry-run 看看数" }
+  - id: dev-phase2
+    when: found('phase2')
+    chat: { from: dev, text: "对，续期是最后一把统一做的（UPDATE ... SET next_renew_date = '2027-01-01'），中间断了不会续一半。所以 02 重新查名单的时候，01 扣过的人还都在里面" }
+
+  # ---- 止血以后
+  - id: switch-dev
+    when: since('switch_off') == 1 && n_run == 0 && !did('hard_kill')
+    chat: { from: dev, text: "两边日志都打了 switch=off，收尾续期也跑完了。名单上还有 {{commas(due_left)}} 条订阅没续上，白天我加完幂等再补跑，有效期到今天 23:59，不耽误" }
+  - id: stopped-cs
+    when: "!growing && grow_min > 0 && since('switch_off') == 2"
+    chat: { from: cs, text: "新的重复扣款好像没有了？那已经扣了两次的怎么办，客服这边该怎么回？" }
+  - id: stopped-boss
+    when: "!growing && unref > 50 && since('switch_off') == 3"
+    chat: { from: boss, text: "不扣了就好。多扣的钱今晚能退吗？别让用户等到明天上班" }
+  - id: refund-fin
+    when: since('refund') == 1 && unref <= 50
+    chat: { from: fin, text: "对账看了一下，重复的 {{commas(refunded)}} 笔已经发起原路退款，金额 {{money(ref_amt)}}，和渠道那边对得上 👍" }
+  - id: refund-cs-ask
+    when: since('refund') == 2 && !did('cs_script')
+    chat: { from: cs, text: "退款发出去了是吧？能给我一个口径吗？多久到账、用户要不要操作？客服现在都不知道怎么回" }
+  - id: refund-early
+    when: since('refund') == 4 && growing
+    chat: { from: fin, text: "你刚退完，对账平台上又冒出来一批新的重复扣款……水龙头还开着呢？" }
+  - id: refund-boss-ok
+    when: since('refund') == 3 && unref <= 50 && !growing && !did('refund_all') && wrong_ref == 0
+    chat: { from: boss, text: "好。退干净了就行，剩下的复盘再说。" }
+    do: [{ add: { boss_patience: 10 } }]
+
+  # ---- 各种坑
+  - id: ui-kill-cs
+    when: since('ui_kill') == 2 && growing
+    chat: { from: cs, text: "调度中心上说已经终止了？可我这边还在一条一条进新的投诉啊" }
+  - id: ui-kill-dev
+    when: since('ui_kill') == 3 && growing
+    chat: { from: dev, text: "终止也是 interrupt……被我 catch 掉了。调度中心那个按钮对这个任务没用" }
+  - id: pause-dev
+    when: since('job_pause') == 2 && growing
+    chat: { from: dev, text: "停止调度只是不再按 cron 触发了，已经在跑的不归它管" }
+  - id: kill-dev
+    when: since('hard_kill') == 1 && unext > 0
+    chat: { from: dev, text: "你把 01 的 JVM 杀了？？续期是最后统一做的……01 扣过、02 还没追上的那 {{commas(unext)}} 个人，钱扣了，会员到今晚 23:59 就过期了" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: kill-pay
+    when: since('hard_kill') == 2 && orphan > 0
+    chat: { from: pay, text: "有 {{orphan}} 笔代扣请求发出去了但没有结果回写，renew_order 里一直是 PAYING。这些得白天跟渠道逐笔对账了" }
+  - id: rerun-cs
+    when: p3 + p4 >= 6600 && triple_subs > 0
+    chat: { from: cs, text: "？？？有用户说扣了三次！！！截图三条 25 块，评论区在问我们是不是跑路前最后薅一把" }
+    do: [{ add: { boss_patience: -20, cs_anger: 20 } }]
+  - id: rerun-boss
+    when: p3 + p4 >= 6600 && triple_subs > 0 && since('rerun') >= 3
+    chat: { from: boss, text: "谁让你又跑一遍的？？？" }
+  - id: rerun-noop
+    when: since('rerun_noop') == 1
+    chat: { from: dev, text: "开关是 off，新触发的执行第一页就读到了，直接退出了。还好" }
+  - id: retry-again
+    when: since('retry_again') == 1
+    chat: { from: dev, text: "你手动跑的那次也超时了，failRetry 还是 1……调度中心又重试了一个到 01 上" }
+  - id: wrong-user-fin
+    when: since('refund_user') == 2
+    chat: { from: fin, text: "退款明细里有 {{commas(wrong_ref)}} 笔是听书月卡的正常续费。双开的用户一晚上本来就该扣两笔——一张 VIP 一张听书" }
+    do: [{ add: { boss_patience: -12 } }]
+  - id: refund-all-fin
+    when: since('refund_all') == 1
+    chat: { from: fin, text: "？？？你把今晚所有的续费都退了？{{commas(wrong_ref)}} 笔正常续费、{{money(wrong_amt)}}，这些人这个月的会员等于白送" }
+    do: [{ add: { boss_patience: -30 } }]
+  - id: refund-all-boss
+    when: since('refund_all') == 2
+    chat: { from: boss, text: "我让你退多扣的，没让你全退！" }
+
+  # ---- 压力
+  - id: boss-silence
+    when: minute >= 25 && !did('status_update') && (growing || unref > 50)
+    chat: { from: boss, text: "快半小时了，群里一句进展都没有？你在干什么？" }
+  - id: boss-threat
+    when: boss_patience < 35
+    chat: { from: boss, text: "你要是搞不定，我现在就把阿杰和苗苗都叫过来。" }
+  - id: cs-escalate
+    when: cs_anger >= 95
+    chat: { from: cs, text: "热线已经排队排到 200 多了，我把客服 VP 拉进群了，你们自己跟他解释吧。" }
+    do: [{ add: { boss_patience: -15 } }]
+  - id: complaints-2k
+    when: complaints >= 2000
+    chat: { from: pay, text: "渠道风控来电话了：我们商户号今晚的投诉率超过阈值，再涨下去要限制代扣权限了" }
+    do: [{ add: { boss_patience: -10 } }]
+  - id: dup-alert
+    when: growing && minute > 1
+    once: false
+    cooldown: 10
+    alert: { level: p0, text: "[对账平台] renew_order 同一订阅同一账期多笔扣款：{{commas(dupc)}} 笔，{{money(dup_amt)}}" }
+  - id: stop-alert
+    when: "!growing && grow_min > 0"
+    alert: { level: resolved, text: "[对账平台] 近 5 分钟未出现新的重复扣款" }
+  - id: refund-alert
+    when: did('refund') && unref <= 50 && dupc > 0
+    alert: { level: resolved, text: "[对账平台] 重复扣款 {{commas(refunded)}} 笔已全部发起原路退款" }
+  - id: done1
+    when: c1
+    chat: { from: dev, text: "01 上那个跑完了，日志里 phase2 续期也做完了" }
+  - id: done2
+    when: c2
+    chat: { from: fin, text: "02 上那个也跑完了……现在名单上几乎每个人都被扣了两次" }
+  - id: morning
+    when: hour >= 7 && (growing || unref > 50)
+    chat: { from: cs, text: "早班客服来了，第一件事就是被投诉淹没。热线开了 30 个坐席还是排队" }
+
+# ---------------------------------------------------------------- 监控面板
+
+monitor:
+  - { id: duppm, label: 每分钟新增重复扣款, value: dup_pm, unit: 笔, warn: 1, crit: 1000, decimals: 0 }
+  - { id: unref, label: 待退重复扣款, value: unref, unit: 笔, warn: 1, crit: 20000, decimals: 0 }
+  - { id: runs, label: 正在扣款的执行, value: n_run, unit: 个, max: 4, warn: 2, crit: 3, decimals: 0 }
+  - { id: cs, label: 客诉进线, value: complaints, unit: 条, kind: counter }
+  - { id: boss, label: 老板耐心, value: boss_patience, unit: "%", kind: meter, max: 100, warn: 50, crit: 25, low_is_bad: true }
+  - { id: anger, label: 客服群怒气, value: cs_anger, unit: "%", kind: meter, max: 100, warn: 60, crit: 85 }
+  - { id: loss, label: 公司损失, value: loss_total, unit: "¥", kind: counter }
+
+# ---------------------------------------------------------------- 终端
+
+contexts:
+  jump:
+    prompt: "oncall@jump-01:~$ "
+  exec:
+    prompt: "oncall@member-job-0{{cur}}:~$ "
+    exit_to: jump
+    exit_output: "logout\nConnection to member-job-0{{cur}} closed."
+  mysql:
+    prompt: "mysql> "
+    sql: true
+    exit_to: jump
+    exit_output: "Bye"
+  redis:
+    prompt: "billing-redis:6379> "
+    sql: true
+    exit_to: jump
+
+commands:
+  # ======================================================== 任意位置
+  - name: incident resolve
+    context: "*"
+    help: 宣布事故恢复（会立刻结算）
+    tag: declare
+    output: 你在群里发了一条消息：【已恢复】会员自动续费重复扣款已止住，多扣的款项已原路退回，复盘稍后同步。
+    do: [{ finish: true }]
+
+  - name: incident update {msg...}
+    context: "*"
+    help: 在群里同步进展，安抚一下老板和客服
+    args: { msg: {} }
+    variants:
+      - when: since('status_update') < 6
+        output: "（你又发了一条进展）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "别刷屏了，赶紧弄。" }
+            add: { boss_patience: -3 }
+      - when: "(growing || unref > 50) && (contains(msg, '阿杰') || contains(msg, '谁写的') || contains(msg, '背锅') || contains(msg, '追责') || contains(msg, '甩锅') || contains(msg, '开除'))"
+        tag: blame
+        output: "（消息已发送）"
+        do:
+          - chat: { from: me, text: "{{msg}}" }
+          - chat: { from: boss, text: "现在是追责的时候吗？？钱还在扣！先止血，谁的问题复盘再说。" }
+            add: { boss_patience: -12 }
+          - chat: { from: dev, text: "……是我的锅，我先帮着查", delay: 1 }
+      - when: "contains(msg, '退') || contains(msg, '到账') || contains(msg, '原路')"
+        output: "（消息已发送）"
+        do:
+          - tag: status_update
+            chat: { from: me, text: "{{msg}}" }
+            add: { boss_patience: 6, cs_anger: -10 }
+          - tag: cs_script
+          - chat: { from: cs, text: "收到！我把这段整理成话术发给所有坐席，微博也按这个口径回 🙏", delay: 1 }
+            add: { cs_anger: -8 }
+    output: "（消息已发送）"
+    do:
+      - tag: status_update
+        chat: { from: me, text: "{{msg}}" }
+        add: { boss_patience: 6, cs_anger: -5 }
+      - when: growing && (found('retry') || found('orphan'))
+        chat: { from: boss, text: "知道原因了就先让它停下来。别光分析。" }
+      - when: "!growing && unref > 50"
+        chat: { from: cs, text: "那多扣的钱什么时候能退？用户就问这一句" }
+
+  - name: incident
+    context: "*"
+    output: |
+      用法：
+        incident update <消息>   在群里同步进展
+        incident resolve        宣布恢复（会立刻结算）
+
+  - name: airplane-mode
+    aliases: [飞行模式]
+    context: "*"
+    hidden: true
+    tag: airplane
+    output: 你打开了飞行模式，把手机扣在床头，翻身睡了过去。扣两次钱而已，又不是扣你的。
+    do:
+      - skip: 230
+      - after: 230
+        do: [{ finish: airplane }]
+
+  - name: date
+    context: "*"
+    output: "Tue Dec  1 {{clock}}:{{zpad(10 + (minute * 7) % 50, 2)}} CST 2026"
+
+  # ======================================================== 跳板机
+  - name: ls
+    aliases: [ls ~]
+    output: "runbook.md  scripts"
+  - name: ls -l
+    aliases: [ll, ls -lh, ls -l ~]
+    output: |
+      total 8
+      -rw-r--r-- 1 oncall oncall 2817 Nov 19 10:04 runbook.md
+      drwxr-xr-x 2 oncall oncall 4096 Oct 22 15:31 scripts
+  - name: ls -la
+    aliases: [ls -al, ls -a, la, ls -la ~]
+    output: |
+      total 36
+      drwxr-x--- 3 oncall oncall 4096 Dec  1 02:16 .
+      drwxr-xr-x 9 root   root   4096 Mar 11 09:40 ..
+      -rw------- 1 oncall oncall 4410 Dec  1 02:16 .bash_history
+      -rw-r--r-- 1 oncall oncall  220 Mar 11 09:40 .bash_logout
+      -rw-r--r-- 1 oncall oncall 3771 Mar 11 09:40 .bashrc
+      -rw------- 1 oncall oncall  112 Jun  3 11:20 .my.cnf
+      -rw-r--r-- 1 oncall oncall 2817 Nov 19 10:04 runbook.md
+      drwxr-xr-x 2 oncall oncall 4096 Oct 22 15:31 scripts
+  - name: ls scripts
+    aliases: [ls scripts/, ls ~/scripts, ls ~/scripts/]
+    output: "batch_refund.py  README"
+  - name: ls -l scripts
+    aliases: ["ls -l scripts/", "ls -l ~/scripts", "ls -la scripts", "ll scripts", "ls -la ~/scripts"]
+    output: |
+      total 12
+      -rwxr-xr-x 1 oncall oncall 6904 Oct 22 15:31 batch_refund.py
+      -rw-r--r-- 1 oncall oncall  388 Oct 22 15:31 README
+
+  - name: cat runbook.md
+    aliases: ["cat ~/runbook.md", "less runbook.md", "more runbook.md", "vim runbook.md", "cat runbook*", "less ~/runbook.md", "head runbook.md"]
+    help: 值班手册
+    output: |
+      # 会员中心值班手册（member-center，最后更新：2026-11，@阿杰）
+
+      ## 架构
+      - member-job：会员批处理的 XXL-JOB 执行器，3 台 VM，systemd 服务名 member-job
+          member-job-01 / 02 / 03   10.0.4.21 ~ 23   端口 9999（执行器）
+          应用日志：/data/logs/member-job/app.log
+          执行日志：/data/applogs/xxl-job/jobhandler/<日期>/<logId>.log（只在跑这次任务的那台机器上）
+      - 调度中心：XXL-JOB 2.4.0  http://xxl-job-admin.prod.internal:8080/xxl-job-admin（控制台只开在办公网）
+          VPN 下用 jobctl（运维组封装的命令行，jobctl --help）
+      - 数据库：member-db（主）/ member-db-ro（从）库名 member；oncall 只读账号，~/.my.cnf 里配好了，直接 mysql -h member-db-ro
+      - 代扣：支付中台 → 渠道 UNIPAY 免密代扣。扣款结果以渠道为准
+
+      ## 每月 1 号 02:00 会员自动续费（jobId 37，memberAutoRenewJobHandler）
+      - 扫 member_subscription 里 auto_renew=1、next_renew_date <= 当天的订阅，逐条代扣，写 renew_order
+      - 每月 15 万条左右，6~7 分钟跑完
+
+      ## 扣款类任务的开关（2025-10 之后所有扣款任务都接了）
+      - Redis billing-redis:6379 里的 job:switch:<JobHandler 名>，值 on / off
+      - 置为 off：任务处理完当前页后正常退出（会做收尾）；下次触发时读到 off 直接跳过
+      - 白天恢复时记得改回 on
+
+      ## 退款
+      - 批量原路退款：~/scripts/batch_refund.py（调支付中台退款 API，--help 看用法，先 --dry-run）
+      - 单笔退款走客服工单，不用值班处理
+
+      ## 事故沟通
+      - 每 10~15 分钟在群里同步一次进展：incident update <消息>
+      - 涉及用户资金的事故，要给客服一个统一口径（是否已处理、多久到账、用户要不要操作）
+      - 恢复后宣布：incident resolve
+
+  - name: cat .bash_history
+    aliases: [cat ~/.bash_history]
+    output: |
+      jobctl logs 52 --limit 5
+      mysql -h member-db-ro
+      ssh member-job-03
+      tail -n 100 /data/logs/member-job/app.log
+      ~/scripts/batch_refund.py --help
+      redis-cli -h billing-redis get job:switch:pointsExpireJobHandler
+
+  - name: cat .my.cnf
+    aliases: [cat ~/.my.cnf]
+    output: |
+      [client]
+      user=oncall_ro
+      password=********
+      database=member
+      default-character-set=utf8mb4
+      （密码打了码，这是你自己上个月干的。）
+
+  - name: cat scripts/README
+    aliases: ["cat ~/scripts/README", "less scripts/README", "cat README"]
+    output: |
+      batch_refund.py   会员续费批量原路退款。按账期 + 判重列找出重复扣款，保留最早一笔，其余退款。
+                        2025-10 渠道重复回调事故之后写的（当时只有 VIP 月卡一种会员）。
+                        退款不可撤销。先 --dry-run，看明细 CSV，再真退。
+
+  - name: cat scripts/batch_refund.py
+    aliases: ["cat ~/scripts/batch_refund.py", "less ** batch_refund.py", "vim ** batch_refund.py", "head ** batch_refund.py", "cat ** batch_refund.py"]
+    output: |
+      #!/usr/bin/env python3
+      """会员续费批量原路退款（支付中台 /refund/batch，限流 300 笔/秒）"""
+      import argparse, csv, datetime, sys
+      from lib.db import member_db_ro
+      from lib.payhub import refund_batch
+      ...
+      def find_targets(period, mode, key):
+          rows = member_db_ro.query(
+              "SELECT * FROM renew_order WHERE period=%s AND status='SUCCESS' ORDER BY created_at", period)
+          if mode == "all":
+              return rows                     # 整批作废
+          seen, targets = set(), []
+          for r in rows:
+              k = tuple(r[c] for c in key)    # 按 --key 分组，每组保留第一笔（最早）
+              if k in seen:
+                  targets.append(r)
+              else:
+                  seen.add(k)
+          return targets
+      ...
+
+  - name: "*batch_refund.py **"
+    aliases: ["*batch_refund.py", "python3 *batch_refund.py **", "python *batch_refund.py **", "python3 *batch_refund.py", "*python3 *batch_refund.py **"]
+    help: 会员续费批量原路退款
+    variants:
+      - when: "contains(input, '--help') || contains(input, ' -h') || !contains(input, '--')"
+        output: |
+          usage: batch_refund.py --period YYYY-MM (--mode dedup --key COLS | --mode all) [--dry-run] [--reason TEXT]
+
+          会员续费批量原路退款（调用支付中台 /refund/batch，限流 300 笔/秒）
+
+          options:
+            --period PERIOD     账期，例如 2026-12
+            --mode {dedup,all}  dedup：按 --key 分组，每组保留最早一笔扣款成功的订单，其余退款
+                                all：账期内所有扣款成功的订单全部退款（整批作废时用）
+            --key COLS          判重的列，逗号分隔，例如 --key user_id
+            --dry-run           只统计并导出明细 CSV，不发起退款
+            --reason TEXT       退款原因，会出现在用户收到的退款通知里
+      - when: "!contains(input, '--period')"
+        output: "batch_refund.py: error: the following arguments are required: --period"
+      - when: "!contains(input, '2026-12') && !contains(input, '202612')"
+        output: "[batch_refund] 账期内没有 status=SUCCESS 的订单，什么也没做。（今晚扣的是 2026-12 账期。）"
+      - when: "!contains(input, '--mode') && !contains(input, '--key')"
+        output: "batch_refund.py: error: one of --mode dedup --key COLS / --mode all is required"
+      - when: "contains(input, 'all') && contains(input, '--dry-run')"
+        tag: refund_dry_all
+        output: |
+          [batch_refund] period=2026-12 mode=all
+          [batch_refund] 扫描 renew_order：status=SUCCESS 共 {{commas(succ_rows - refunded - wrong_ref)}} 笔
+          [batch_refund] 应退 {{commas(succ_rows - refunded - wrong_ref)}} 笔（整批作废）
+          [batch_refund] --dry-run：明细已导出 /tmp/batch_refund_20261201_{{zpad(floor((136 + minute) / 60), 2)}}{{zpad((136 + minute) % 60, 2)}}.csv，未发起退款
+      - when: contains(input, 'all')
+        tag: refund_all
+        duration: 3
+        output: |
+          [batch_refund] period=2026-12 mode=all
+          [batch_refund] 扫描 renew_order：status=SUCCESS 共 {{commas(succ_rows - refunded - wrong_ref)}} 笔
+          [batch_refund] 提交退款 {{commas(succ_rows - refunded - wrong_ref)}} 笔 ...... 300/s
+          [batch_refund] done: success={{commas(succ_rows - refunded - wrong_ref)}} fail=0
+          （进度条走完的时候，你意识到「整批作废」四个字的分量。）
+        do:
+          - set:
+              wrong_amt: "wrong_amt + max(0, round(maxp * 0.95) - wrong_ref) * 24"
+              ref_amt: dup_amt
+          - set: { wrong_ref: "max(wrong_ref, round(maxp * 0.95))", refunded: dupc }
+          - tag: refund
+          - when: growing
+            tag: refund_early
+      - when: "!contains(input, '--key')"
+        output: "batch_refund.py: error: --mode dedup requires --key"
+      - when: "contains(input, 'out_trade_no') || contains(input, 'job_log_id') || contains(input, '--key id')"
+        output: |
+          [batch_refund] period=2026-12 mode=dedup key={{contains(input, 'out_trade_no') ? 'out_trade_no' : (contains(input, 'job_log_id') ? 'job_log_id' : 'id')}}
+          [batch_refund] 扫描 renew_order：status=SUCCESS 共 {{commas(succ_rows - refunded - wrong_ref)}} 笔
+          [batch_refund] 命中重复：0 组 / 应退 0 笔
+          （按这个列分组，每一笔都独一无二。重复扣款最大的问题，恰恰是它们看起来各不相同。）
+      - when: "contains(input, 'sub_id') && contains(input, '--dry-run')"
+        tag: refund_dry
+        output: |
+          [batch_refund] period=2026-12 mode=dedup key={{contains(input, 'user_id') ? 'user_id,' : ''}}sub_id{{contains(input, 'sub_id,period') ? ',period' : ''}}
+          [batch_refund] 扫描 renew_order：status=SUCCESS 共 {{commas(succ_rows - refunded - wrong_ref)}} 笔
+          [batch_refund] 分组后多于一笔的：{{commas(dup_groups)}} 组；保留每组最早一笔，应退 {{commas(unref)}} 笔，金额 {{money(unref_amt)}}
+          [batch_refund]   VIP_MONTH   {{pad(commas(unref - round(unref * 0.0835)), 8)}} 笔
+          [batch_refund]   AUDIO_MONTH {{pad(commas(round(unref * 0.0835)), 8)}} 笔
+          [batch_refund] 已退过（refund_record 已存在）：{{commas(refunded)}} 笔，跳过
+          [batch_refund] 明细样例（/tmp/batch_refund_20261201_{{zpad(floor((136 + minute) / 60), 2)}}{{zpad((136 + minute) % 60, 2)}}.csv）：
+            user_id   sub_id   product      out_trade_no             动作
+            10288731  7152804  VIP_MONTH    RN20261201918274006600   保留
+            10288731  7152804  VIP_MONTH    RN20261201918301006600   退款
+            10288731  7251200  AUDIO_MONTH  RN20261201918274018900   保留
+          {{#if u_aud2}}
+            10288731  7251200  AUDIO_MONTH  RN20261201918301018900   退款
+          {{/if}}
+          [batch_refund] --dry-run：未发起退款
+          {{#if growing}}
+          （注意：表里还在不断写入新的重复扣款。这个数字一分钟后就不准了。）
+          {{/if}}
+      - when: "contains(input, 'sub_id')"
+        tag: refund
+        duration: 2
+        output: |
+          [batch_refund] period=2026-12 mode=dedup key={{contains(input, 'user_id') ? 'user_id,' : ''}}sub_id{{contains(input, 'sub_id,period') ? ',period' : ''}}
+          [batch_refund] 扫描 renew_order：status=SUCCESS 共 {{commas(succ_rows - refunded - wrong_ref)}} 笔
+          [batch_refund] 分组后多于一笔的：{{commas(dup_groups)}} 组；应退 {{commas(unref)}} 笔，金额 {{money(unref_amt)}}
+          [batch_refund] 已退过（refund_record 已存在）：{{commas(refunded)}} 笔，跳过
+          [batch_refund] 提交退款 {{commas(unref)}} 笔 ...... 300/s
+          [batch_refund] done: success={{commas(unref)}} fail=0
+          {{#if growing}}
+          [batch_refund] WARN 扫描期间 renew_order 有新写入（近 1 分钟 {{commas(n_run * 2100)}} 行），本次结果可能不完整
+          {{/if}}
+        do:
+          - set: { ref_amt: "ref_amt + unref_amt" }
+          - set: { refunded: dupc }
+          - when: growing
+            tag: refund_early
+      # 只按 user_id：双开用户的第二张卡被当成重复
+      - when: "contains(input, 'user_id') && contains(input, '--dry-run')"
+        tag: refund_dry_user
+        output: |
+          [batch_refund] period=2026-12 mode=dedup key=user_id
+          [batch_refund] 扫描 renew_order：status=SUCCESS 共 {{commas(succ_rows - refunded - wrong_ref)}} 笔
+          [batch_refund] 分组后多于一笔的：{{commas(dup_groups + two_both)}} 组；保留每组最早一笔，应退 {{commas(unref + max(0, two_both - wrong_ref))}} 笔，金额 {{money(unref_amt + max(0, two_both - wrong_ref) * 15)}}
+          [batch_refund]   VIP_MONTH   {{pad(commas(unref - round(unref * 0.0835)), 8)}} 笔
+          [batch_refund]   AUDIO_MONTH {{pad(commas(round(unref * 0.0835) + max(0, two_both - wrong_ref)), 8)}} 笔
+          [batch_refund] 已退过（refund_record 已存在）：{{commas(refunded + wrong_ref)}} 笔，跳过
+          [batch_refund] 明细样例（/tmp/batch_refund_20261201_{{zpad(floor((136 + minute) / 60), 2)}}{{zpad((136 + minute) % 60, 2)}}.csv）：
+            user_id   sub_id   product      out_trade_no             动作
+            10288731  7152804  VIP_MONTH    RN20261201918274006600   保留
+            10288731  7152804  VIP_MONTH    RN20261201918301006600   退款
+            10288731  7251200  AUDIO_MONTH  RN20261201918274018900   退款
+          {{#if u_aud2}}
+            10288731  7251200  AUDIO_MONTH  RN20261201918301018900   退款
+          {{/if}}
+          [batch_refund] --dry-run：未发起退款
+      - when: "contains(input, 'user_id')"
+        tag: refund_user
+        duration: 2
+        output: |
+          [batch_refund] period=2026-12 mode=dedup key=user_id
+          [batch_refund] 扫描 renew_order：status=SUCCESS 共 {{commas(succ_rows - refunded - wrong_ref)}} 笔
+          [batch_refund] 分组后多于一笔的：{{commas(dup_groups + two_both)}} 组；应退 {{commas(unref + max(0, two_both - wrong_ref))}} 笔，金额 {{money(unref_amt + max(0, two_both - wrong_ref) * 15)}}
+          [batch_refund] 提交退款 {{commas(unref + max(0, two_both - wrong_ref))}} 笔 ...... 300/s
+          [batch_refund] done: success={{commas(unref + max(0, two_both - wrong_ref))}} fail=0
+        do:
+          - set:
+              ref_amt: ref_amt + unref_amt
+              wrong_amt: "wrong_amt + max(0, two_both - wrong_ref) * 15"
+          - set: { refunded: dupc, wrong_ref: "max(wrong_ref, two_both)" }
+          - tag: refund
+          - when: growing
+            tag: refund_early
+    output: "batch_refund.py: error: --key 只支持 renew_order 的列：id, user_id, sub_id, product_code, period, out_trade_no, job_log_id"
+
+  # ---------------------------------------------- jobctl（调度中心命令行）
+  - name: jobctl
+    aliases: ["jobctl --help", "jobctl -h", "jobctl help", "man jobctl"]
+    help: 调度中心命令行（XXL-JOB）
+    output: |
+      jobctl 1.3.2 - XXL-JOB admin 命令行（运维组封装，走 admin 的 OpenAPI）
+      用法:
+        jobctl list [--group <appname>]          任务列表
+        jobctl info <jobId>                      任务配置
+        jobctl logs <jobId> [--limit N]          调度日志
+        jobctl log-detail <logId>                调度备注 + 执行备注
+        jobctl cat-log <logId>                   执行日志（从执行器远程拉取）
+        jobctl executors [<appname>]             在线执行器
+        jobctl trigger <jobId> [--param <s>]     执行一次
+        jobctl kill <logId>                      终止任务
+        jobctl start|stop <jobId>                启动 / 停止调度
+        jobctl update <jobId> [--route R] [--block B] [--timeout SEC] [--fail-retry N]
+            R: FIRST LAST ROUND RANDOM CONSISTENT_HASH LEAST_FREQUENTLY_USED LEAST_RECENTLY_USED FAILOVER BUSYOVER SHARDING_BROADCAST
+            B: SERIAL_EXECUTION DISCARD_LATER COVER_EARLY
+
+  - name: jobctl list **
+    aliases: [jobctl list]
+    output: |
+      ID   GROUP        JOB_DESC                       HANDLER                        SCHEDULE          ROUTE  STATUS
+      37   member-job   会员自动续费-月度扣款            memberAutoRenewJobHandler      0 0 2 1 * ?       ROUND  {{job_on ? 'RUNNING' : 'STOP'}}
+      38   member-job   会员续费-失败补扣                renewRetryJobHandler           0 0 10 1-3 * ?    ROUND  RUNNING
+      41   member-job   会员到期提醒短信                 expireNoticeJobHandler         0 0 20 * * ?      ROUND  RUNNING
+      52   member-job   积分过期清理                     pointsExpireJobHandler         0 30 4 * * ?      ROUND  RUNNING
+      53   member-job   优惠券过期清理                   couponExpireJobHandler         0 40 4 * * ?      ROUND  RUNNING
+
+  - name: jobctl info {id}
+    args: { id: { type: int } }
+    help: 看任务配置
+    variants:
+      - when: id != 37
+        output: "jobctl: job {{id}}: 和今晚的事没关系（{{id == 38 ? '失败补扣，1-3 号 10:00 跑' : '别的定时任务'}}）"
+    clue: config
+    output: |
+      jobId:                   37
+      jobGroup:                member-job（member-job-executor，自动注册）
+      jobDesc:                 会员自动续费-月度扣款
+      author:                  ajie
+      alarmEmail:              member-dev@acme.internal
+      scheduleType:            CRON
+      scheduleConf:            0 0 2 1 * ?
+      glueType:                BEAN
+      executorHandler:         memberAutoRenewJobHandler
+      executorParam:
+      executorRouteStrategy:   {{route == 0 ? 'ROUND' : (route == 1 ? 'FIRST' : (route == 2 ? 'LAST' : 'CONSISTENT_HASH'))}}
+      executorBlockStrategy:   {{block == 0 ? 'SERIAL_EXECUTION' : (block == 1 ? 'DISCARD_LATER' : 'COVER_EARLY')}}
+      executorTimeout:         {{tmo}}
+      executorFailRetryCount:  {{fail_retry}}
+      misfireStrategy:         DO_NOTHING
+      triggerStatus:           {{job_on ? '1（运行）' : '0（停止）'}}
+      triggerLastTime:         2026-12-01 02:00:00
+      triggerNextTime:         {{job_on ? '2027-01-01 02:00:00' : '-'}}
+      updateTime:              {{did('job_update') ? '2026-12-01 ' + clock + ':' + zpad(minute * 13 % 60, 2) + '（oncall）' : '2026-11-18 16:42:10（ajie）'}}
+
+  - name: jobctl logs {id}
+    aliases: ["jobctl logs {id} **", "jobctl log {id}", "jobctl log {id} **"]
+    args: { id: { type: int } }
+    help: 看调度日志
+    variants:
+      - when: id != 37
+        output: "jobctl: job {{id}}: 最近 5 次全部成功（handleCode=200）"
+    clue: retry
+    output: |
+      LOG_ID   TRIGGER_TIME         TYPE    EXECUTOR          TRIGGER  HANDLE_TIME          HANDLE  HANDLE_MSG
+      {{#if lid4 > 0}}
+      {{lid4}}   {{'2026-12-01 ' + hhmm(136 + st4) + ':07'}}  {{did('retry_again') && st4 >= st3 + 10 ? 'RETRY ' : 'MANUAL'}}  10.0.4.21:9999    200      {{run4 || g4 || c4 || k4 ? (st4 + 10 <= minute ? '2026-12-01 ' + hhmm(146 + st4) + ':07  502     job execute timeout' : '-                    0       -') : '-                    0       -'}}
+      {{/if}}
+      {{#if lid3 > 0}}
+      {{lid3}}   {{'2026-12-01 ' + hhmm(136 + st3) + ':12'}}  MANUAL  10.0.4.2{{h3}}:9999    200      {{g3 && p3 == 0 ? '2026-12-01 ' + hhmm(136 + st3) + ':13  200     switch off, skip' : (did('ui_kill3') ? '2026-12-01 ' + hhmm(136 + st3 + 1) + ':30  500     人为操作，主动终止' : (st3 + 10 <= minute ? '2026-12-01 ' + hhmm(146 + st3) + ':12  502     job execute timeout' : (g3 ? '2026-12-01 ' + clock + ':05  200     renew stopped by switch' : '-                    0       -')))}}
+      {{/if}}
+      918301   2026-12-01 02:10:01  RETRY   10.0.4.22:9999    200      {{did('ui_kill2') ? '2026-12-01 02:' + zpad(16 + ui2_min, 2) + ':33  500     人为操作，主动终止' : (end2 < 4 && g2 ? '2026-12-01 ' + hhmm(137 + end2) + ':05  200     renew stopped by switch: charged=' + str(round(p2 * 0.95)) : (end2 < 4 && k2 ? '-                    0       -' : (minute >= 4 ? '2026-12-01 02:20:01  502     job execute timeout' : '-                    0       -')))}}
+      918274   2026-12-01 02:00:00  CRON    10.0.4.21:9999    200      2026-12-01 02:10:00  502     job execute timeout
+      918011   2026-11-01 02:00:00  CRON    10.0.4.23:9999    200      2026-11-01 02:06:41  200     renew done: total=149822 ok=142730 fail=7092
+      917706   2026-10-01 02:00:00  CRON    10.0.4.22:9999    200      2026-10-01 07:43:19  200     renew done: total=148410 ok=141236 fail=7174
+      （918274 和 918301 都是「失败」。HANDLE_TIME 只说明调度中心什么时候不再等它了，不说明它什么时候停了。）
+
+  - name: jobctl log-detail {lid}
+    aliases: ["jobctl logdetail {lid}", "jobctl detail {lid}"]
+    args: { lid: { type: int } }
+    variants:
+      - when: lid == 918274
+        clue: retry
+        output: |
+          调度备注:
+            任务触发类型：Cron触发
+            调度机器：10.0.2.30
+            执行器-注册方式：自动注册
+            执行器-地址列表：[10.0.4.21:9999, 10.0.4.22:9999, 10.0.4.23:9999]
+            路由策略：轮询
+            阻塞处理策略：单机串行
+            任务超时时间：600
+            失败重试次数：1
+            >>>>>>>>>>>触发调度<<<<<<<<<<<
+            触发调度：address：10.0.4.21:9999  code：200
+            >>>>>>>>>>>失败重试<<<<<<<<<<<
+            触发调度：address：10.0.4.22:9999  code：200
+          执行备注:
+            job execute timeout
+      - when: lid == 918301
+        clue: retry
+        output: |
+          调度备注:
+            >>>>>>>>>>>失败重试触发<<<<<<<<<<<
+            调度机器：10.0.2.30
+            执行器-注册方式：自动注册
+            执行器-地址列表：[10.0.4.21:9999, 10.0.4.22:9999, 10.0.4.23:9999]
+            路由策略：轮询
+            阻塞处理策略：单机串行
+            任务超时时间：600
+            失败重试次数：0
+            触发调度：address：10.0.4.22:9999  code：200
+          执行备注:
+            {{did('ui_kill2') ? '人为操作，主动终止' : (end2 < 4 && g2 ? 'renew stopped by switch' : (minute >= 4 && end2 >= 4 ? 'job execute timeout' : '（运行中）'))}}
+      - when: lid == 918011
+        output: "执行备注:\n  renew done: total=149822 ok=142730 fail=7092 cost=401s"
+      - when: lid3 > 0 && lid == lid3
+        output: |
+          调度备注:
+            任务触发类型：手动触发
+            路由策略：{{route == 0 ? '轮询' : '第一个'}}
+            触发调度：address：10.0.4.2{{h3}}:9999  code：200
+          执行备注:
+            {{g3 && st3 >= minute - 1 ? 'switch off, skip' : (st3 + 10 <= minute ? 'job execute timeout' : '（运行中）')}}
+    output: "jobctl: log {{lid}} not found"
+
+  - name: jobctl cat-log {lid}
+    aliases: ["jobctl catlog {lid}", "jobctl cat-log {lid} **"]
+    args: { lid: { type: int } }
+    help: 从执行器拉执行日志
+    variants:
+      - when: "lid != 918274 && lid != 918301 && !(lid3 > 0 && lid == lid3) && !(lid4 > 0 && lid == lid4)"
+        output: "jobctl: log {{lid}} not found"
+      - when: (lid == 918274 && k1) || (lid == 918301 && k2)
+        output: "jobctl: 读取执行日志失败：执行器 10.0.4.2{{lid == 918274 ? 1 : 2}}:9999 返回 connect timed out（进程刚被你杀过，日志文件还在机器上）"
+    output: &handler_log |
+      {{#if lid == 918274}}
+      2026-12-01 02:00:00 [com.xxl.job.core.thread.JobThread#run]-[133]-[xxl-job, JobThread-37-1796061600000] <br>----------- xxl-job job execute start -----------<br>----------- Param:
+      2026-12-01 02:00:00 [com.acme.member.job.renew.MemberAutoRenewJob#execute]-[64]-[Thread-1287] [renew] period=2026-12 candidates=152380 pages=305 pageSize=500 workers=8
+      2026-12-01 02:00:00 [com.acme.member.job.renew.MemberAutoRenewJob#execute]-[66]-[Thread-1287] [renew] phase1=charge all candidates, phase2=extend subscriptions after phase1
+      2026-12-01 02:00:14 [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-1287] [renew] page 1/305 done ok=477 fail=23 avgCost=903ms
+      2026-12-01 02:00:29 [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-1287] [renew] page 2/305 done ok=474 fail=26 avgCost=911ms
+      （…… page 3 ~ 41 ……）
+      2026-12-01 02:09:46 [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-1287] [renew] page 42/305 done ok=476 fail=24 avgCost=917ms
+      2026-12-01 02:10:00 [com.xxl.job.core.thread.JobThread#run]-[179]-[xxl-job, JobThread-37-1796061600000] <br>----------- xxl-job job execute timeout
+      2026-12-01 02:10:00 [com.xxl.job.core.thread.JobThread#run]-[180]-[xxl-job, JobThread-37-1796061600000] <br>----------- java.util.concurrent.TimeoutException
+      	at java.util.concurrent.FutureTask.get(FutureTask.java:205)
+      	at com.xxl.job.core.thread.JobThread.run(JobThread.java:160)
+      2026-12-01 02:10:00 [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[124]-[Thread-1287] [renew] page 43/305 interrupted while waiting for workers, ignore and continue
+      2026-12-01 02:10:14 [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-1287] [renew] page 43/305 done ok=475 fail=25 avgCost=921ms
+      （…… page 44 ~ {{pg1 - 2}} ……）
+      {{#each j in range(pg1 - 1, pg1 + 1)}}
+      2026-12-01 {{hhmm(floor((7200 + round(j * 14.2857)) / 60))}}:{{zpad((7200 + round(j * 14.2857)) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-1287] [renew] page {{j}}/305 done ok={{475 + (j * 7) % 9}} fail={{25 - (j * 7) % 9}} avgCost={{890 + (j * 37) % 60}}ms
+      {{/each}}
+      {{#if g1}}
+      2026-12-01 {{hhmm(floor((7200 + round(pg1 * 14.2857)) / 60) + 1)}}:{{zpad((pg1 * 7) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#checkSwitch]-[88]-[Thread-1287] [renew] job:switch:memberAutoRenewJobHandler=off, stop after page {{pg1 + 1}}
+      2026-12-01 {{hhmm(floor((7200 + round(pg1 * 14.2857)) / 60) + 1)}}:{{zpad((pg1 * 7 + 9) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#extend]-[152]-[Thread-1287] [renew] phase2: extend {{commas(round(p1 * 0.95))}} subscriptions next_renew_date=2027-01-01 ... done
+      {{/if}}
+      {{#if c1}}
+      2026-12-01 03:12:34 [com.acme.member.job.renew.MemberAutoRenewJob#execute]-[97]-[Thread-1287] [renew] phase1 done: total=152380 ok={{commas(round(152380 * 0.95))}} fail={{commas(152380 - round(152380 * 0.95))}}
+      2026-12-01 03:12:51 [com.acme.member.job.renew.MemberAutoRenewJob#extend]-[152]-[Thread-1287] [renew] phase2: extend {{commas(round(152380 * 0.95))}} subscriptions next_renew_date=2027-01-01 ... done
+      {{/if}}
+      {{#if run1}}
+      （超时是 02:10:00 的事。现在是 {{clock}}，它还在一页一页地往下扣。）
+      {{/if}}
+      {{/if}}
+      {{#if lid == 918301}}
+      2026-12-01 02:10:01 [com.xxl.job.core.thread.JobThread#run]-[133]-[xxl-job, JobThread-37-1796062201000] <br>----------- xxl-job job execute start -----------<br>----------- Param:
+      2026-12-01 02:10:01 [com.acme.member.job.renew.MemberAutoRenewJob#execute]-[64]-[Thread-904] [renew] period=2026-12 candidates=152380 pages=305 pageSize=500 workers=8
+      2026-12-01 02:10:01 [com.acme.member.job.renew.MemberAutoRenewJob#execute]-[66]-[Thread-904] [renew] phase1=charge all candidates, phase2=extend subscriptions after phase1
+      2026-12-01 02:10:15 [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-904] [renew] page 1/305 done ok=476 fail=24 avgCost=914ms
+      {{#if (minute >= 4 && end2 >= 4) || did('ui_kill2')}}
+      （…… page 2 ~ {{ev2 - 1}} ……）
+      2026-12-01 02:{{did('ui_kill2') && ui2_min < 4 ? zpad(16 + ui2_min, 2) + ':33' : '20:01'}} [com.xxl.job.core.thread.JobThread#run]-[179]-[xxl-job, JobThread-37-1796062201000] <br>----------- {{did('ui_kill2') && ui2_min < 4 ? 'xxl-job job execute end(kill) -----------<br>----------- Result: 人为操作，主动终止' : 'xxl-job job execute timeout'}}
+      2026-12-01 02:{{did('ui_kill2') && ui2_min < 4 ? zpad(16 + ui2_min, 2) + ':33' : '20:01'}} [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[124]-[Thread-904] [renew] page {{ev2}}/305 interrupted while waiting for workers, ignore and continue
+      {{#if pg2 - 2 > ev2}}
+      （…… page {{ev2}} ~ {{pg2 - 2}} ……）
+      {{/if}}
+      {{else}}
+      （…… page 2 ~ {{pg2 - 2}} ……）
+      {{/if}}
+      {{#each j in range(pg2 - 1, pg2 + 1)}}
+      2026-12-01 {{hhmm(floor((7801 + round(j * 14.2857)) / 60))}}:{{zpad((7801 + round(j * 14.2857)) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-904] [renew] page {{j}}/305 done ok={{475 + (j * 5) % 9}} fail={{25 - (j * 5) % 9}} avgCost={{895 + (j * 29) % 60}}ms
+      {{/each}}
+      {{#if g2}}
+      2026-12-01 {{hhmm(floor((7801 + round(pg2 * 14.2857)) / 60) + 1)}}:{{zpad((pg2 * 7 + 3) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#checkSwitch]-[88]-[Thread-904] [renew] job:switch:memberAutoRenewJobHandler=off, stop after page {{pg2 + 1}}
+      2026-12-01 {{hhmm(floor((7801 + round(pg2 * 14.2857)) / 60) + 1)}}:{{zpad((pg2 * 7 + 12) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#extend]-[152]-[Thread-904] [renew] phase2: extend {{commas(round(p2 * 0.95))}} subscriptions next_renew_date=2027-01-01 ... done
+      {{/if}}
+      {{#if c2}}
+      2026-12-01 03:22:35 [com.acme.member.job.renew.MemberAutoRenewJob#extend]-[152]-[Thread-904] [renew] phase2: extend {{commas(round(152380 * 0.95))}} subscriptions next_renew_date=2027-01-01 ... done
+      {{/if}}
+      {{/if}}
+      {{#if lid3 > 0 && lid == lid3}}
+      2026-12-01 {{hhmm(136 + st3)}}:12 [com.xxl.job.core.thread.JobThread#run]-[133]-[xxl-job, JobThread-37-{{1796061600000 + (16 + st3) * 60000 + 12000}}] <br>----------- xxl-job job execute start -----------<br>----------- Param:
+      {{#if g3 && p3 == 0}}
+      2026-12-01 {{hhmm(136 + st3)}}:12 [com.acme.member.job.renew.MemberAutoRenewJob#checkSwitch]-[88]-[Thread-1312] [renew] job:switch:memberAutoRenewJobHandler=off, skip
+      {{else}}
+      2026-12-01 {{hhmm(136 + st3)}}:12 [com.acme.member.job.renew.MemberAutoRenewJob#execute]-[64]-[Thread-1312] [renew] period=2026-12 candidates=152380 pages=305 pageSize=500 workers=8
+      {{#each j in range(max(1, pg3 - 1), pg3 + 1)}}
+      2026-12-01 {{hhmm(floor((s3 + round(j * 14.2857)) / 60))}}:{{zpad((s3 + round(j * 14.2857)) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-1312] [renew] page {{j}}/305 done ok={{475 + (j * 3) % 9}} fail={{25 - (j * 3) % 9}} avgCost={{901 + (j * 31) % 60}}ms
+      {{/each}}
+      {{/if}}
+      {{/if}}
+      {{#if lid4 > 0 && lid == lid4}}
+      2026-12-01 {{hhmm(136 + st4)}}:07 [com.xxl.job.core.thread.JobThread#run]-[133]-[xxl-job, JobThread-37-{{1796061600000 + (16 + st4) * 60000 + 7000}}] <br>----------- xxl-job job execute start -----------<br>----------- Param:
+      {{#if g4 && p4 == 0}}
+      2026-12-01 {{hhmm(136 + st4)}}:07 [com.acme.member.job.renew.MemberAutoRenewJob#checkSwitch]-[88]-[Thread-1340] [renew] job:switch:memberAutoRenewJobHandler=off, skip
+      {{else}}
+      2026-12-01 {{hhmm(136 + st4)}}:07 [com.acme.member.job.renew.MemberAutoRenewJob#execute]-[64]-[Thread-1340] [renew] period=2026-12 candidates=152380 pages=305 pageSize=500 workers=8
+      {{#each j in range(max(1, pg4 - 1), pg4 + 1)}}
+      2026-12-01 {{hhmm(floor((s4 + round(j * 14.2857)) / 60))}}:{{zpad((s4 + round(j * 14.2857)) % 60, 2)}} [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[131]-[Thread-1340] [renew] page {{j}}/305 done ok={{475 + (j * 2) % 9}} fail={{25 - (j * 2) % 9}} avgCost={{899 + (j * 23) % 60}}ms
+      {{/each}}
+      {{/if}}
+      {{/if}}
+    do:
+      - when: lid == 918274
+        clue: orphan
+
+  - name: jobctl executors **
+    aliases: [jobctl executors]
+    output: |
+      APPNAME               TITLE          ADDRESS_LIST
+      member-job-executor   会员批处理      10.0.4.21:9999, 10.0.4.22:9999, 10.0.4.23:9999
+      （三台都在线。{{did('hard_kill') ? '被你杀过的那台，systemd 几秒后就把它拉起来了，重新注册上了。' : ''}}）
+
+  - name: jobctl kill {lid}
+    aliases: ["jobctl kill {lid} **"]
+    args: { lid: { type: int } }
+    help: 终止运行中的任务
+    variants:
+      - when: lid == 918274
+        tag: ui_kill_refused
+        output: |
+          jobctl: kill failed: code=500 msg=任务已结束，无法终止（handleCode=502）
+          （调度中心眼里，918274 在 02:10:00 就已经「结束」了。）
+      - when: lid == 918301 && (minute >= 4 || did('ui_kill2') || end2 < 4)
+        output: "jobctl: kill failed: code=500 msg=任务已结束，无法终止（handleCode={{did('ui_kill2') ? 500 : 502}}）"
+      - when: lid == 918301 && k2
+        output: "jobctl: kill failed: code=500 msg=executor 10.0.4.22:9999 connect refused"
+      - when: lid == 918301
+        tag: ui_kill
+        output: |
+          jobctl: kill 918301 ... code=200 msg=null
+          （调度中心说：已终止。）
+        do:
+          - tag: ui_kill2
+          - set: { ui2_min: minute }
+      - when: lid3 > 0 && lid == lid3 && run3 && minute < st3 + 10
+        tag: ui_kill
+        output: |
+          jobctl: kill {{lid}} ... code=200 msg=null
+          （调度中心说：已终止。）
+        do: [{ tag: ui_kill3 }]
+      - when: lid3 > 0 && lid == lid3
+        output: "jobctl: kill failed: code=500 msg=任务已结束，无法终止"
+      - when: lid4 > 0 && lid == lid4
+        tag: ui_kill
+        output: |
+          jobctl: kill {{lid}} ... code=200 msg=null
+          （调度中心说：已终止。）
+    output: "jobctl: kill failed: log {{lid}} not found"
+
+  - name: jobctl stop {id}
+    aliases: ["jobctl pause {id}"]
+    args: { id: { type: int } }
+    help: 停止调度（不再按 cron 触发）
+    variants:
+      - when: id != 37
+        output: "jobctl: job {{id}} stopped（停了一个无辜的任务。)"
+        do: [{ tag: stop_wrong }]
+    tag: job_pause
+    output: |
+      jobctl: job 37 stopped (triggerStatus=0, triggerNextTime=-)
+    do: [{ set: { job_on: false } }]
+
+  - name: jobctl start {id}
+    aliases: ["jobctl resume {id}"]
+    args: { id: { type: int } }
+    output: "jobctl: job {{id}} started (triggerNextTime={{id == 37 ? '2027-01-01 02:00:00' : '…'}})"
+    do:
+      - when: id == 37
+        set: { job_on: true }
+
+  - name: jobctl trigger {id}
+    aliases: ["jobctl trigger {id} **", "jobctl run {id}", "jobctl run {id} **"]
+    args: { id: { type: int } }
+    help: 手动执行一次
+    variants:
+      - when: id != 37
+        output: "jobctl: job {{id}} triggered（这是别的任务，凌晨三点乱点不是好习惯。）"
+      - when: lid3 == 0 && sw_off
+        tag: rerun_noop
+        output: |
+          jobctl: trigger job 37 ... code=200 msg=null
+          logId={{918390 + minute}}  address=10.0.4.2{{route == 0 ? 3 : 1}}:9999
+        do:
+          - set: { lid3: 918390 + minute, st3: minute, h3: "route == 0 ? 3 : 1", g3: true }
+      - when: lid3 == 0
+        tag: rerun
+        output: |
+          jobctl: trigger job 37 ... code=200 msg=null
+          logId={{918390 + minute}}  address=10.0.4.2{{route == 0 ? 3 : 1}}:9999
+        do:
+          - set: { lid3: 918390 + minute, st3: minute, h3: "route == 0 ? 3 : 1", run3: true }
+      - when: lid4 == 0 && sw_off
+        tag: rerun_noop
+        output: |
+          jobctl: trigger job 37 ... code=200 msg=null
+          logId={{lid3 + 31}}  address=10.0.4.21:9999
+        do:
+          - set: { lid4: lid3 + 31, st4: minute, g4: true }
+      - when: lid4 == 0
+        tag: rerun
+        output: |
+          jobctl: trigger job 37 ... code=200 msg=null
+          logId={{lid3 + 31}}  address=10.0.4.21:9999
+        do:
+          - set: { lid4: lid3 + 31, st4: minute, run4: true }
+    output: "jobctl: trigger failed: code=500 msg=请求过于频繁（你已经手动触发过两次了。）"
+
+  - name: jobctl update {id} {opts...}
+    args: { id: { type: int }, opts: {} }
+    help: 改任务配置
+    usage: "用法: jobctl update <jobId> [--route R] [--block B] [--timeout SEC] [--fail-retry N]"
+    variants:
+      - when: id != 37
+        output: "jobctl: job {{id}} updated（改了一个和今晚无关的任务。）"
+      - when: "!contains(opts, '--route') && !contains(opts, '--block') && !contains(opts, '--timeout') && !contains(opts, '--fail-retry')"
+        output: "jobctl: nothing to update. 用法: jobctl update <jobId> [--route R] [--block B] [--timeout SEC] [--fail-retry N]"
+      - when: "contains(opts, 'SHARDING_BROADCAST')"
+        output: |
+          jobctl: job 37 updated: executorRouteStrategy ROUND -> SHARDING_BROADCAST
+          （分片广播：下次触发会在三台机器上同时跑。代码里没有处理分片参数——三台会各自扣一遍全量。你赶紧又改了回去。）
+    tag: job_update
+    output: |
+      jobctl: job 37 updated
+      {{#if contains(opts, '--fail-retry')}}
+        executorFailRetryCount: {{fail_retry}} -> {{contains(opts, 'retry 0') || contains(opts, 'retry=0') ? 0 : (contains(opts, 'retry 1') || contains(opts, 'retry=1') ? 1 : (contains(opts, 'retry 2') || contains(opts, 'retry=2') ? 2 : 3))}}
+      {{/if}}
+      {{#if contains(opts, '--block')}}
+        executorBlockStrategy: {{block == 0 ? 'SERIAL_EXECUTION' : (block == 1 ? 'DISCARD_LATER' : 'COVER_EARLY')}} -> {{contains(opts, 'DISCARD') ? 'DISCARD_LATER' : (contains(opts, 'COVER') ? 'COVER_EARLY' : 'SERIAL_EXECUTION')}}
+      {{/if}}
+      {{#if contains(opts, '--route')}}
+        executorRouteStrategy: {{route == 0 ? 'ROUND' : (route == 1 ? 'FIRST' : (route == 2 ? 'LAST' : 'CONSISTENT_HASH'))}} -> {{contains(opts, 'FIRST') ? 'FIRST' : (contains(opts, 'LAST') ? 'LAST' : (contains(opts, 'HASH') ? 'CONSISTENT_HASH' : 'ROUND'))}}
+      {{/if}}
+      {{#if contains(opts, '--timeout')}}
+        executorTimeout: {{tmo}} -> {{contains(opts, 'timeout 0') || contains(opts, 'timeout=0') ? 0 : (contains(opts, '7200') ? 7200 : (contains(opts, '3600') ? 3600 : 1800))}}
+      {{/if}}
+      （只影响以后的触发。正在跑的执行用的是触发那一刻的参数。）
+    do:
+      - when: "contains(opts, 'retry 0') || contains(opts, 'retry=0')"
+        set: { fail_retry: 0 }
+        tag: fix_retry
+      - when: "contains(opts, 'retry 1') || contains(opts, 'retry=1')"
+        set: { fail_retry: 1 }
+      - when: "contains(opts, 'retry 2') || contains(opts, 'retry=2')"
+        set: { fail_retry: 2 }
+      - when: "contains(opts, '--block')"
+        set: { block: "contains(opts, 'DISCARD') ? 1 : (contains(opts, 'COVER') ? 2 : 0)" }
+        tag: fix_block
+      - when: "contains(opts, '--route')"
+        set: { route: "contains(opts, 'FIRST') ? 1 : (contains(opts, 'LAST') ? 2 : (contains(opts, 'HASH') ? 3 : 0))" }
+      - when: "contains(opts, '--timeout')"
+        set: { tmo: "contains(opts, 'timeout 0') || contains(opts, 'timeout=0') ? 0 : (contains(opts, '7200') ? 7200 : (contains(opts, '3600') ? 3600 : 1800))" }
+
+  - name: jobctl **
+    output: "jobctl: unknown command. 试试 jobctl --help"
+
+  - name: curl ** *xxl-job-admin* **
+    aliases: ["curl *xxl-job-admin*"]
+    output: |
+      <html><head><title>302 Found</title></head><body><center><h1>302 Found</h1></center>
+      <hr><center>nginx</center></body></html>
+      （跳到了登录页。admin 的 Cookie 登录你在终端里搞不定，所以运维组才封装了 jobctl。）
+
+  # ---------------------------------------------- 连接
+  - name: ssh member-job-0{n}
+    aliases: ["ssh *@member-job-0{n}", "ssh ** member-job-0{n}", "ssh 10.0.4.2{n}", "ssh *@10.0.4.2{n}"]
+    args: { n: { type: int } }
+    help: 登录执行器
+    variants:
+      - when: n < 1 || n > 3
+        output: "ssh: Could not resolve hostname member-job-0{{n}}: Name or service not known"
+    enter: exec
+    output: "Last login: {{n == 3 ? 'Mon Nov 23 14:02:51 2026' : 'Wed Nov 18 16:55:20 2026'}} from jump-01"
+    do: [{ set: { cur: n } }]
+
+  - name: ssh member-db**
+    aliases: ["ssh *@member-db**", "ssh xxl-job-admin**", "ssh billing-redis**"]
+    output: "oncall@{{contains(input, 'xxl') ? 'xxl-job-admin' : (contains(input, 'redis') ? 'billing-redis' : 'member-db')}}: Permission denied (publickey).（那台机器值班账号上不去，用客户端连。）"
+
+  - name: ssh {host}
+    args: { host: {} }
+    output: "ssh: Could not resolve hostname {{host}}: Name or service not known"
+
+  - name: mysql **
+    aliases: [mysql]
+    help: 连会员库（从库，只读）
+    variants:
+      - when: "contains(input, ' -e ') || contains(input, '--execute')"
+        output: "（-e 后面那一长串引号你转义了三次都没对上。还是进交互式客户端查吧：mysql -h member-db-ro）"
+      - when: "contains(input, 'member-db') && !contains(input, '-ro') && !contains(input, '10.0.3.12')"
+        output: "ERROR 1045 (28000): Access denied for user 'oncall_ro'@'10.0.1.12' (using password: YES)（只读账号只开在从库 member-db-ro 上。）"
+    enter: mysql
+    output: |
+      Welcome to the MySQL monitor.  Commands end with ; or \g.
+      Your MySQL connection id is {{4471800 + minute * 13}}
+      Server version: 8.0.35 MySQL Community Server - GPL
+
+      Copyright (c) 2000, 2023, Oracle and/or its affiliates.
+
+      Type 'help;' or '\h' for help. Type '\c' to clear the current input statement.
+
+  - name: redis-cli -h billing-redis
+    aliases: ["redis-cli -h billing-redis.prod.internal", "redis-cli -h 10.0.5.11", "redis-cli -h billing-redis -p 6379", "redis-cli -h billing-redis.prod.internal -p 6379", "redis-cli -h 10.0.5.11 -p 6379"]
+    help: 连 billing-redis
+    enter: redis
+    output: ""
+
+  - name: redis-cli -h billing-redis {cmd...}
+    aliases: ["redis-cli -h billing-redis.prod.internal {cmd...}", "redis-cli -h 10.0.5.11 {cmd...}", "redis-cli -h billing-redis -p 6379 {cmd...}", "redis-cli -h billing-redis.prod.internal -p 6379 {cmd...}", "redis-cli -h 10.0.5.11 -p 6379 {cmd...}"]
+    args: { cmd: {} }
+    variants:
+      - when: "contains(lower(cmd), 'get ') && lower(cmd) == 'get job:switch:memberautorenewjobhandler'"
+        clue: switch
+        output: "\"{{sw_off ? 'off' : 'on'}}\""
+      - when: "contains(lower(cmd), 'get ') && contains(lower(cmd), 'job:switch:')"
+        output: "\"on\""
+      - when: "contains(lower(cmd), 'set ') && contains(lower(cmd), 'job:switch:memberautorenewjobhandler ') && contains(lower(cmd), ' off')"
+        tag: switch_off
+        output: OK
+        do: [{ set: { sw_off: true } }]
+      - when: "contains(lower(cmd), 'set ') && contains(lower(cmd), 'job:switch:memberautorenewjobhandler ')"
+        tag: switch_other
+        output: OK
+        do: [{ set: { sw_off: false } }]
+      - when: "contains(lower(cmd), 'set ') && contains(lower(cmd), 'job:switch:')"
+        tag: switch_wrong
+        output: OK
+      - when: "contains(lower(cmd), 'keys') && contains(lower(cmd), 'switch')"
+        clue: switch
+        output: |
+          1) "job:switch:memberAutoRenewJobHandler"
+          2) "job:switch:renewRetryJobHandler"
+          3) "job:switch:pointsExpireJobHandler"
+          4) "job:switch:couponExpireJobHandler"
+      - when: "contains(lower(cmd), 'ping')"
+        output: PONG
+      - when: "contains(lower(cmd), 'get ')"
+        output: "(nil)"
+    output: "（单条命令这样敲有点别扭，进交互模式吧：redis-cli -h billing-redis）"
+
+  - name: redis-cli **
+    aliases: [redis-cli]
+    output: "Could not connect to Redis at 127.0.0.1:6379: Connection refused（本机没有 Redis。runbook 里写的是 billing-redis。）"
+
+  - name: ping {h}
+    aliases: ["ping ** {h}"]
+    args: { h: {} }
+    output: |
+      PING {{h}}: 56 data bytes
+      64 bytes from {{h}}: icmp_seq=0 ttl=63 time=0.4 ms
+      64 bytes from {{h}}: icmp_seq=1 ttl=63 time=0.3 ms
+      ^C
+      （通的。）
+
+  # ======================================================== Redis（billing-redis）
+  - name: get {key}
+    context: redis
+    args: { key: {} }
+    variants:
+      - when: "lower(key) == 'job:switch:memberautorenewjobhandler'"
+        clue: switch
+        output: "\"{{sw_off ? 'off' : 'on'}}\""
+      - when: "contains(key, 'job:switch:')"
+        output: "\"on\""
+    output: "(nil)"
+
+  - name: set {key} {val}
+    context: redis
+    args: { key: {}, val: {} }
+    variants:
+      - when: "lower(key) == 'job:switch:memberautorenewjobhandler' && lower(val) == 'off'"
+        tag: switch_off
+        output: OK
+        do: [{ set: { sw_off: true } }]
+      - when: "lower(key) == 'job:switch:memberautorenewjobhandler'"
+        tag: switch_other
+        output: OK
+        do: [{ set: { sw_off: false } }]
+      - when: "contains(key, 'job:switch:')"
+        tag: switch_wrong
+        output: OK
+    output: OK
+
+  - name: set {key} {val} **
+    context: redis
+    args: { key: {}, val: {} }
+    variants:
+      - when: "lower(key) == 'job:switch:memberautorenewjobhandler' && contains(lower(val), 'off')"
+        tag: switch_off
+        output: OK
+        do: [{ set: { sw_off: true } }]
+    output: OK
+
+  - name: scan **
+    context: redis
+    clue: switch
+    output: |
+      1) "0"
+      2) 1) "job:switch:memberAutoRenewJobHandler"
+         2) "job:switch:renewRetryJobHandler"
+         3) "job:switch:pointsExpireJobHandler"
+         4) "job:switch:couponExpireJobHandler"
+
+  - name: keys **
+    context: redis
+    clue: switch
+    variants:
+      - when: "!contains(input, 'switch') && !contains(input, 'job')"
+        output: "（这台 Redis 里有 41 万个 key，KEYS * 会把它卡住好几秒。你及时按下了 Ctrl-C。）"
+    output: |
+      1) "job:switch:memberAutoRenewJobHandler"
+      2) "job:switch:renewRetryJobHandler"
+      3) "job:switch:pointsExpireJobHandler"
+      4) "job:switch:couponExpireJobHandler"
+
+  - name: del {key}
+    context: redis
+    args: { key: {} }
+    variants:
+      - when: "lower(key) == 'job:switch:memberautorenewjobhandler'"
+        output: |
+          (integer) 1
+          （开关的 key 没了。代码里取不到时的缺省值是 on。）
+        do: [{ set: { sw_off: false } }]
+    output: "(integer) 0"
+
+  - name: ttl {key}
+    context: redis
+    args: { key: {} }
+    output: "(integer) -1"
+
+  - name: type {key}
+    context: redis
+    args: { key: {} }
+    output: "{{contains(key, 'job:switch') ? 'string' : 'none'}}"
+
+  - name: ping
+    context: redis
+    output: PONG
+
+  - name: info **
+    aliases: [info]
+    context: redis
+    output: |
+      # Server
+      redis_version:6.2.14
+      redis_mode:standalone
+      uptime_in_days:212
+      # Clients
+      connected_clients:87
+      # Memory
+      used_memory_human:1.92G
+      maxmemory_human:4.00G
+      # Keyspace
+      db0:keys=413920,expires=398114,avg_ttl=50211743
+      （Redis 很健康。今晚的问题不在它身上。）
+
+  - name: help
+    context: redis
+    output: |
+      redis-cli 6.2.14
+      To get help about Redis commands type:
+            "help @<group>" to get a list of commands in <group>
+            "help <command>" for help on <command>
+
+  - name: "**"
+    context: redis
+    output: "(error) ERR unknown command `{{input}}`, with args beginning with: "
+
+  # ======================================================== MySQL（member-db-ro / member）
+  - name: help
+    context: mysql
+    output: |
+      For information about MySQL products and services, visit:
+         http://www.mysql.com/
+      List of all MySQL commands:
+      ?         (\?) Synonym for `help'.
+      exit      (\q) Exit mysql. Same as quit.
+      use       (\u) Use another database. Takes database name as argument.
+
+  - name: show databases
+    context: mysql
+    output: |
+      +--------------------+
+      | Database           |
+      +--------------------+
+      | information_schema |
+      | member             |
+      | performance_schema |
+      +--------------------+
+      3 rows in set (0.00 sec)
+
+  - name: use {db}
+    context: mysql
+    args: { db: {} }
+    variants:
+      - when: lower(db) != 'member'
+        output: "ERROR 1044 (42000): Access denied for user 'oncall_ro'@'%' to database '{{db}}'"
+    output: "Database changed"
+
+  - name: show tables
+    context: mysql
+    output: |
+      +------------------------+
+      | Tables_in_member       |
+      +------------------------+
+      | member_product         |
+      | member_subscription    |
+      | member_user            |
+      | refund_record          |
+      | renew_order            |
+      | sign_agreement         |
+      +------------------------+
+      6 rows in set (0.00 sec)
+
+  - name: show processlist
+    aliases: [show full processlist]
+    context: mysql
+    output: |
+      +---------+-------------+------------------+--------+---------+------+----------------------------------+------------------+
+      | Id      | User        | Host             | db     | Command | Time | State                            | Info             |
+      +---------+-------------+------------------+--------+---------+------+----------------------------------+------------------+
+      |      11 | system user |                  | NULL   | Connect | 9312 | Waiting for source to send event | NULL             |
+      |      12 | system user |                  | member | Query   |    0 | Applying batch of row changes    | NULL             |
+      | {{4471800 + minute * 13}} | oncall_ro   | 10.0.1.12:51122  | member | Query   |    0 | init                             | show processlist |
+      +---------+-------------+------------------+--------+---------+------+----------------------------------+------------------+
+      3 rows in set (0.00 sec)
+      （这是从库，写入都是复制过来的。扣款任务连的是主库。）
+
+  - name: desc renew_order
+    aliases: [describe renew_order, show columns from renew_order]
+    context: mysql
+    output: |
+      +-----------------+---------------+------+-----+-------------------+-------------------+
+      | Field           | Type          | Null | Key | Default           | Extra             |
+      +-----------------+---------------+------+-----+-------------------+-------------------+
+      | id              | bigint        | NO   | PRI | NULL              | auto_increment    |
+      | user_id         | bigint        | NO   | MUL | NULL              |                   |
+      | sub_id          | bigint        | NO   | MUL | NULL              |                   |
+      | product_code    | varchar(32)   | NO   |     | NULL              |                   |
+      | period          | char(7)       | NO   |     | NULL              |                   |
+      | amount          | decimal(10,2) | NO   |     | NULL              |                   |
+      | out_trade_no    | varchar(32)   | NO   | UNI | NULL              |                   |
+      | job_log_id      | bigint        | YES  |     | NULL              |                   |
+      | executor        | varchar(32)   | YES  |     | NULL              |                   |
+      | status          | varchar(16)   | NO   |     | NULL              |                   |
+      | created_at      | datetime      | NO   |     | CURRENT_TIMESTAMP | DEFAULT_GENERATED |
+      +-----------------+---------------+------+-----+-------------------+-------------------+
+      11 rows in set (0.00 sec)
+
+  - name: show create table renew_order
+    context: mysql
+    clue: nouk
+    output: |
+      *************************** 1. row ***************************
+             Table: renew_order
+      Create Table: CREATE TABLE `renew_order` (
+        `id` bigint NOT NULL AUTO_INCREMENT,
+        `user_id` bigint NOT NULL,
+        `sub_id` bigint NOT NULL,
+        `product_code` varchar(32) NOT NULL,
+        `period` char(7) NOT NULL COMMENT '账期 yyyy-MM',
+        `amount` decimal(10,2) NOT NULL,
+        `out_trade_no` varchar(32) NOT NULL COMMENT '商户订单号 RN+日期+调度logId+序号',
+        `job_log_id` bigint DEFAULT NULL,
+        `executor` varchar(32) DEFAULT NULL,
+        `status` varchar(16) NOT NULL COMMENT 'PAYING/SUCCESS/FAIL/REFUNDED',
+        `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (`id`),
+        UNIQUE KEY `uk_out_trade_no` (`out_trade_no`),
+        KEY `idx_user_period` (`user_id`,`period`),
+        KEY `idx_sub_period` (`sub_id`,`period`)
+      ) ENGINE=InnoDB AUTO_INCREMENT={{51880000 + sump + 1}} DEFAULT CHARSET=utf8mb4
+      1 row in set (0.00 sec)
+
+  - name: desc member_subscription
+    aliases: [describe member_subscription, show create table member_subscription, show columns from member_subscription]
+    context: mysql
+    output: |
+      +-----------------+--------------+------+-----+---------+----------------+
+      | Field           | Type         | Null | Key | Default | Extra          |
+      +-----------------+--------------+------+-----+---------+----------------+
+      | id              | bigint       | NO   | PRI | NULL    | auto_increment |
+      | user_id         | bigint       | NO   | MUL | NULL    |                |
+      | product_code    | varchar(32)  | NO   |     | NULL    |                |
+      | status          | varchar(16)  | NO   |     | NULL    |                |
+      | auto_renew      | tinyint      | NO   |     | 1       |                |
+      | next_renew_date | date         | NO   | MUL | NULL    |                |
+      | agreement_no    | varchar(64)  | YES  |     | NULL    |                |
+      +-----------------+--------------+------+-----+---------+----------------+
+      7 rows in set (0.00 sec)
+
+  - name: desc {t}
+    aliases: ["describe {t}"]
+    context: mysql
+    args: { t: {} }
+    output: "（{{t}} 是张和今晚无关的表。）"
+
+  - name: select now()
+    aliases: [select now(), "select sysdate()"]
+    context: mysql
+    output: |
+      +---------------------+
+      | now()               |
+      +---------------------+
+      | 2026-12-01 {{clock}}:{{zpad(10 + (minute * 7) % 50, 2)}} |
+      +---------------------+
+      1 row in set (0.00 sec)
+
+  # ---- 写操作
+  - name: update **
+    aliases: ["delete **", "insert **", "replace **", "truncate **", "alter **", "drop **"]
+    context: mysql
+    output: "ERROR 1290 (HY000): The MySQL server is running with the --super-read-only option so it cannot execute this statement"
+
+  # ---- 嵌套查询：SELECT COUNT(*) FROM (SELECT ... GROUP BY ... HAVING ...) t
+  - name: select ** from (select **
+    context: mysql
+    variants:
+      - when: "contains(input, 'member_subscription')"
+        clue: twosub
+        output: |
+          +----------+
+          | COUNT(*) |
+          +----------+
+          |    12725 |
+          +----------+
+          1 row in set (0.84 sec)
+      - when: "!contains(input, 'renew_order') || !contains(input, 'having')"
+        output: "ERROR 1248 (42000): Every derived table must have its own alias"
+      - when: "contains(input, 'sub_id') || contains(input, 'product_code')"
+        clue: dup
+        output: |
+          +----------+{{contains(input, 'sum(') ? '--------------+' : ''}}
+          | COUNT(*) |{{contains(input, 'sum(') ? ' SUM(extra)   |' : ''}}
+          +----------+{{contains(input, 'sum(') ? '--------------+' : ''}}
+          | {{pad(str(dup_groups), 8)}} |{{contains(input, 'sum(') ? ' ' + pad(str(dupc), 12) + ' |' : ''}}
+          +----------+{{contains(input, 'sum(') ? '--------------+' : ''}}
+          1 row in set ({{fixed(0.6 + sump / 200000, 2)}} sec)
+      - when: "contains(input, 'user_id')"
+        clue: dup
+        output: |
+          +----------+{{contains(input, 'sum(') ? '--------------+' : ''}}
+          | COUNT(*) |{{contains(input, 'sum(') ? ' SUM(extra)   |' : ''}}
+          +----------+{{contains(input, 'sum(') ? '--------------+' : ''}}
+          | {{pad(str(dup_groups + two_both), 8)}} |{{contains(input, 'sum(') ? ' ' + pad(str(dupc + two_both), 12) + ' |' : ''}}
+          +----------+{{contains(input, 'sum(') ? '--------------+' : ''}}
+          1 row in set ({{fixed(0.6 + sump / 200000, 2)}} sec)
+    output: "ERROR 1054 (42S22): Unknown column in 'group statement'"
+
+  # ---- 按某些列分组找重复
+  - name: select ** from renew_order ** group by ** having **
+    context: mysql
+    variants:
+      - when: "contains(input, 'sub_id') || contains(input, 'product_code')"
+        clue: dup
+        output: |
+          +----------+---------+--------------+----------+
+          | user_id  | sub_id  | product_code | COUNT(*) |
+          +----------+---------+--------------+----------+
+          | 10000611 | 7100016 | VIP_MONTH    |        {{p3 + p4 > 16 ? 3 : 2}} |
+          | 13820477 | 7100024 | VIP_MONTH    |        {{p3 + p4 > 24 ? 3 : 2}} |
+          | 17640343 | 7100037 | AUDIO_MONTH  |        {{p3 + p4 > 37 ? 3 : 2}} |
+          | 11460209 | 7100041 | VIP_MONTH    |        {{p3 + p4 > 41 ? 3 : 2}} |
+          | 15280075 | 7100053 | VIP_MONTH    |        {{p3 + p4 > 53 ? 3 : 2}} |
+          | ...      |         |              |          |
+          +----------+---------+--------------+----------+
+          {{contains(input, 'limit') ? '10' : commas(dup_groups)}} rows in set ({{fixed(0.7 + sump / 200000, 2)}} sec)
+          （只贴了前几行。）
+      - when: "contains(input, 'user_id')"
+        clue: dup
+        output: |
+          +----------+----------+
+          | user_id  | COUNT(*) |
+          +----------+----------+
+          | 10000611 |        {{p3 + p4 > 16 ? 3 : 2}} |
+          | 10003822 |        2 |
+          | 13820477 |        {{p3 + p4 > 24 ? 3 : 2}} |
+          | 17640343 |        {{p3 + p4 > 37 ? 3 : 2}} |
+          | 10288731 |        {{2 + (u_vip2 ? 1 : 0) + (u_aud2 ? 1 : 0) + (u_vip3 ? 1 : 0) + (u_aud3 ? 1 : 0)}} |
+          | ...      |          |
+          +----------+----------+
+          {{contains(input, 'limit') ? '10' : commas(dup_groups + two_both)}} rows in set ({{fixed(0.7 + sump / 200000, 2)}} sec)
+          （只贴了前几行。）
+    output: |
+      +--------+----------+
+      | key    | COUNT(*) |
+      +--------+----------+
+      （按这一列分组，每组都只有一行。）
+      Empty set ({{fixed(0.6 + sump / 200000, 2)}} sec)
+
+  - name: select ** from member_subscription ** group by user_id ** having **
+    context: mysql
+    clue: twosub
+    output: |
+      +----------+----------+
+      | user_id  | COUNT(*) |
+      +----------+----------+
+      | 10003822 |        2 |
+      | 10011970 |        2 |
+      | 10288731 |        2 |
+      | 10307415 |        2 |
+      | ...      |          |
+      +----------+----------+
+      12,725 rows in set (0.91 sec)
+      （一个人两条订阅：VIP_MONTH + AUDIO_MONTH，都开了自动续费。）
+
+  - name: select ** from member_subscription ** group by product_code**
+    aliases: ["select ** from member_subscription ** group by ** product_code**"]
+    context: mysql
+    clue: twosub
+    output: |
+      +--------------+----------+
+      | product_code | COUNT(*) |
+      +--------------+----------+
+      | AUDIO_MONTH  |    12725 |
+      | VIP_MONTH    |   139655 |
+      +--------------+----------+
+      2 rows in set (0.62 sec)
+      （这是今晚到期、开了自动续费的订阅：一共 152,380 条，而人只有 139,655 个。）
+
+  - name: select ** from renew_order ** group by *status* **
+    aliases: ["select ** from renew_order ** group by ** status**"]
+    context: mysql
+    output: |
+      +----------+----------+
+      | status   | COUNT(*) |
+      +----------+----------+
+      | FAIL     | {{pad(str(fail_rows), 8)}} |
+      | PAYING   | {{pad(str(paying), 8)}} |
+      | REFUNDED | {{pad(str(refunded + wrong_ref), 8)}} |
+      | SUCCESS  | {{pad(str(succ_rows - refunded - wrong_ref), 8)}} |
+      +----------+----------+
+      4 rows in set (0.31 sec)
+      {{#if orphan > 0}}
+      （PAYING 里有 {{orphan}} 笔是 JVM 被杀时还在路上的：请求发出去了，结果再也没写回来。）
+      {{/if}}
+
+  - name: select ** from renew_order ** group by *job_log_id* **
+    aliases: ["select ** from renew_order ** group by *executor* **", "select ** from renew_order ** group by ** job_log_id**"]
+    context: mysql
+    clue: dup
+    output: |
+      +------------+---------------+----------+---------------------+---------------------+
+      | job_log_id | executor      | COUNT(*) | MIN(created_at)     | MAX(created_at)     |
+      +------------+---------------+----------+---------------------+---------------------+
+      |     918274 | member-job-01 | {{pad(str(p1), 8)}} | 2026-12-01 02:00:00 | 2026-12-01 {{hhmm(floor((7200 + round(p1 / 2100 * 60)) / 60))}}:{{zpad((7200 + round(p1 / 2100 * 60)) % 60, 2)}} |
+      |     918301 | member-job-02 | {{pad(str(p2), 8)}} | 2026-12-01 02:10:01 | 2026-12-01 {{hhmm(floor((7801 + round(p2 / 2100 * 60)) / 60))}}:{{zpad((7801 + round(p2 / 2100 * 60)) % 60, 2)}} |
+      {{#if p3 > 0}}
+      |     {{lid3}} | member-job-0{{h3}} | {{pad(str(p3), 8)}} | 2026-12-01 {{hhmm(136 + st3)}}:12 | 2026-12-01 {{hhmm(floor((s3 + round(p3 / 2100 * 60)) / 60))}}:{{zpad((s3 + round(p3 / 2100 * 60)) % 60, 2)}} |
+      {{/if}}
+      {{#if p4 > 0}}
+      |     {{lid4}} | member-job-01 | {{pad(str(p4), 8)}} | 2026-12-01 {{hhmm(136 + st4)}}:07 | 2026-12-01 {{hhmm(floor((s4 + round(p4 / 2100 * 60)) / 60))}}:{{zpad((s4 + round(p4 / 2100 * 60)) % 60, 2)}} |
+      {{/if}}
+      +------------+---------------+----------+---------------------+---------------------+
+      {{2 + (p3 > 0 ? 1 : 0) + (p4 > 0 ? 1 : 0)}} rows in set (0.44 sec)
+      （两个调度 logId、两台机器，同一个账期。）
+
+  - name: select ** from renew_order ** group by *product_code* **
+    context: mysql
+    output: |
+      +--------------+----------+
+      | product_code | COUNT(*) |
+      +--------------+----------+
+      | AUDIO_MONTH  | {{pad(str(round(sump * 0.0835)), 8)}} |
+      | VIP_MONTH    | {{pad(str(sump - round(sump * 0.0835)), 8)}} |
+      +--------------+----------+
+      2 rows in set (0.29 sec)
+
+  # ---- 客服报的那个用户
+  - name: select ** from renew_order ** 10288731**
+    context: mysql
+    clue: twosub
+    output: |
+      +----------+----------+---------+--------------+---------+--------+------------------------+------------+----------+---------------------+
+      | id       | user_id  | sub_id  | product_code | period  | amount | out_trade_no           | job_log_id | status   | created_at          |
+      +----------+----------+---------+--------------+---------+--------+------------------------+------------+----------+---------------------+
+      | 51886601 | 10288731 | 7152804 | VIP_MONTH    | 2026-12 |  25.00 | RN20261201918274006600 |     918274 | {{padr(did('refund_all') ? 'REFUNDED' : 'SUCCESS', 8)}} | 2026-12-01 02:03:09 |
+      | 51898902 | 10288731 | 7251200 | AUDIO_MONTH  | 2026-12 |  15.00 | RN20261201918274018900 |     918274 | {{padr(did('refund_all') || did('refund_user') ? 'REFUNDED' : 'SUCCESS', 8)}} | 2026-12-01 02:09:00 |
+      | 51907133 | 10288731 | 7152804 | VIP_MONTH    | 2026-12 |  25.00 | RN20261201918301006600 |     918301 | {{padr(did('refund') ? 'REFUNDED' : 'SUCCESS', 8)}} | 2026-12-01 02:13:10 |
+      {{#if u_aud2}}
+      | 51919431 | 10288731 | 7251200 | AUDIO_MONTH  | 2026-12 |  15.00 | RN20261201918301018900 |     918301 | {{padr(did('refund') && refunded >= 12000 ? 'REFUNDED' : 'SUCCESS', 8)}} | 2026-12-01 02:19:01 |
+      {{/if}}
+      {{#if u_vip3}}
+      | {{51880000 + sump - p3 + 6600}} | 10288731 | 7152804 | VIP_MONTH    | 2026-12 |  25.00 | RN20261201{{lid3}}006600 |     {{lid3}} | SUCCESS  | 2026-12-01 {{hhmm(floor((s3 + 189) / 60))}}:{{zpad((s3 + 189) % 60, 2)}} |
+      {{/if}}
+      +----------+----------+---------+--------------+---------+--------+------------------------+------------+----------+---------------------+
+      {{3 + (u_aud2 ? 1 : 0) + (u_vip3 ? 1 : 0)}} rows in set (0.00 sec)
+
+  - name: select ** from member_subscription ** 10288731**
+    context: mysql
+    clue: twosub
+    output: |
+      +---------+----------+--------------+--------+------------+-----------------+
+      | id      | user_id  | product_code | status | auto_renew | next_renew_date |
+      +---------+----------+--------------+--------+------------+-----------------+
+      | 7152804 | 10288731 | VIP_MONTH    | ACTIVE |          1 | {{maxdone >= 6600 ? '2027-01-01' : '2026-12-01'}}      |
+      | 7251200 | 10288731 | AUDIO_MONTH  | ACTIVE |          1 | {{maxdone >= 18900 ? '2027-01-01' : '2026-12-01'}}      |
+      +---------+----------+--------------+--------+------------+-----------------+
+      2 rows in set (0.00 sec)
+
+  # ---- 到期的订阅还剩多少
+  - name: select count(*) from member_subscription **
+    aliases: ["select count(1) from member_subscription **", "select count(id) from member_subscription **"]
+    context: mysql
+    variants:
+      - when: "contains(input, 'next_renew_date')"
+        clue: phase2
+        output: |
+          +----------+
+          | {{(contains(input, 'COUNT') ? 'COUNT' : contains(input, 'Count') ? 'Count' : 'count') + (contains(input, '(1)') ? '(1)' : '(*)')}} |
+          +----------+
+          | {{pad(str(due_left), 8)}} |
+          +----------+
+          1 row in set (0.18 sec)
+          {{#if maxdone == 0}}
+          （next_renew_date 还是今天的，一条都没被续上——不管被扣了几次。）
+          {{/if}}
+    output: |
+      +----------+
+      | {{(contains(input, 'COUNT') ? 'COUNT' : contains(input, 'Count') ? 'Count' : 'count') + (contains(input, '(1)') ? '(1)' : '(*)')}} |
+      +----------+
+      |  1284907 |
+      +----------+
+      1 row in set (0.40 sec)
+
+  - name: select count(*) from renew_order **
+    aliases: ["select count(1) from renew_order **", "select count(id) from renew_order **", "select count(*) from renew_order", "select count(distinct ** from renew_order **"]
+    context: mysql
+    variants:
+      - when: "contains(input, 'distinct') && contains(input, 'sub_id')"
+        output: |
+          +------------------------+
+          | count(distinct sub_id) |
+          +------------------------+
+          | {{pad(str(maxp), 22)}} |
+          +------------------------+
+          1 row in set (0.51 sec)
+          （订阅只有 {{commas(maxp)}} 条，订单却有 {{commas(sump)}} 行。）
+      - when: "contains(input, 'distinct') && contains(input, 'user_id')"
+        output: |
+          +-------------------------+
+          | count(distinct user_id) |
+          +-------------------------+
+          | {{pad(str(round(maxp * 0.9165)), 23)}} |
+          +-------------------------+
+          1 row in set (0.47 sec)
+      - when: "contains(input, 'success')"
+        output: |
+          +----------+
+          | {{(contains(input, 'COUNT') ? 'COUNT' : contains(input, 'Count') ? 'Count' : 'count') + (contains(input, '(1)') ? '(1)' : '(*)')}} |
+          +----------+
+          | {{pad(str(succ_rows - refunded - wrong_ref), 8)}} |
+          +----------+
+          1 row in set (0.22 sec)
+    output: |
+      +----------+
+      | {{(contains(input, 'COUNT') ? 'COUNT' : contains(input, 'Count') ? 'Count' : 'count') + (contains(input, '(1)') ? '(1)' : '(*)')}} |
+      +----------+
+      | {{pad(str(sump), 8)}} |
+      +----------+
+      1 row in set (0.20 sec)
+      （上个月整个账期是 149,822 行。名单一共 152,380 条订阅。）
+
+  - name: select ** from renew_order ** order by **
+    aliases: ["select ** from renew_order ** limit **", "select * from renew_order"]
+    context: mysql
+    clue: dup
+    output: |
+      +----------+----------+---------+--------------+---------+--------+------------------------+------------+----------+---------------------+
+      | id       | user_id  | sub_id  | product_code | period  | amount | out_trade_no           | job_log_id | status   | created_at          |
+      +----------+----------+---------+--------------+---------+--------+------------------------+------------+----------+---------------------+
+      {{#each j in range(0, 3)}}
+      | {{51880000 + sump - j * 2}} | {{10000000 + ((p1 - j) * 7477) % 8999989}} | {{7100000 + (p1 - j) * 8 + ((p1 - j) * 3) % 7}} | {{(p1 - j) % 12 == 5 ? 'AUDIO_MONTH' : 'VIP_MONTH  '}}  | 2026-12 |  {{(p1 - j) % 12 == 5 ? '15.00' : '25.00'}} | RN20261201918274{{zpad(p1 - j, 6)}} |     918274 | {{run1 && j == 0 ? 'PAYING  ' : 'SUCCESS '}} | 2026-12-01 {{hhmm(floor((7200 + round((p1 - j) / 2100 * 60)) / 60))}}:{{zpad((7200 + round((p1 - j) / 2100 * 60)) % 60, 2)}} |
+      | {{51880000 + sump - j * 2 - 1}} | {{10000000 + ((p2 - j) * 7477) % 8999989}} | {{7100000 + (p2 - j) * 8 + ((p2 - j) * 3) % 7}} | {{(p2 - j) % 12 == 5 ? 'AUDIO_MONTH' : 'VIP_MONTH  '}}  | 2026-12 |  {{(p2 - j) % 12 == 5 ? '15.00' : '25.00'}} | RN20261201918301{{zpad(p2 - j, 6)}} |     918301 | {{run2 && j == 0 ? 'PAYING  ' : 'SUCCESS '}} | 2026-12-01 {{hhmm(floor((7801 + round((p2 - j) / 2100 * 60)) / 60))}}:{{zpad((7801 + round((p2 - j) / 2100 * 60)) % 60, 2)}} |
+      {{/each}}
+      +----------+----------+---------+--------------+---------+--------+------------------------+------------+----------+---------------------+
+      6 rows in set (0.01 sec)
+      （两个 job_log_id 交替写入。918301 扣的这几个 sub_id，往前翻十分钟，918274 也扣过。）
+
+  - name: select ** from refund_record **
+    aliases: ["select count(*) from refund_record **"]
+    context: mysql
+    output: |
+      +----------+
+      | {{(contains(input, 'COUNT') ? 'COUNT' : contains(input, 'Count') ? 'Count' : 'count') + (contains(input, '(1)') ? '(1)' : '(*)')}} |
+      +----------+
+      | {{pad(str(refunded + wrong_ref), 8)}} |
+      +----------+
+      1 row in set (0.02 sec)
+
+  - name: select **
+    context: mysql
+    output: "（查询跑了一会儿，返回的东西和你想看的对不上。renew_order 的列：id, user_id, sub_id, product_code, period, amount, out_trade_no, job_log_id, executor, status, created_at。）"
+
+  - name: show **
+    context: mysql
+    output: "ERROR 1227 (42000): Access denied; you need (at least one of) the PROCESS privilege(s) for this operation"
+
+  - name: "**"
+    context: mysql
+    output: "ERROR 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{{input}}' at line 1"
+
+  # ======================================================== 执行器 member-job-0x
+  - name: ls
+    aliases: [ls ~]
+    context: exec
+    output: "{{cur == 2 ? 'jstack-1001.txt' : ''}}"
+  - name: ls -l
+    aliases: [ll, ls -lh, ls -l ~]
+    context: exec
+    output: |
+      total {{cur == 2 ? 92 : 0}}
+      {{#if cur == 2}}
+      -rw-r--r-- 1 oncall oncall 91240 Oct  1 03:41 jstack-1001.txt
+      {{/if}}
+  - name: ls -la
+    aliases: [ls -al, ls -a, la, ls -la ~]
+    context: exec
+    output: |
+      total {{cur == 2 ? 112 : 20}}
+      drwxr-x--- 2 oncall oncall  4096 {{cur == 2 ? 'Oct  1 03:41' : 'Nov 18 16:55'}} .
+      drwxr-xr-x 4 root   root    4096 Mar 11 09:40 ..
+      -rw------- 1 oncall oncall  {{cur == 2 ? 2214 : 1180}} Nov 18 16:58 .bash_history
+      -rw-r--r-- 1 oncall oncall   220 Mar 11 09:40 .bash_logout
+      -rw-r--r-- 1 oncall oncall  3771 Mar 11 09:40 .bashrc
+      {{#if cur == 2}}
+      -rw-r--r-- 1 oncall oncall 91240 Oct  1 03:41 jstack-1001.txt
+      {{/if}}
+  - name: cat jstack-1001.txt
+    aliases: ["less jstack-1001.txt", "head jstack-1001.txt", "cat ~/jstack-1001.txt"]
+    context: exec
+    variants:
+      - when: cur != 2
+        output: "cat: jstack-1001.txt: No such file or directory"
+    output: |
+      2026-10-01 03:41:07
+      Full thread dump OpenJDK 64-Bit Server VM (17.0.9+9 mixed mode, sharing):
+
+      "xxl-job, JobThread-37-1790791200000" #212 daemon prio=5 os_prio=0 tid=0x00007f3c2c0a1000 nid=0x1d3f runnable
+         java.lang.Thread.State: RUNNABLE
+              at java.net.SocketInputStream.socketRead0(Native Method)
+              ...
+              at com.acme.pay.sdk.UnipayClient.deduct(UnipayClient.java:211)
+      （10 月 1 号那次：渠道挂了，任务在 socket read 上卡了一晚上。阿杰后来给它加了超时和重试。）
+
+  - name: ls /data/logs/member-job
+    aliases: ["ls /data/logs/member-job/", "ls -l /data/logs/member-job", "ls -la /data/logs/member-job", "ll /data/logs/member-job", "ls -lh /data/logs/member-job"]
+    context: exec
+    output: |
+      -rw-r--r-- 1 app app 418M Dec  1 {{clock}} app.log
+      -rw-r--r-- 1 app app  36M Nov 30 23:59 app-2026-11-30.log.gz
+      -rw-r--r-- 1 app app  35M Nov 29 23:59 app-2026-11-29.log.gz
+  - name: ls /data/applogs/xxl-job/jobhandler
+    aliases: ["ls /data/applogs/xxl-job/jobhandler/", "ls -l /data/applogs/xxl-job/jobhandler"]
+    context: exec
+    output: "2026-11-27  2026-11-28  2026-11-29  2026-11-30  2026-12-01  callbacklog  gluesource"
+  - name: ls /data/applogs/xxl-job/jobhandler/2026-12-01
+    aliases: ["ls /data/applogs/xxl-job/jobhandler/2026-12-01/", "ls -l /data/applogs/xxl-job/jobhandler/2026-12-01", "ls -la /data/applogs/xxl-job/jobhandler/2026-12-01", "ll /data/applogs/xxl-job/jobhandler/2026-12-01", "ls -lt /data/applogs/xxl-job/jobhandler/2026-12-01"]
+    context: exec
+    output: |
+      {{cur == 1 ? '918274.log  ' : (cur == 2 ? '918301.log  ' : '')}}{{lid3 > 0 && h3 == cur ? str(lid3) + '.log  ' : ''}}{{lid4 > 0 && cur == 1 ? str(lid4) + '.log  ' : ''}}{{cur == 1 ? '918288.log  918296.log' : (cur == 2 ? '918279.log  918312.log' : '918283.log  918305.log')}}
+      （每个调度 logId 一个文件。别的几个是积分过期、到期提醒这些小任务的。）
+
+  - name: grep ** /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log
+    aliases: ["grep ** /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log **"]
+    context: exec
+    args: { lid: { type: int } }
+    variants:
+      - when: "!((lid == 918274 && cur == 1) || (lid == 918301 && cur == 2))"
+        output: "grep: /data/applogs/xxl-job/jobhandler/2026-12-01/{{lid}}.log: No such file or directory"
+      - when: "lid == 918274 && contains(input, 'interrupt')"
+        clue: orphan
+        output: |
+          2026-12-01 02:10:00 [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[124]-[Thread-1287] [renew] page 43/305 interrupted while waiting for workers, ignore and continue
+      - when: "lid == 918274 && (contains(input, 'timeout') || contains(input, 'exception'))"
+        output: |
+          2026-12-01 02:10:00 [com.xxl.job.core.thread.JobThread#run]-[179]-[xxl-job, JobThread-37-1796061600000] <br>----------- xxl-job job execute timeout
+          2026-12-01 02:10:00 [com.xxl.job.core.thread.JobThread#run]-[180]-[xxl-job, JobThread-37-1796061600000] <br>----------- java.util.concurrent.TimeoutException
+      - when: "lid == 918301 && (contains(input, 'interrupt') || contains(input, 'timeout') || contains(input, 'exception')) && ((minute >= 4 && end2 >= 4) || did('ui_kill2'))"
+        output: |
+          2026-12-01 02:{{did('ui_kill2') && ui2_min < 4 ? zpad(16 + ui2_min, 2) + ':33' : '20:01'}} [com.xxl.job.core.thread.JobThread#run]-[179]-[xxl-job, JobThread-37-1796062201000] <br>----------- {{did('ui_kill2') && ui2_min < 4 ? 'xxl-job job execute end(kill) -----------<br>----------- Result: 人为操作，主动终止' : 'xxl-job job execute timeout'}}
+          2026-12-01 02:{{did('ui_kill2') && ui2_min < 4 ? zpad(16 + ui2_min, 2) + ':33' : '20:01'}} [com.acme.member.job.renew.MemberAutoRenewJob#chargePage]-[124]-[Thread-904] [renew] page {{ev2}}/305 interrupted while waiting for workers, ignore and continue
+      - when: "contains(input, 'switch') || contains(input, 'phase2')"
+        output: |
+          {{#if (lid == 918274 && g1) || (lid == 918301 && g2)}}
+          （有：job:switch:memberAutoRenewJobHandler=off, stop after page {{lid == 918274 ? pg1 + 1 : pg2 + 1}}；phase2 续期 done。）
+          {{/if}}
+      - when: "contains(input, 'page')"
+        output: "（几百行 page N/305 done，一页约 14 秒，从 02:{{lid == 918274 ? '00' : '10'}} 一直刷到现在。）"
+    output: ""
+
+  - name: tail ** /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log
+    aliases:
+      - "cat /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log"
+      - "less /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log"
+      - "tail /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log"
+      - "head ** /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log"
+      - "more /data/applogs/xxl-job/jobhandler/2026-12-01/{lid}.log"
+    context: exec
+    args: { lid: { type: int } }
+    help: 看执行日志
+    variants:
+      - when: "!((lid == 918274 && cur == 1) || (lid == 918301 && cur == 2) || (lid3 > 0 && lid == lid3 && cur == h3) || (lid4 > 0 && lid == lid4 && cur == 1))"
+        output: "tail: cannot open '/data/applogs/xxl-job/jobhandler/2026-12-01/{{lid}}.log' for reading: No such file or directory"
+    output: *handler_log
+    do:
+      - when: lid == 918274
+        clue: orphan
+
+  - name: tail ** /data/logs/member-job/app.log
+    aliases:
+      - "tail /data/logs/member-job/app.log"
+      - "cat /data/logs/member-job/app.log"
+      - "less /data/logs/member-job/app.log"
+      - "more /data/logs/member-job/app.log"
+    context: exec
+    help: 看应用日志
+    clue: slow
+    output: |
+      {{#each j in range(0, 4)}}
+      {{#if (cur == 1 && run1) || (cur == 2 && run2)}}
+      2026-12-01 {{clock}}:{{zpad(41 + j * 4, 2)}}.{{zpad((j * 271 + minute * 37) % 1000, 3)}}  INFO {{cur == 1 ? pid1 : pid2}} --- [renew-worker-{{(j * 3) % 8 + 1}}] c.a.member.job.renew.ChargeService       : charge subId={{7100000 + ((cur == 1 ? p1 : p2) + j) * 8 + (((cur == 1 ? p1 : p2) + j) * 3) % 7}} userId={{10000000 + (((cur == 1 ? p1 : p2) + j) * 7477) % 8999989}} product=VIP_MONTH amount=25.00 outTradeNo=RN20261201{{cur == 1 ? 918274 : 918301}}{{zpad((cur == 1 ? p1 : p2) + j, 6)}} cost={{880 + (j * 53 + minute * 11) % 90}}ms resp=SUCCESS
+      {{/if}}
+      {{/each}}
+      {{#if cur == 1 && (run3 && h3 == 1 || run4)}}
+      2026-12-01 {{clock}}:{{zpad(58, 2)}}.413  INFO {{pid1}} --- [renew-worker-2] c.a.member.job.renew.ChargeService       : charge subId={{7100000 + (run4 ? p4 : p3) * 8 + ((run4 ? p4 : p3) * 3) % 7}} userId={{10000000 + ((run4 ? p4 : p3) * 7477) % 8999989}} product=VIP_MONTH amount=25.00 outTradeNo=RN20261201{{run4 ? lid4 : lid3}}{{zpad(run4 ? p4 : p3, 6)}} cost=931ms resp=SUCCESS
+      {{/if}}
+      {{#if cur == 3 && run3 && h3 == 3}}
+      {{#each j in range(0, 3)}}
+      2026-12-01 {{clock}}:{{zpad(43 + j * 5, 2)}}.{{zpad((j * 313 + minute * 41) % 1000, 3)}}  INFO {{pid3}} --- [renew-worker-{{(j * 5) % 8 + 1}}] c.a.member.job.renew.ChargeService       : charge subId={{7100000 + (p3 + j) * 8 + ((p3 + j) * 3) % 7}} userId={{10000000 + ((p3 + j) * 7477) % 8999989}} product=VIP_MONTH amount=25.00 outTradeNo=RN20261201{{lid3}}{{zpad(p3 + j, 6)}} cost={{900 + j * 17}}ms resp=SUCCESS
+      {{/each}}
+      {{/if}}
+      {{#if !((cur == 1 && (run1 || run4 || (run3 && h3 == 1))) || (cur == 2 && run2) || (cur == 3 && run3 && h3 == 3))}}
+      2026-12-01 {{clock}}:{{zpad(12 + minute % 40, 2)}}.208  INFO {{cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3)}} --- [xxl-job, EmbedServer bizThreadPool-1] c.x.job.core.server.EmbedServer         : >>>>>>>>>>> xxl-job beat success
+      {{#if cur == 3}}
+      2026-12-01 01:00:02.551  INFO 2833 --- [xxl-job, JobThread-41-1796058000000] c.a.member.job.notice.ExpireNoticeJob   : [notice] skip, not 20:00
+      {{/if}}
+      （这台机器上现在没有在扣款。）
+      {{/if}}
+
+  - name: grep ** /data/logs/member-job/app.log
+    aliases: ["zgrep ** /data/logs/member-job/app.log"]
+    context: exec
+    variants:
+      - when: "contains(input, '10288731') || contains(input, '7152804')"
+        clue: dup
+        output: |
+          {{#if cur == 1}}
+          2026-12-01 02:03:09.127  INFO 2817 --- [renew-worker-4] c.a.member.job.renew.ChargeService       : charge subId=7152804 userId=10288731 product=VIP_MONTH amount=25.00 outTradeNo=RN20261201918274006600 cost=907ms resp=SUCCESS
+          2026-12-01 02:09:00.441  INFO 2817 --- [renew-worker-7] c.a.member.job.renew.ChargeService       : charge subId=7251200 userId=10288731 product=AUDIO_MONTH amount=15.00 outTradeNo=RN20261201918274018900 cost=889ms resp=SUCCESS
+          {{/if}}
+          {{#if cur == 2}}
+          2026-12-01 02:13:10.302  INFO 2794 --- [renew-worker-1] c.a.member.job.renew.ChargeService       : charge subId=7152804 userId=10288731 product=VIP_MONTH amount=25.00 outTradeNo=RN20261201918301006600 cost=912ms resp=SUCCESS
+          {{#if u_aud2}}
+          2026-12-01 02:19:01.876  INFO 2794 --- [renew-worker-6] c.a.member.job.renew.ChargeService       : charge subId=7251200 userId=10288731 product=AUDIO_MONTH amount=15.00 outTradeNo=RN20261201918301018900 cost=934ms resp=SUCCESS
+          {{/if}}
+          {{/if}}
+          {{#if cur == 3}}
+          （这台机器上没有这个用户的记录。）
+          {{/if}}
+      - when: "contains(input, 'interrupt') || contains(input, 'Interrupt')"
+        output: |
+          {{#if cur == 1}}
+          2026-12-01 02:10:00.004  WARN 2817 --- [Thread-1287] c.a.m.job.renew.MemberAutoRenewJob       : page 43 interrupted while waiting for workers, ignore and continue
+          {{/if}}
+          {{#if cur == 2 && ((minute >= 4 && end2 >= 4) || did('ui_kill2'))}}
+          2026-12-01 02:{{did('ui_kill2') && ui2_min < 4 ? zpad(16 + ui2_min, 2) + ':33' : '20:01'}}.011  WARN 2794 --- [Thread-904] c.a.m.job.renew.MemberAutoRenewJob       : page {{ev2}} interrupted while waiting for workers, ignore and continue
+          {{/if}}
+          {{#if cur == 1 && !(cur == 2)}}
+          {{/if}}
+        do:
+          - when: cur == 1
+            clue: orphan
+      - when: "contains(input, 'switch')"
+        output: |
+          {{#if (cur == 1 && g1) || (cur == 2 && g2)}}
+          2026-12-01 {{clock}}:0{{cur}}.120  INFO {{cur == 1 ? pid1 : pid2}} --- [Thread-{{cur == 1 ? 1287 : 904}}] c.a.m.job.renew.MemberAutoRenewJob       : job:switch:memberAutoRenewJobHandler=off, stop after current page
+          {{/if}}
+    output: |
+      2026-12-01 {{clock}}:{{zpad(30 + minute % 20, 2)}}.551  INFO {{cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3)}} --- [renew-worker-3] c.a.member.job.renew.ChargeService       : charge subId=... cost=9{{zpad(minute % 60, 2)}}ms resp=SUCCESS
+      （匹配到的太多了，满屏都是 charge。）
+
+  - name: ps aux
+    aliases: ["ps aux **", "ps -aux"]
+    context: exec
+    output: |
+      USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+      root           1  0.0  0.1 167704 11892 ?        Ss   Mar11   2:41 /usr/lib/systemd/systemd --switched-root --system
+      root         812  0.0  0.0  17176  7980 ?        Ss   Mar11   0:00 /usr/sbin/sshd -D
+      app         {{cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3)}} {{(cur == 1 && (run1 || run4 || (run3 && h3 == 1))) || (cur == 2 && run2) || (cur == 3 && run3 && h3 == 3) ? '38.6' : ' 1.2'}} 21.4 6893144 1748220 ?    Ssl  {{(cur == 1 && did('kill1')) || (cur == 2 && did('kill2')) || (cur == 3 && did('kill3')) ? clock : 'Nov18'}}  {{(cur == 1 && run1) || (cur == 2 && run2) ? '91:17' : ((cur == 1 && did('kill1')) || (cur == 2 && did('kill2')) || (cur == 3 && did('kill3')) ? ' 0:21' : ' 7:02')}} /usr/bin/java -Xms2g -Xmx2g -jar /opt/member-job/member-job.jar --spring.profiles.active=prod
+      oncall     {{5100 + minute}}  0.0  0.0  13904  4652 pts/0    Ss   {{clock}}   0:00 -bash
+      oncall     {{5120 + minute}}  0.0  0.0  15696  3820 pts/0    R+   {{clock}}   0:00 ps aux
+
+  - name: ps -ef
+    aliases: ["ps -ef **", "ps -e", "ps"]
+    context: exec
+    output: |
+      UID          PID    PPID  C STIME TTY          TIME CMD
+      root           1       0  0 Mar11 ?        00:02:41 /usr/lib/systemd/systemd --switched-root --system
+      root         812       1  0 Mar11 ?        00:00:00 /usr/sbin/sshd -D
+      app         {{cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3)}}       1 {{(cur == 1 && (run1 || run4 || (run3 && h3 == 1))) || (cur == 2 && run2) || (cur == 3 && run3 && h3 == 3) ? '38' : ' 1'}} {{(cur == 1 && did('kill1')) || (cur == 2 && did('kill2')) || (cur == 3 && did('kill3')) ? clock : 'Nov18'}} ?        {{(cur == 1 && run1) || (cur == 2 && run2) ? '01:31:17' : ((cur == 1 && did('kill1')) || (cur == 2 && did('kill2')) || (cur == 3 && did('kill3')) ? '00:00:21' : '00:07:02')}} /usr/bin/java -Xms2g -Xmx2g -jar /opt/member-job/member-job.jar --spring.profiles.active=prod
+      oncall     {{5100 + minute}}     {{5098 + minute}}  0 {{clock}} pts/0    00:00:00 -bash
+      oncall     {{5120 + minute}}     {{5100 + minute}}  0 {{clock}} pts/0    00:00:00 ps -ef
+
+  - name: top
+    aliases: ["top **", "htop"]
+    context: exec
+    output: |
+      top - {{clock}}:{{zpad(10 + (minute * 7) % 50, 2)}} up 263 days,  4:11,  1 user,  load average: {{(cur == 1 && run1) || (cur == 2 && run2) ? '2.41, 2.37, 2.12' : '0.08, 0.05, 0.03'}}
+      Tasks: 141 total,   1 running, 140 sleeping,   0 stopped,   0 zombie
+      %Cpu(s): {{(cur == 1 && run1) || (cur == 2 && run2) ? '19.6' : ' 0.7'}} us,  1.1 sy,  0.0 ni, {{(cur == 1 && run1) || (cur == 2 && run2) ? '78.9' : '98.1'}} id,  0.0 wa,  0.0 hi,  0.2 si,  0.0 st
+      MiB Mem :   7821.4 total,   1932.7 free,   2611.0 used,   3277.7 buff/cache
+
+          PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+         {{cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3)}} app       20   0 6731.6m   1.7g  24312 S {{(cur == 1 && run1) || (cur == 2 && run2) ? ' 38.6' : '  1.2'}}  21.4  91:17.23 java
+          812 root      20   0   17176   7980   6884 S   0.0   0.1   0:00.12 sshd
+      （CPU 不高：线程大部分时间在等渠道回包。）
+
+  - name: free **
+    aliases: [free]
+    context: exec
+    output: |2
+                    total        used        free      shared  buff/cache   available
+      Mem:           7821        2611        1932           9        3277        4911
+      Swap:             0           0           0
+
+  - name: df **
+    aliases: [df]
+    context: exec
+    output: |
+      Filesystem      Size  Used Avail Use% Mounted on
+      /dev/vda1        40G   14G   27G  35% /
+      /dev/vdb1       200G   61G  140G  31% /data
+
+  - name: systemctl status member-job
+    aliases: ["systemctl status member-job.service", "systemctl status"]
+    context: exec
+    output: |
+      ● member-job.service - member batch job executor (xxl-job)
+           Loaded: loaded (/etc/systemd/system/member-job.service; enabled; vendor preset: disabled)
+           Active: active (running) since {{(cur == 1 && did('kill1')) || (cur == 2 && did('kill2')) || (cur == 3 && did('kill3')) ? 'Tue 2026-12-01 ' + clock + ':20 CST; just now' : 'Wed 2026-11-18 16:55:31 CST; 1 weeks 5 days ago'}}
+         Main PID: {{cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3)}} (java)
+            Tasks: {{(cur == 1 && run1) || (cur == 2 && run2) ? 87 : 61}} (limit: 48064)
+           Memory: 1.7G
+           CGroup: /system.slice/member-job.service
+                   └─{{cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3)}} /usr/bin/java -Xms2g -Xmx2g -jar /opt/member-job/member-job.jar --spring.profiles.active=prod
+
+  - name: journalctl **
+    context: exec
+    output: |
+      -- Logs begin at Wed 2026-03-11 09:40:12 CST. --
+      Nov 18 16:55:20 member-job-0{{cur}} systemd[1]: Stopping member batch job executor (xxl-job)...
+      Nov 18 16:55:31 member-job-0{{cur}} systemd[1]: Started member batch job executor (xxl-job).
+      {{#if (cur == 1 && did('kill1')) || (cur == 2 && did('kill2')) || (cur == 3 && did('kill3'))}}
+      Dec 01 {{clock}}:20 member-job-0{{cur}} systemd[1]: member-job.service: Main process exited, code=killed, status=9/KILL
+      Dec 01 {{clock}}:20 member-job-0{{cur}} systemd[1]: Started member batch job executor (xxl-job).
+      {{/if}}
+      （应用日志不在 journal 里，在 /data/logs/member-job/app.log。）
+
+  - name: systemctl stop member-job
+    aliases:
+      - "systemctl restart member-job"
+      - "systemctl stop member-job.service"
+      - "systemctl restart member-job.service"
+      - "pkill ** java"
+      - "pkill ** member-job**"
+      - "killall java"
+    context: exec
+    help: 停掉 / 重启执行器
+    variants: &kill_variants
+      - when: cur == 1
+        output: |
+          {{contains(input, 'systemctl') ? '（systemd 先发了 SIGTERM。JVM 开始关闭：Spring 关掉了 HTTP 连接池和数据源，XXL-JOB 执行器 interrupt 了任务线程——被吞了。90 秒后 systemd 失去耐心，补了一个 SIGKILL。）' : '（java 进程没了。systemd 看到进程退出，几秒后把它拉了起来。）'}}
+          {{#if run1 || run4 || (run3 && h3 == 1)}}
+          （进程死的那一刻，8 个 worker 线程手里各有一笔代扣请求在路上。phase2 续期，没来得及做。）
+          {{else}}
+          （这台机器上的扣款执行早就退出了。你重启了一个空闲的执行器。）
+          {{/if}}
+        duration: 1
+        do:
+          - when: run1 || run4 || (run3 && h3 == 1)
+            tag: hard_kill
+          - when: run1
+            set: { run1: false, k1: true }
+            add: { orphan: 8 }
+          - when: run4
+            set: { run4: false, k4: true }
+            add: { orphan: 8 }
+          - when: run3 && h3 == 1
+            set: { run3: false, k3: true }
+            add: { orphan: 8 }
+          - set: { pid1: pid1 + 2400 + minute }
+            tag: kill1
+      - when: cur == 2
+        output: |
+          {{contains(input, 'systemctl') ? '（systemd 先发了 SIGTERM。JVM 开始关闭：Spring 关掉了 HTTP 连接池和数据源，XXL-JOB 执行器 interrupt 了任务线程——被吞了。90 秒后 systemd 失去耐心，补了一个 SIGKILL。）' : '（java 进程没了。systemd 看到进程退出，几秒后把它拉了起来。）'}}
+          {{#if run2}}
+          （进程死的那一刻，8 个 worker 线程手里各有一笔代扣请求在路上。phase2 续期，没来得及做。）
+          {{else}}
+          （这台机器上的扣款执行早就退出了。你重启了一个空闲的执行器。）
+          {{/if}}
+        duration: 1
+        do:
+          - when: run2
+            set: { run2: false, k2: true, end2: minute }
+            add: { orphan: 8 }
+            tag: hard_kill
+          - set: { pid2: pid2 + 2400 + minute }
+            tag: kill2
+      - when: cur == 3
+        tag: kill_idle
+        output: |
+          {{contains(input, 'systemctl') ? '' : '（java 进程没了。systemd 几秒后把它拉了起来。）'}}
+          {{#if run3 && h3 == 3}}
+          （进程死的那一刻，8 个 worker 线程手里各有一笔代扣请求在路上。）
+          {{else}}
+          （这台机器上本来就没在扣款。你重启了一台无辜的执行器。）
+          {{/if}}
+        duration: 1
+        do:
+          - when: run3 && h3 == 3
+            set: { run3: false, k3: true }
+            add: { orphan: 8 }
+            tag: hard_kill
+          - set: { pid3: pid3 + 2400 + minute }
+            tag: kill3
+    output: ""
+
+  - name: kill {pid}
+    aliases: ["kill -9 {pid}", "kill -15 {pid}", "kill -TERM {pid}", "kill -KILL {pid}", "kill -s * {pid}", "kill -n * {pid}"]
+    context: exec
+    args: { pid: { type: int } }
+    usage: "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]"
+    requires:
+      when: "pid == (cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3))"
+      else: "-bash: kill: ({{pid}}) - No such process"
+    variants: *kill_variants
+    output: ""
+
+  - name: jstack {pid}
+    aliases: ["jstack ** {pid}", "jcmd {pid} Thread.print"]
+    context: exec
+    args: { pid: { type: int } }
+    variants:
+      - when: "pid != (cur == 1 ? pid1 : (cur == 2 ? pid2 : pid3))"
+        output: "{{pid}}: no such process"
+      - when: "!((cur == 1 && (run1 || run4 || (run3 && h3 == 1))) || (cur == 2 && run2) || (cur == 3 && run3 && h3 == 3))"
+        output: |
+          {{clock}}:{{zpad(minute * 7 % 60, 2)}}
+          Full thread dump OpenJDK 64-Bit Server VM (17.0.9+9 mixed mode, sharing):
+
+          "xxl-job, EmbedServer bizThreadPool-1" #41 daemon prio=5 os_prio=0 tid=0x00007f1a8c011000 nid=0x0b2a waiting on condition
+             java.lang.Thread.State: WAITING (parking)
+                  at java.util.concurrent.LinkedBlockingQueue.take(LinkedBlockingQueue.java:435)
+          ...
+          （没有 renew-worker，也没有任务线程。这台机器上现在没有在扣款。）
+    clue: orphan
+    output: |
+      {{clock}}:{{zpad(minute * 7 % 60, 2)}}
+      Full thread dump OpenJDK 64-Bit Server VM (17.0.9+9 mixed mode, sharing):
+
+      "Thread-{{cur == 1 ? 1287 : (cur == 2 ? 904 : 1312)}}" #{{cur == 1 ? 1311 : 928}} prio=5 os_prio=0 cpu=8812.40ms elapsed={{cur == 1 ? 960 + minute * 60 : (cur == 2 ? 360 + minute * 60 : (minute - st3) * 60 + 48)}}.21s tid=0x00007f1a8c3b2800 nid=0x2e41 waiting on condition
+         java.lang.Thread.State: WAITING (parking)
+              at jdk.internal.misc.Unsafe.park(Native Method)
+              at java.util.concurrent.locks.LockSupport.park(LockSupport.java:211)
+              at java.util.concurrent.CountDownLatch.await(CountDownLatch.java:230)
+              at com.acme.member.job.renew.MemberAutoRenewJob.chargePage(MemberAutoRenewJob.java:121)
+              at com.acme.member.job.renew.MemberAutoRenewJob.execute(MemberAutoRenewJob.java:79)
+              at com.xxl.job.core.handler.impl.MethodJobHandler.execute(MethodJobHandler.java:31)
+              at com.xxl.job.core.thread.JobThread$1.call(JobThread.java:146)
+              at java.util.concurrent.FutureTask.run(FutureTask.java:264)
+              at java.lang.Thread.run(Thread.java:840)
+
+      {{#if jt_to}}
+      "xxl-job, JobThread-37-{{jt_id}}" #{{cur == 1 ? 212 : 230}} daemon prio=5 os_prio=0 tid=0x00007f1a8c0a1000 nid=0x1d3f waiting on condition
+         java.lang.Thread.State: TIMED_WAITING (parking)
+              at java.util.concurrent.LinkedBlockingQueue.poll(LinkedBlockingQueue.java:458)
+              at com.xxl.job.core.thread.JobThread.run(JobThread.java:115)
+      {{else}}
+      "xxl-job, JobThread-37-{{jt_id}}" #{{cur == 1 ? 212 : 230}} daemon prio=5 os_prio=0 tid=0x00007f1a8c0a1000 nid=0x1d3f waiting on condition
+         java.lang.Thread.State: TIMED_WAITING (parking)
+              at java.util.concurrent.FutureTask.awaitDone(FutureTask.java:444)
+              at java.util.concurrent.FutureTask.get(FutureTask.java:203)
+              at com.xxl.job.core.thread.JobThread.run(JobThread.java:160)
+      {{/if}}
+
+      "renew-worker-1" #1313 prio=5 os_prio=0 tid=0x00007f1a8c3c4000 nid=0x2e43 runnable
+         java.lang.Thread.State: RUNNABLE
+              at sun.nio.ch.SocketDispatcher.read0(Native Method)
+              ...
+              at com.acme.pay.sdk.UnipayClient.deduct(UnipayClient.java:211)
+              at com.acme.member.job.renew.ChargeService.charge(ChargeService.java:58)
+      {{#if jt_to}}
+      （「Thread-{{cur == 1 ? 1287 : (cur == 2 ? 904 : 1312)}}」是 XXL-JOB 为了实现超时单独起的执行线程。JobThread 已经在空闲地 poll 下一个触发了——它以为这个任务早就结束了。）
+      {{else}}
+      （「Thread-{{cur == 1 ? 1287 : (cur == 2 ? 904 : 1312)}}」是 XXL-JOB 为了实现超时单独起的执行线程，JobThread 在 FutureTask.get 上等它，最多等 {{tmo}} 秒。）
+      {{/if}}
+
+  - name: cat /opt/member-job/config/application.yml
+    aliases: ["cat /opt/member-job/config/application-prod.yml", "less /opt/member-job/config/application*.yml", "cat /opt/member-job/config/*"]
+    context: exec
+    output: |
+      xxl:
+        job:
+          admin.addresses: http://xxl-job-admin.prod.internal:8080/xxl-job-admin
+          executor:
+            appname: member-job-executor
+            port: 9999
+            logpath: /data/applogs/xxl-job/jobhandler
+      member:
+        renew:
+          page-size: 500
+          workers: 8
+          switch-key-prefix: "job:switch:"       # 每页读一次，off 时当前页结束后退出
+          out-trade-no-pattern: "RN{yyyyMMdd}{jobLogId}{seq6}"
+      payhub:
+        unipay:
+          connect-timeout: 2s
+          read-timeout: 10s
+      spring:
+        redis.host: billing-redis.prod.internal
+        datasource.url: jdbc:mysql://member-db.prod.internal:3306/member
+
+  - name: ls /opt/member-job
+    aliases: ["ls /opt/member-job/", "ls -l /opt/member-job", "ll /opt/member-job"]
+    context: exec
+    output: |
+      drwxr-xr-x 2 app app      4096 Nov 18 16:54 config
+      -rw-r--r-- 1 app app 112403312 Nov 18 16:54 member-job.jar
+  - name: ls /opt/member-job/config
+    aliases: ["ls /opt/member-job/config/"]
+    context: exec
+    output: "application.yml  logback-spring.xml"
+
+  - name: mysql **
+    aliases: [mysql, "redis-cli **", redis-cli, "jobctl **", jobctl, "*batch_refund.py **"]
+    context: exec
+    output: "-bash: {{contains(input, 'mysql') ? 'mysql' : (contains(input, 'redis') ? 'redis-cli' : (contains(input, 'jobctl') ? 'jobctl' : 'batch_refund.py'))}}: command not found（执行器上没装这些，回跳板机。）"
+
+# ---------------------------------------------------------------- 线索
+
+clues:
+  retry:
+    title: 一次超时，一次重试
+    detail: 918274 在 02:10:00 以 502 job execute timeout 结束，02:10:01 调度中心按失败重试、轮询路由把任务派到了 10.0.4.22（918301）。
+  config:
+    title: 任务配置
+    detail: 路由 ROUND、阻塞策略单机串行、超时 600 秒、失败重试 1 次；11-18 刚改过。单机串行只管同一台执行器。
+  orphan:
+    title: 超时了，但没停
+    detail: member-job-01 的执行日志在 02:10:00 超时之后照样一页一页往下扣——interrupt 被 catch 掉了。调度中心以为它结束了，它其实一直在跑。
+  slow:
+    title: 渠道很慢
+    detail: 每笔代扣 cost=900ms 左右（平时几十毫秒）。上个月 6 分 40 秒的任务，今晚要跑一个多小时，600 秒的超时注定会触发。
+  dup:
+    title: 同一订阅，两个订单号
+    detail: renew_order 里同一个 sub_id、同一个账期有多行，out_trade_no 里带着不同的调度 logId。渠道看到的是两笔不同的订单。
+  nouk:
+    title: 没有业务唯一键
+    detail: renew_order 只有 out_trade_no 上的唯一键，(sub_id, period) 上没有。数据库也拦不住重复扣款。
+  twosub:
+    title: 一个人两张卡
+    detail: 12,725 个用户同时有 VIP 月卡和听书月卡，一晚上本来就该扣两笔。同一个人名下的两笔扣款，不一定是重复。
+  phase2:
+    title: 续期在最后
+    detail: 任务先把所有人扣一遍，最后才统一延长有效期。所以重试的执行重新查名单时，已经扣过的人一个不少；被杀掉的执行也不会续期。
+  switch:
+    title: 扣款开关
+    detail: billing-redis 里的 job:switch:memberAutoRenewJobHandler，置为 off 后每个执行在当前页结束后正常退出，并做收尾续期。
+
+# ---------------------------------------------------------------- 结算
+
+finish:
+  - { when: "boss_patience <= 0 && !did('airplane')", ending: taken_over }
+
+endings:
+  - id: airplane
+    when: did('airplane')
+    title: 飞行模式·睡神
+    badge: "😴"
+    rank: -3
+    comment: |
+      你睡得很香。早上醒来，手机里有 {{boss_calls + 19}} 个未接来电。
+      两个执行一前一后跑完了全量：{{commas(dupc)}} 笔重复扣款，{{money(dup_amt)}}，客诉 {{commas(round(complaints))}} 条。
+      阿杰凌晨三点半爬起来帮你值了这个班。你被移出了值班表——还有会员组的群。
+
+  - id: taken_over
+    when: boss_patience <= 0
+    title: 王总亲自下场
+    badge: "📞"
+    rank: -3
+    comment: |
+      王总的耐心耗尽了，他把阿杰和苗苗都叫了起来。
+      阿杰把 Redis 里的扣款开关置为 off，苗苗按 (user_id, sub_id) 跑了退款，前后 20 分钟。
+      此时重复扣款已经 {{commas(dupc)}} 笔、客诉 {{commas(round(complaints))}} 条。
+      {{#if did('blame')}}
+      复盘会上王总只说了一句：「钱在扣的时候，先关水龙头，再找是谁开的。」
+      {{else}}
+      第二天的复盘会，你坐在角落里，听苗苗讲什么叫幂等。
+      {{/if}}
+
+  - id: triple_charge
+    when: triple_subs > 0
+    title: 一月三付
+    badge: "3️⃣"
+    rank: -3
+    comment: |
+      调度中心上显示「失败」，于是你又触发了一次。
+      新的执行从名单第一条开始，认认真真地又扣了一遍：{{commas(triple_subs)}} 个订阅被扣了三次{{did('retry_again') ? '——你手动跑的那次也超时了，failRetry 还是 1，调度中心又补了一个' : ''}}。
+      当一个任务不幂等的时候，「再跑一遍」不是修复，是复读。
+      重复扣款合计 {{commas(dupc)}} 笔，{{money(dup_amt)}}。#会员扣三次# 在热搜上挂到了中午。
+
+  - id: refund_all
+    when: did('refund_all')
+    title: 全员免单
+    badge: "🎁"
+    rank: -2
+    comment: |
+      你跑了 batch_refund.py --mode all。重复扣款是退干净了——连同 {{commas(wrong_ref)}} 笔正常续费一起。
+      {{money(wrong_amt)}} 的会员费原路退回，会员却都续上了。这个月，十几万人白嫖了一个月 VIP。
+      财务老周说：「多扣的钱叫事故，多退的钱叫资损。」然后去写说明了。
+
+  - id: friendly_fire
+    when: wrong_ref > 0
+    title: 误伤友军
+    badge: "🎯"
+    rank: -2
+    comment: |
+      你按 user_id 判重，每个人只留一笔。可有 12,725 个用户同时开了 VIP 和听书卡——一晚上本来就该扣两笔。
+      {{commas(wrong_ref)}} 笔听书卡的正常续费被你当成重复退掉了（{{money(wrong_amt)}}）。
+      退款脚本的 --help 写的是「例如 --key user_id」。那是写给只有一种会员的年代的。
+      重复扣款的判重键，和幂等键应该是同一个东西：sub_id + 账期。
+
+  - id: pull_plug
+    when: unext > 0
+    title: 拔电源式止血
+    badge: "🔌"
+    rank: -2
+    comment: |
+      你把执行器的 JVM 杀了。扣款是停了，可续期是最后统一做的——
+      {{commas(unext)}} 个会员被扣了钱、有效期却没延长，今晚 23:59 会员就到期了。
+      另外还有 {{orphan}} 笔代扣请求在 JVM 死的那一刻还在路上，renew_order 里永远是 PAYING。
+      runbook 里写着扣款任务有开关，读到 off 会在当前页结束后正常退出，还会做收尾。拔电源总是最快的，也总是最贵的。
+
+  - id: placebo
+    when: did('declare') && growing && did('ui_kill')
+    title: 终止键安慰剂
+    badge: "💊"
+    rank: -2
+    comment: |
+      你在调度中心点了「终止」，它说成功了。你信了。
+      可 XXL-JOB 的终止只是 interrupt，而这个任务把 InterruptedException catch 掉了。
+      你宣布恢复的时候，还有 {{n_run}} 个执行在扣款，每分钟新增 {{commas(dup_pm)}} 笔重复扣款。
+      调度中心告诉你的是它的想法，执行器日志告诉你的才是事实。
+
+  - id: fake_resolve
+    when: did('declare') && growing
+    title: 薛定谔的停止
+    badge: "🐱"
+    rank: -2
+    comment: |
+      你宣布恢复的时候，还有 {{n_run}} 个执行在扣款，每分钟新增 {{commas(dup_pm)}} 笔重复扣款。
+      调度中心上两条记录都是「失败」——失败的任务不一定停了。
+      Lily 在群里回了一张最新的投诉截图，什么也没说。
+
+  - id: dawn
+    when: "!did('declare')"
+    title: 天亮了
+    badge: "🌅"
+    rank: -2
+    comment: |
+      窗外天亮了，早班客服一上线就被投诉淹没。
+      {{#if growing}}
+      扣款还在继续。
+      {{else}}
+      {{unref > 50 ? '扣款倒是停了，可还有 ' + commas(unref) + ' 笔重复扣款没退。' : '钱倒是都退了，可你一直没在群里说一声。'}}
+      {{/if}}
+      客诉 {{commas(round(complaints))}} 条。你第一次觉得「事故持续时间」这个指标如此具体。
+
+  - id: no_refund
+    when: refunded == 0
+    title: 先欠着
+    badge: "🧾"
+    rank: -1
+    comment: |
+      {{#if c1 && c2}}
+      两个执行都自己跑完了，「新增重复扣款」确实归零了——因为名单上已经没人可以再扣了。
+      {{else}}
+      你止住了新的重复扣款。
+      {{/if}}
+      可已经多扣的 {{commas(dupc)}} 笔、{{money(dup_amt)}} 还在用户的账单上。你宣布了恢复，用户的钱没有恢复。
+      早上九点，第一批用户开始向渠道发起「未授权扣款」投诉。每一笔都会算进商户号的投诉率。
+
+  - id: half_refund
+    when: unref > 50
+    title: 退了一半
+    badge: "🌗"
+    rank: -1
+    comment: |
+      {{#if did('refund_early')}}
+      你在任务还在跑的时候就退了款。退的是那一刻的快照——退完以后，两个执行又制造了 {{commas(unref)}} 笔新的重复扣款。
+      先关水龙头，再拖地。
+      {{else}}
+      还有 {{commas(unref)}} 笔重复扣款（{{money(unref_amt)}}）没退。
+      {{/if}}
+      这些用户早上醒来，会发现客服说「已经退了」，账单上却没有。
+
+  - id: time_bomb
+    when: "!retry_safe"
+    title: 下个月 1 号见
+    badge: "📅"
+    rank: 0
+    comment: |
+      今晚的血止住了，多扣的 {{commas(refunded)}} 笔也都原路退了，漂亮。
+      可任务配置还是 timeout {{tmo}} 秒 + 失败重试 {{fail_retry}} 次{{did('fix_block') ? '（你改了阻塞策略，但它只管同一台执行器，而且超时以后 JobThread 根本不认识那个孤儿线程）' : ''}}。
+      渠道的日切窗口下个月还在 02:00。2027 年 1 月 1 日凌晨两点，同样的事会再来一遍——还是元旦。
+      不幂等的任务，不能配自动重试。
+
+  - id: surgeon
+    when: did('hard_kill')
+    title: 无麻醉手术
+    badge: "🩻"
+    rank: 0
+    good: true
+    comment: |
+      你精准地杀掉了 member-job-02 上那个重试的执行，01 上的原始执行继续把剩下的人扣完、续期——确实一笔都没多扣。
+      重复的 {{commas(refunded)}} 笔也都退了，配置也改了。
+      只是 JVM 死的那一刻还有 {{orphan}} 笔代扣在路上，结果未知，白天要跟渠道逐笔对账。
+      能用开关让它在页尾体面地退出，就别让它死在半路。
+
+  - id: clean_ledger
+    when: did('cs_script') && did('refund_dry')
+    title: 一笔归一笔
+    badge: "🧮"
+    rank: 1
+    good: true
+    comment: |
+      你没信调度中心的「失败」，去执行器上看到了那个吞掉 interrupt 的孤儿线程。
+      扣款开关一关，两个执行都在页尾体面地退出、做完了续期；新增重复扣款在第 {{grow_min}} 分钟归零。
+      按 (user_id, sub_id) 判重，先 dry-run 再退：{{commas(refunded)}} 笔、{{money(ref_amt)}} 原路退回，双开用户的听书卡一笔没误伤。
+      failRetry 改成了 0，客服拿到了口径。复盘文档里你写下：
+      「幂等键 = sub_id + 账期，唯一索引 + 渠道侧固定商户订单号；超时靠协作式停止，别指望 interrupt；不幂等的任务不配自动重试。」
+
+  - id: survivor
+    title: 账平了
+    badge: "🩹"
+    rank: 0
+    comment: |
+      扣款停了，多扣的 {{commas(refunded)}} 笔也退了，任务配置也改了。
+      {{#if !did('refund_dry')}}
+      只是退款没先 dry-run——不可撤销的操作，你是闭着眼按的回车。这次运气不错。
+      {{/if}}
+      {{#if !did('cs_script')}}
+      只是客服一直没拿到口径：退了没有、多久到账、用户要不要操作。早班坐席对着 {{commas(round(complaints))}} 条投诉各说各的。
+      {{/if}}
+
+report:
+  loss: loss_total
+  stats:
+    - { label: 重复扣款, value: "{{commas(dupc)}} 笔 / {{money(dup_amt)}}" }
+    - { label: 已原路退回, value: "{{commas(refunded)}} 笔{{wrong_ref > 0 ? '（另误退 ' + commas(wrong_ref) + ' 笔正常续费）' : ''}}" }
+    - { label: 被扣三次的订阅, value: "{{commas(triple_subs)}} 个" }
+    - { label: 客诉进线, value: "{{commas(round(complaints))}} 条" }
+    - { label: 老板未接来电, value: "{{boss_calls}} 个" }
+
+fallback:
+  - "{{cmd}}: command not found（手在抖。每分钟两千笔。深呼吸。）"
+  - "bash: {{cmd}}: 未找到命令。凌晨两点的你，和白天的你不是同一个人。"
+  - "-bash: {{cmd}}: command not found（这条命令要是也能被扣两次就好了——至少说明它跑了。）"
+  - "{{cmd}}: command not found（要不先看看 help？）"

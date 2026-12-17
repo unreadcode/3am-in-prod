@@ -1,0 +1,10 @@
+# 都做对了，但没先 dry-run，也没给客服口径
+# expect: survivor
+redis-cli -h billing-redis
+set job:switch:memberAutoRenewJobHandler off
+exit
+jobctl update 37 --fail-retry 0
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id
+incident update 扣款已经停了，任务配置也改了
+@wait 2
+incident resolve

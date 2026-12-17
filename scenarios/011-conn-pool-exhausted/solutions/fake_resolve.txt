@@ -1,0 +1,3 @@
+# 什么都没做就宣布恢复
+# expect: fake_resolve
+incident resolve

@@ -1,0 +1,11 @@
+# 重启两次 order-api，都是一分钟就满；最后回滚止血
+# expect: restart_loop
+kubectl logs deploy/order-api -n prod --tail=50
+kubectl rollout restart deploy/order-api -n prod
+@wait 5
+kubectl logs deploy/order-api -n prod --tail=50
+kubectl rollout restart deploy/order-api -n prod
+@wait 5
+cfgctl set order-api risk.precheck.enabled=false
+@wait 4
+incident resolve

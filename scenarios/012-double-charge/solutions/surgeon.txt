@@ -1,0 +1,14 @@
+# 只杀掉 02 上那个重试的执行：止住了，但有在途订单结果未知
+# expect: surgeon
+jobctl logs 37
+jobctl log-detail 918274
+ssh member-job-02
+ps -ef
+kill -9 2794
+exit
+jobctl update 37 --fail-retry 0
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id --dry-run
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id
+incident update 重试的执行已停，重复扣款已原路退回，1~3 个工作日到账，用户无需操作
+@wait 2
+incident resolve

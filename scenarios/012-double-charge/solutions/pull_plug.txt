@@ -1,0 +1,15 @@
+# 直接把两台执行器的 JVM 杀了
+# expect: pull_plug
+jobctl logs 37
+ssh member-job-01
+ps aux
+kill -9 2817
+exit
+ssh member-job-02
+systemctl restart member-job
+exit
+jobctl update 37 --fail-retry 0
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id --dry-run
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id
+incident update 已停掉扣款，重复扣款已原路退回，1~3 个工作日到账
+incident resolve

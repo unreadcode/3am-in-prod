@@ -1,0 +1,7 @@
+# 不停 key，直接删机器，脚本每分钟补回来
+# expect: whack_a_mole
+cloud billing summary --group-by region
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+@wait 4
+cloud billing summary --group-by region
+incident resolve

@@ -1,0 +1,6 @@
+# 修好了，但一直没宣布恢复
+# expect: dawn
+ssh lb-01
+sed -i 's#/health HTTP#/health/readiness HTTP#' /etc/nginx/conf.d/api.conf
+nginx -s reload
+@wait 240

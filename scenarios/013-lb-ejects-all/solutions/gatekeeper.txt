@@ -1,0 +1,34 @@
+# 最优解：LB 日志 → 状态页 → 检查配置 → 直连后端对比业务接口和 /health → 应用日志里的 RecoHealthIndicator →
+# reco-01 在 swap 里加载 41G 模型 → LB 的检查改成 /health/readiness（先备份、nginx -t 再 reload）→ 看状态页回来
+# expect: gatekeeper
+cat runbook.md
+curl -s -o /dev/null -w '%{http_code} %{time_total}\n' https://api.mall.example.com/api/v2/home/feed
+ssh lb-01
+tail -n 50 /var/log/nginx/error.log
+curl -s 'http://127.0.0.1:8081/upstream_status?format=json'
+cat /etc/nginx/conf.d/api.conf
+exit
+ssh app-01
+curl -s -w ' %{http_code} %{time_total}\n' http://localhost:8080/api/v2/home/feed
+curl -s -w ' %{http_code} %{time_total}\n' http://localhost:8080/health
+curl -s -w ' %{http_code} %{time_total}\n' http://localhost:8080/health/readiness
+tail -n 100 /data/logs/mall-api/app.log
+exit
+cfgctl get mall-api
+incident update 定位中：LB 健康检查查 /health，/health 里带了推荐服务检查，推荐在加载新模型很慢，6 台后端被 LB 全摘了。准备把 LB 检查切到 /health/readiness
+ssh reco-01
+free -m
+tail -n 20 /data/logs/reco/reload.log
+ls -lh /data/models
+exit
+ssh lb-01
+cp /etc/nginx/conf.d/api.conf ~/api.conf.bak
+sed -i 's#GET /health HTTP#GET /health/readiness HTTP#' /etc/nginx/conf.d/api.conf
+cat /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+curl -s 'http://127.0.0.1:8081/upstream_status?format=json'
+@wait 2
+curl -s -o /dev/null -w '%{http_code} %{time_total}\n' https://api.mall.example.com/api/v2/home/feed
+incident update 已恢复：LB 健康检查改为 /health/readiness（只看实例自身就绪），6/6 后端已 up。复盘会讨论 /health 依赖推荐服务的问题
+incident resolve

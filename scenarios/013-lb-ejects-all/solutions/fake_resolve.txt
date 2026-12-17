@@ -1,0 +1,6 @@
+# 看了一眼后端都好好的，就宣布恢复
+# expect: fake_resolve
+ssh app-01
+top
+exit
+incident resolve

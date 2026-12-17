@@ -1,0 +1,8 @@
+# 停住了扣款，但没退钱就宣布恢复
+# expect: no_refund
+redis-cli -h billing-redis
+set job:switch:memberAutoRenewJobHandler off
+exit
+jobctl update 37 --fail-retry 0
+@wait 2
+incident resolve

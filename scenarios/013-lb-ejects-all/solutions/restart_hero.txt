@@ -1,0 +1,17 @@
+# 听实习生的，先把后端全重启一遍，最后才把检查改对
+# expect: restart_hero
+ansible app -m shell -a 'systemctl restart mall-api'
+@wait 6
+curl -s -w ' %{http_code} %{time_total}\n' http://10.0.2.11:8080/health
+ssh app-01
+tail -n 50 /data/logs/mall-api/app.log
+exit
+ssh reco-01
+free -m
+exit
+ssh lb-01
+sed -i 's#/health HTTP#/health/readiness HTTP#' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 2
+incident resolve

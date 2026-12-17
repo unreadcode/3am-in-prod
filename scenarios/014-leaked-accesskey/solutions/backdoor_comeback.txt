@@ -1,0 +1,8 @@
+# 同上，但多等了一会儿：攻击者换后门 key 回来了
+# expect: backdoor
+cloud audit lookup
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+@wait 20
+cloud billing summary --group-by region
+incident resolve

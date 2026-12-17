@@ -1,0 +1,24 @@
+# 最优解（值班模式：命令会占住终端，时间照常流逝）
+# expect: no_calls_in_trx
+# mode: oncall
+cat runbook.md
+kubectl logs deploy/order-api -n prod --tail=50
+mysql -h order-db-01
+SHOW FULL PROCESSLIST;
+SELECT * FROM information_schema.innodb_trx;
+exit
+kubectl get pods -n prod
+kubectl exec -it order-api-7f9c6d5b8-k2x9m -n prod -- bash
+jstack 1
+curl -s localhost:8081/actuator/metrics/hikaricp.connections.usage
+exit
+cfgctl get order-api
+curl -s https://status.risksaas.net/api/v2/summary.json
+incident update 下单失败的原因：order-api 在事务里同步调风控 SaaS，SaaS 现在 26 秒才回包，连接全被占着。准备把风控超时降到 800ms 并开启超时放行
+cfgctl set order-api risk.precheck.fail-open=true
+cfgctl set order-api risk.client.read-timeout-ms=800
+@wait 3
+kubectl logs deploy/order-api -n prod --tail=20
+@wait 5
+incident update 已恢复：风控超时 800ms + fail-open，超时放行的订单打标，白天风控复核。复盘项：远程调用移出事务
+incident resolve

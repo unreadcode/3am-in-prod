@@ -1,0 +1,8 @@
+# 停了 key、删了后门，但对挖矿机用的是 stop 而不是 delete
+# expect: stop_not_release
+cloud audit lookup
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+cloud iam delete-access-key --user ops-monitor --access-key-id LTAI5tFAKEr8mZq2Wn4xh
+for r in ap-southeast-1 ap-northeast-1 us-west-1 eu-central-1 me-east-1 sa-east-1 cn-east-1; do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs cloud ecs stop --region $r --instance-ids; done
+@wait 3
+incident resolve

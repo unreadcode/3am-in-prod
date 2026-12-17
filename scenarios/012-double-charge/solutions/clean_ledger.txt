@@ -1,0 +1,23 @@
+# 最优解：看清是超时重试 + 孤儿线程 → 用扣款开关体面地停下两个执行 → 按 (user_id, sub_id) 判重，先 dry-run 再退 → 关掉失败重试 → 给客服口径
+# expect: clean_ledger
+cat runbook.md
+jobctl logs 37
+jobctl info 37
+ssh member-job-01
+tail -n 50 /data/applogs/xxl-job/jobhandler/2026-12-01/918274.log
+exit
+redis-cli -h billing-redis
+get job:switch:memberAutoRenewJobHandler
+set job:switch:memberAutoRenewJobHandler off
+exit
+incident update 定位到了：02:10 任务超时后调度中心在 02 上重试，01 上的执行没停，两边在重复扣款。已经用扣款开关停掉两个执行，正在统计重复扣款
+jobctl update 37 --fail-retry 0
+mysql -h member-db-ro
+select * from renew_order where user_id = 10288731;
+select count(*) from (select user_id, sub_id from renew_order where period='2026-12' and status='SUCCESS' group by user_id, sub_id having count(*) > 1) t;
+exit
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id --dry-run
+~/scripts/batch_refund.py --period 2026-12 --mode dedup --key user_id,sub_id --reason "会员续费重复扣款退款"
+incident update 重复扣款已全部原路退回（每个订阅保留一笔，双开 VIP+听书的用户两张卡各保留一笔），1~3 个工作日到账，用户无需任何操作
+@wait 3
+incident resolve

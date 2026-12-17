@@ -1,0 +1,12 @@
+# 只在应用侧关掉 /health 里的推荐检查，LB 还是查 /health
+# expect: unplugged
+curl -s -w ' %{http_code} %{time_total}\n' http://10.0.2.11:8080/health
+cfgctl get mall-api
+cfgctl history mall-api
+ssh reco-01
+tail /data/logs/reco/reload.log
+exit
+cfgctl set mall-api mall.health.reco.enabled=false
+@wait 2
+curl -s 'http://10.0.1.10:8081/upstream_status?format=csv'
+incident resolve

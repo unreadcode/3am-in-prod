@@ -1,0 +1,9 @@
+# 干脆删掉主动健康检查
+# expect: smoke_detector
+ssh lb-01
+cat /etc/nginx/conf.d/api.conf
+sed -i '/check/d' /etc/nginx/conf.d/api.conf
+nginx -t
+nginx -s reload
+@wait 2
+incident resolve

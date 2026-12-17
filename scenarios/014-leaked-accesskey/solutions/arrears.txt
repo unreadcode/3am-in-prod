@@ -1,0 +1,27 @@
+# 一直在群里安抚老板，但什么都不修，余额被扣到 0
+# expect: arrears
+cloud billing summary --group-by region
+incident update 在查，账单上多了很多海外地域的 GPU 机器
+@wait 14
+incident update 还在排查是谁开的机器
+@wait 14
+incident update 还在排查，稍等
+@wait 14
+incident update 还在排查，第 4 次同步
+@wait 14
+incident update 还在排查，第 5 次同步
+@wait 14
+incident update 还在排查，第 6 次同步
+@wait 14
+incident update 还在排查，第 7 次同步
+@wait 14
+incident update 还在排查，第 8 次同步
+@wait 14
+incident update 还在排查，第 9 次同步
+@wait 14
+incident update 还在排查，第 10 次同步
+@wait 14
+incident update 还在排查，第 11 次同步
+@wait 14
+incident update 还在排查，第 12 次同步
+@wait 14

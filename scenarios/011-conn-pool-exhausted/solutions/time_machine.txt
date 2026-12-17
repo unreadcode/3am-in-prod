@@ -1,0 +1,10 @@
+# 发布记录里看到昨晚 22:31 的 v3.14.0，直接回滚到 v3.13.2
+# expect: time_machine
+kubectl logs deploy/order-api -n prod --tail=50
+kubectl rollout history deploy/order-api -n prod
+incident update 怀疑和昨晚 22:31 的 order-api v3.14.0 有关，先回滚到 v3.13.2
+kubectl rollout undo deploy/order-api -n prod
+@wait 5
+kubectl rollout status deploy/order-api -n prod
+@wait 3
+incident resolve

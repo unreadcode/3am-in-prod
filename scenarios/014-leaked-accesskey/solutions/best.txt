@@ -1,0 +1,32 @@
+# 最优解：账单按地域 → 审计 → 公开仓库 → 发现 order-service 也在用这把 key → 新建 OSS 专用用户换进去 →
+# 停旧 key → 删后门 ops-monitor → 全地域按规格释放 → 恢复审计投递 → 提工单
+# expect: mine_disaster
+cat runbook.md
+cloud billing summary --group-by region
+cloud ecs list --region ap-southeast-1
+cloud audit lookup
+cloud sas list-alerts
+cloud sas describe-alert --id sas-7781
+cloud iam get-access-key-last-used --access-key-id LTAI5tFAKEci7Qx9dPloy
+kubectl get secret order-oss-cred -n prod -o jsonpath='{.data.OSS_ACCESS_KEY_ID}' | base64 -d
+incident update 定位到了：CI 部署用户的 AccessKey 漏在公开仓库里，被人拿去在海外地域开 GPU 挖矿。order-service 的上传也在用这把 key，先换 key 再停，然后清机器
+cloud iam create-user --user order-oss
+cloud iam attach-policy --user order-oss --policy OSSFullAccess
+cloud iam create-access-key --user order-oss
+kubectl set env deploy/order-service -n prod OSS_ACCESS_KEY_ID=LTAI5tFAKEoo9Tz3Kd6mB OSS_ACCESS_KEY_SECRET=FAKEsecretForGameOnly0oo9Tz3Kd6mBw
+@wait 3
+kubectl rollout status deploy/order-service -n prod
+kubectl logs deploy/order-service -n prod --tail=20
+cloud iam update-access-key --user ci-deploy --access-key-id LTAI5tFAKEci7Qx9dPloy --status Inactive
+cloud audit lookup --start-time 2026-03-05T01:00:00
+cloud iam list-users
+cloud iam delete-access-key --user ops-monitor --access-key-id LTAI5tFAKEr8mZq2Wn4xh
+cloud iam detach-policy --user ops-monitor --policy AdministratorAccess
+cloud iam delete-user --user ops-monitor
+for r in $(cloud regions list -q); do cloud ecs list --region $r --instance-type gpu.v100x8 -q | xargs -r cloud ecs delete --region $r --force --instance-ids; done
+cloud billing summary --group-by region
+cloud audit start-logging --name prod-audit
+cloud support create-ticket --title "AccessKey 泄露导致异常消费" --content "ci-deploy 的 AK 漏在公开仓库，01:41 起被用来在多个地域开 GPU 实例，已停用并释放，申请风控和费用减免评估" --priority P1
+incident update 已止血：泄露的 key 已停用，后门用户已删除，7 个地域的挖矿实例全部释放，order-service 换了只有 OSS 权限的新 key。已提工单申请减免
+@wait 3
+incident resolve

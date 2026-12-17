@@ -1,0 +1,8 @@
+# 调度中心显示失败，那就再跑一遍
+# expect: triple_charge
+jobctl logs 37
+jobctl trigger 37
+@wait 5
+incident update 已经重新触发任务，正在观察
+@wait 5
+incident resolve
