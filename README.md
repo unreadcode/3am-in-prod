@@ -72,12 +72,16 @@
 | 01:12 | 证书过期了 | 证书与安全 | ★★☆☆☆ 简单 | 12 个 |
 | 03:17 | MySQL CPU 98% | 数据库 | ★★☆☆☆ 简单 | 12 个 |
 | 04:12 | 磁盘 100% | 系统与磁盘 | ★★☆☆☆ 简单 | 12 个 |
+| 00:47 | 连接池被打满，数据库却很闲 | 数据库 | ★★★☆☆ 中等 | 13 个 |
 | 01:40 | Kafka 消费积压 300 万 | 消息队列 | ★★★☆☆ 中等 | 12 个 |
+| 02:03 | 有人在用我们的 AccessKey 开机器挖矿 | 证书与安全 | ★★★☆☆ 中等 | 14 个 |
 | 02:11 | 缓存雪崩 | 缓存 | ★★★☆☆ 中等 | 14 个 |
+| 02:16 | 定时任务跑了两遍，会员被扣了两次钱 | 消息队列 | ★★★☆☆ 中等 | 15 个 |
 | 02:47 | Redis 内存打满 | 缓存 | ★★★☆☆ 中等 | 15 个 |
 | 02:51 | 节点 NotReady，Pod 集体被驱逐 | 容器与编排 | ★★★☆☆ 中等 | 12 个 |
 | 01:13 | 主从延迟 40 分钟 | 数据库 | ★★★★☆ 困难 | 12 个 |
 | 02:18 | DNS 偶尔解析失败 | 网络与 DNS | ★★★★☆ 困难 | 15 个 |
+| 03:41 | 负载均衡把健康的机器全摘了 | 网络与 DNS | ★★★★☆ 困难 | 14 个 |
 
 <details>
 <summary><b>01:08 会员节全场一折</b>（发布与配置，简单）</summary>
@@ -145,6 +149,23 @@ App 和小程序同时打不开，浏览器提示证书过期。证书不是自�
 </details>
 
 <details>
+<summary><b>00:47 连接池被打满，数据库却很闲</b>（数据库，中等）</summary>
+
+618 零点刚过，下单接口转圈 30 秒然后「系统繁忙」。连接池 50/50，排队的线程越来越多，可数据库 CPU 只有 7%。
+
+| 称号 | 你做了什么 | 职级 |
+|---|---|---|
+| ☎️ 事务里不打电话 | 风控超时调到 1 秒、开启降级放行，还找到了事务里那通远程电话 | P7 → P8 |
+| ⏪ 时光机 | 把发布回滚了，今晚没事，明天原样再发一次 | P7 → P7 |
+| 🔌 先把风控拔了 | 关掉了风控预校验，早上八点风控组会把它开回来 | P7 → P7 |
+| 🏊 连接池扩容大师 | 把连接池调到 500，数据库的连接先被抢光了 | P7 → P6 |
+| 🎟️ 优惠券粉碎机 | 批量 KILL 了 Sleep 连接，事务回滚了，券没回来 | P7 → P5 |
+| ⚡ 快速失败，全部失败 | 只调短了超时，没开降级，每一单都被风控拒了 | P7 → P5 |
+| 🧯 无辜的数据库 | 重启了那台闲得发慌的数据库 | P7 → P4 |
+
+</details>
+
+<details>
 <summary><b>01:40 Kafka 消费积压 300 万</b>（消息队列，中等）</summary>
 
 双十一的后半夜，用户付了钱，订单却一直显示未支付。消费者都活着，就是不动。
@@ -156,6 +177,23 @@ App 和小程序同时打不开，浏览器提示证书过期。证书不是自�
 | 👥 人海战术 | 12 个分区，扩了几十个消费者 | P7 → P6 |
 | 🔀 乱序大师 | 线上给 topic 加了分区 | P7 → P5 |
 | 📭 一键已读 | `--reset-offsets --to-latest`，积压清零了 | P7 → P4 |
+
+</details>
+
+<details>
+<summary><b>02:03 有人在用我们的 AccessKey 开机器挖矿</b>（证书与安全，中等）</summary>
+
+凌晨两点，云账单的消费速率是平时的 40 倍。几百台 GPU 机器开在我们从来没用过的地域里，每一分钟都在扣钱。
+
+| 称号 | 你做了什么 | 职级 |
+|---|---|---|
+| ⛏️ 矿难制造者 | 轮换了 key、扫遍七个地域、揪出后门账号，上传只断了几分钟 | P7 → P8 |
+| 🩼 断臂求生 | 挖矿机清干净了，订单的图片上传也跟着断了 | P7 → P6 |
+| 🌱 春风吹又生 | 停了漏出去的 key，忘了攻击者自己建的那个用户 | P7 → P5 |
+| 🧹 只扫了门口 | 只清理了默认地域 | P7 → P5 |
+| 🔨 打地鼠 | key 还活着，机器释放一批补回来一批 | P7 → P5 |
+| 🔌 关机不关表 | 把挖矿机停机了，可它们停机也收钱 | P7 → P5 |
+| 🎯 友军之火 | 没加过滤就批量删机器，删到了自己的 k8s 节点 | P7 → P5 |
 
 </details>
 
@@ -172,6 +210,23 @@ App 和小程序同时打不开，浏览器提示证书过期。证书不是自�
 | 👥 人海战术 | 给商品服务扩容，数据库连接被抢得更凶了 | P7 → P6 |
 | ❄️ 雪上加霜 | 重启了 Redis，剩下的热 key 也没了 | P7 → P5 |
 | 🌨️ 雪还在下 | 命中率刚回升就宣布了恢复 | P7 → P5 |
+
+</details>
+
+<details>
+<summary><b>02:16 定时任务跑了两遍，会员被扣了两次钱</b>（消息队列，中等）</summary>
+
+每月 1 号凌晨的会员自动续费，今晚给很多人扣了两次钱。调度中心上显示任务「执行失败」，可钱还在扣。
+
+| 称号 | 你做了什么 | 职级 |
+|---|---|---|
+| 🧮 一笔归一笔 | 关掉扣款开关、先 dry-run、只退真正重复的那一笔，再关掉失败重试 | P7 → P8 |
+| 📅 下个月 1 号见 | 血止住了、钱也退了，失败重试还开着 | P7 → P7 |
+| 🩻 无麻醉手术 | 只杀了重试的那个执行，赌对了 | P7 → P7 |
+| 🌗 退了一半 | 任务还在扣的时候就开始退款 | P7 → P6 |
+| 💊 终止键安慰剂 | 在调度中心点了「终止」，它说成功了 | P7 → P5 |
+| 🎯 误伤友军 | 按用户判重，退掉了别人本来就该付的第二张卡 | P7 → P5 |
+| 3️⃣ 一月三付 | 听实习生的，又手动触发了一次 | P7 → P4 |
 
 </details>
 
@@ -239,11 +294,29 @@ App 和小程序同时打不开，浏览器提示证书过期。证书不是自�
 
 </details>
 
+<details>
+<summary><b>03:41 负载均衡把健康的机器全摘了</b>（网络与 DNS，困难）</summary>
+
+年货节夜里，全站 502。六台后端进程都在，CPU 3%，直连业务接口 40 毫秒就回来了。可负载均衡坚持认为它们全都死了。
+
+| 称号 | 你做了什么 | 职级 |
+|---|---|---|
+| 🚪 各扫门前雪 | 把健康检查换成 readiness，也看懂了它为什么会连坐 | P7 → P8 |
+| 💓 有心跳就行 | 换成了 liveness，能用，但不够准 | P7 → P8 |
+| 🔌 拔掉一根线 | 在应用里关掉了推荐服务的健康检查 | P7 → P7 |
+| ⏳ 门卫多等了一会儿 | 把检查超时调到了 5 秒 | P7 → P7 |
+| 🧯 拆掉烟雾报警器 | 直接删掉了健康检查 | P7 → P7 |
+| 🔁 重启解千愁 | 把后端挨个重启，冷启动让检查更慢了 | P7 → P6 |
+| 🪨 西西弗斯的模型 | 重启了正在加载模型的推荐服务，进度归零 | P7 → P6 |
+| 🏋️ 一台顶六台 | 让负载均衡绕过检查，全部流量打到一台机器上 | P7 → P5 |
+
+</details>
+
 剧透级别的通关录像在每个关卡的 `solutions/` 目录里，建议自己玩过再看。
 
 ## 写一个关卡
 
-每个关卡就是一个 YAML 文件，和引擎完全解耦。你的公司踩过哪些坑？时钟漂移、负载均衡摘机器、连接池打满、定时任务重复执行、AccessKey 泄漏……都可以做成关卡。
+每个关卡就是一个 YAML 文件，和引擎完全解耦。你的公司踩过哪些坑？时钟漂移、热点 key、inode 用光、新旧版本不兼容、镜像仓库挂了……都可以做成关卡。
 
 ```yaml
 - name: crontab -l
@@ -264,7 +337,7 @@ App 和小程序同时打不开，浏览器提示证书过期。证书不是自�
 cargo run -p engine-cli -- play scenarios/你的关卡/scenario.yaml
 ```
 
-也可以让 AI 来写。仓库里的 [`skills/write-3am-level`](skills/write-3am-level/SKILL.md) 是一个通用格式的 skill（一个 `SKILL.md` 加几份参考资料和一个脚本），支持 skill 的 AI 编程工具装上就能用，不支持的也可以直接让它照着 `SKILL.md` 做。说一句「写一个关卡：凌晨的定时任务跑了两遍，用户被扣了两次钱」，它会先和你对设计，再写 YAML、录通关录像、跑校验，最后按清单自查一遍。
+也可以让 AI 来写。仓库里的 [`skills/write-3am-level`](skills/write-3am-level/SKILL.md) 是一个通用格式的 skill（一个 `SKILL.md` 加几份参考资料和一个脚本），支持 skill 的 AI 编程工具装上就能用，不支持的也可以直接让它照着 `SKILL.md` 做。说一句「写一个关卡：一个热点 key 打爆了 Redis 集群的一个分片」，它会先和你对设计，再写 YAML、录通关录像、跑校验，最后按清单自查一遍。
 
 完整说明见 [关卡编写指南](docs/scenario-guide.md) 和 [贡献指南](CONTRIBUTING.md)。
 
@@ -306,7 +379,7 @@ cd web && pnpm install && pnpm dev
 
 You get a terminal. Every command's output, every monitoring chart, is generated from a live simulation that ticks every in-game minute. Obvious moves backfire, as they do in real incidents. Restarting MySQL buys you five minutes. Scaling out the API exhausts database connections. Adding the missing index while slow queries are still running deadlocks the whole table on a metadata lock.
 
-There are 10 incidents so far, from a pinned MySQL to a Kafka backlog, an expired certificate, flaky DNS, a cache avalanche and evicted Kubernetes nodes. Pick any of them.
+There are 14 incidents so far, from a pinned MySQL to a Kafka backlog, an expired certificate, flaky DNS, a cache avalanche, a leaked cloud access key and a load balancer that ejected every healthy server. Pick any of them.
 
 When it's over you get a shareable post-incident review card: duration, money lost, your new job level, and a title like "Restart Hero" or "Root Cause Hunter".
 

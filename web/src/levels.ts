@@ -17,10 +17,10 @@ export const DIFFICULTY = ['', '入门', '简单', '中等', '困难', '地狱']
 /** 还没人写的关卡，展示在选关页最后，邀请贡献。 */
 export const WANTED: { domain: Domain; title: string; hint: string }[] = [
   { domain: 'system', title: '时钟漂移，分布式锁全乱了', hint: 'NTP、单调时钟、租约' },
-  { domain: 'network', title: '负载均衡把健康的机器全摘了', hint: '健康检查、慢启动、级联摘除' },
-  { domain: 'database', title: '连接池被打满，数据库却很闲', hint: '慢 SQL 持有连接、事务没提交、连接泄漏' },
-  { domain: 'queue', title: '定时任务跑了两遍，用户被扣了两次钱', hint: '分布式调度、幂等、补偿' },
-  { domain: 'security', title: '凌晨两点，有人在用我们的 AccessKey 开机器挖矿', hint: '密钥泄漏、吊销轮换、账单止血' },
+  { domain: 'cache', title: '一个热点 key 打爆了 Redis 集群的一个分片', hint: '热点探测、本地缓存、key 拆分' },
+  { domain: 'system', title: 'inode 用光了，df -h 却还剩一半空间', hint: 'df -i、小文件、session 目录' },
+  { domain: 'release', title: '新旧版本同时在线，消息格式不兼容', hint: '灰度、向前兼容、消费者先发' },
+  { domain: 'container', title: '镜像仓库挂了，扩出来的 Pod 全部 ImagePullBackOff', hint: '镜像缓存、拉取策略、HPA' },
 ];
 
 export interface LevelRecord {

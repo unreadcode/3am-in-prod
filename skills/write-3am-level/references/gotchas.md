@@ -1,6 +1,6 @@
 # 引擎的坑
 
-这些都是写前十个关卡时真踩过的。格式说明见 `docs/scenario-guide.md`。
+这些都是写前面这些关卡时真踩过的。格式说明见 `docs/scenario-guide.md`。
 
 ## 表达式
 
